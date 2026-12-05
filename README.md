@@ -1,8 +1,8 @@
-# <img width="40" height="40" alt="Image" src="https://github.com/user-attachments/assets/84b569b4-aff1-4a67-8f48-b1d2859e9474" /> MyBeatSaberStats β
+# <img width="40" height="40" alt="Image" src="https://github.com/user-attachments/assets/84b569b4-aff1-4a67-8f48-b1d2859e9474" /> MyBeatSaberStats
 
 Beat Saber の SteamIdに紐づく Statsをデスクトップから閲覧するための Python + PySide6 アプリです。  
 
-現状は、ほぼAI生成であまりソースコードの確認ができてないのでβ版としています。   
+現状は、ほぼAI生成であまりソースコードの確認ができていません。   
 まだ動作があやしい部分があるかと思いますので  
 おかしな点がありましたらXなどで教えていただけると助かります。  
 

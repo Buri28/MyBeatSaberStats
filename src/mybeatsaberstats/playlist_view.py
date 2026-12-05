@@ -27,9 +27,10 @@ import requests
 
 from PySide6.QtCore import (
     Qt, QObject, Signal, QUrl, QSize, QDate, QTimer, QEvent,
-    QPersistentModelIndex, QRect,
+    QPersistentModelIndex, QPointF, QRect, QRectF,
 )
-from PySide6.QtGui import QColor, QImage, QPainter, QFont, QPixmap, QDesktopServices, QIcon, QPalette
+from PySide6.QtGui import QColor, QImage, QPainter, QFont, QPixmap, QDesktopServices, QIcon, QPalette, QPen, QPolygonF, QTextCursor
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkReply, QNetworkRequest
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QDateEdit,
     QFileDialog,
@@ -73,15 +75,24 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionHeader,
     QStyleOptionViewItem,
+    QPlainTextEdit,
     QTextBrowser,
+    QTextEdit,
     QAbstractItemDelegate,
     QStyledItemDelegate,
 )
 
+from .tooltips import (
+    PLAYLIST_WINDOW_TITLE, add_language_listener, localize_button_box, make_label, set_placeholder, set_text,
+    set_tooltip, set_window_title, term, ui_text,
+)
 from .numfmt import fmt
 from .modifiers import parse_modifiers
 from .snapshot import BASE_DIR, RESOURCES_DIR
 from .accsaber_reloaded import is_pending_difficulty as _is_rl_pending_difficulty
+from . import mtran
+from .playlist import map_memo
+from .playlist import installed_maps
 from .playlist.batch_config import (
     BatchConfig as _BatchConfig,
     load_enabled_playlist_batch_configs as _load_enabled_playlist_batch_configs,
@@ -94,7 +105,7 @@ from .playlist.window_state import (
     save_playlist_window_payload,
 )
 from .beatleader_mapper_cache import build_bl_mapper_played_cache_from_local, load_bl_mapper_played_cache, refresh_bl_mapper_played_cache
-from .beatsaver_cache import load_beatsaver_meta_cache, update_beatsaver_meta_cache, upsert_beatsaver_meta_cache, _has_full_beatsaver_meta
+from .beatsaver_cache import BEATSAVER_API_BASE, load_beatsaver_meta_cache, update_beatsaver_meta_cache, upsert_beatsaver_meta_cache, _has_full_beatsaver_meta
 from .settings_store import (
     load_beatsaber_dir as _load_beatsaber_dir_setting,
     load_mapper_load_new_after_maps as _load_mapper_load_new_after_maps_setting,
@@ -102,8 +113,47 @@ from .settings_store import (
     save_beatsaber_dir as _save_beatsaber_dir_setting,
     save_playlist_export_dir as _save_playlist_export_dir_setting,
 )
-from .theme import detect_system_dark, is_dark, table_stylesheet
+from .theme import detect_system_dark, is_crystal, is_dark, table_stylesheet
 from .http_client import make_session, get_shared_session as _get_shared_session
+
+
+def _OPEN_PLAYLIST_TITLE() -> str:
+    return ui_text("Open Playlist", "プレイリストを開く")
+
+
+def _LOAD_ERROR_TITLE() -> str:
+    return ui_text("Load Error", "読み込みエラー")
+
+
+def _DELETE_MAP_TITLE() -> str:
+    return ui_text("Delete Map", "マップの削除")
+
+
+def _DOWNLOAD_TITLE() -> str:
+    return ui_text("Download", "ダウンロード")
+
+
+def _ADD_TO_BATCH_TITLE() -> str:
+    return ui_text("Add to Batch", "Batch に追加")
+
+
+def _NO_PRESETS_TEXT() -> str:
+    return ui_text("No presets checked.", "プリセットにチェックが入っていません。")
+
+
+def _localize_covers_title(title: str) -> tuple[str, str]:
+    """カバー一覧の見出し（"Export Complete — 3 file(s)" など）の日本語を作る。"""
+    japanese = title
+    match = re.fullmatch(r"Export Complete(?: — (\d+) file\(s\))?", title)
+    if match:
+        japanese = "出力完了" + (f" — {match.group(1)} 件" if match.group(1) else "")
+    elif title.startswith("Cover Preview — "):
+        japanese = "カバーのプレビュー — " + title[len("Cover Preview — "):]
+    return title, japanese
+
+
+_MTRAN_TIMEOUT_MS = 30_000
+_MTRAN_DELAY_MS = 250  # 行を続けて移動している間は要求を送らない
 
 
 class _SwapSortArrowStyle(QProxyStyle):
@@ -111,6 +161,17 @@ class _SwapSortArrowStyle(QProxyStyle):
 
     Qt デフォルトは昇順=↓、降順=↑ となっているため逆転する。
     """
+
+    @staticmethod
+    def _arrow_rect(option, widget) -> QRect:
+        """Memo 列の矢印が見出しの文字に重なる幅なら、右端の余白へ寄せた位置を返す。"""
+        rect = QRect(option.rect)
+        if isinstance(widget, QHeaderView) and option.section == _COL_MEMO:
+            # 矢印は列の右端から 20px の位置に幅 12 で描かれる。見出しのドラッグ中の像は原点が違うので相対で動かす
+            text_width = widget.fontMetrics().horizontalAdvance(_COL_LABELS[_COL_MEMO])
+            if widget.sectionSize(_COL_MEMO) - 20 < text_width:
+                rect.translate(7, 0)
+        return rect
 
     def drawPrimitive(self, element, option, painter, widget=None) -> None:
         """Qt 既定と逆向きのソート矢印になるようヘッダ描画を差し替える。"""
@@ -126,6 +187,7 @@ class _SwapSortArrowStyle(QProxyStyle):
                 opt.sortIndicator = SortUp  # type: ignore[attr-defined]
             elif si == SortUp:
                 opt.sortIndicator = SortDown  # type: ignore[attr-defined]
+            opt.rect = self._arrow_rect(option, widget)  # type: ignore[attr-defined]
             super().drawPrimitive(element, opt, painter, widget)
         else:
             super().drawPrimitive(element, option, painter, widget)
@@ -599,6 +661,25 @@ SOURCE_ACC_RL = "AccSaber"
 SOURCE_BS = "BeatSaver"
 SOURCE_OPEN = "Open Playlist"
 def _secondary_button_stylesheet() -> str:
+    if is_crystal() and is_dark():
+        # クリスタル（ダーク）: 上側を明るくした藍の水晶の面に、青緑の光の枠
+        return (
+            "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+            " stop:0 #234d7c, stop:1 #12305a); color: #e4f8ff; "
+            "border: 1px solid #4fa8d6; border-radius: 4px; padding: 1px 10px; }"
+            "QPushButton:hover { background-color: #24538a; border-color: #8fe6ff; }"
+            "QPushButton:pressed { background-color: #102848; }"
+            "QPushButton:disabled { background-color: #0f2140; color: #5a7290; border-color: #23426a; }"
+        )
+    if is_crystal():
+        return (
+            "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+            " stop:0 #ffffff, stop:0.48 #e8f6fc, stop:0.52 #d2edf8, stop:1 #c4e4f4); color: #13294f; "
+            "border: 1px solid #7fc4dc; border-radius: 4px; padding: 1px 10px; }"
+            "QPushButton:hover { background-color: #eef9fd; border-color: #8a7cd8; }"
+            "QPushButton:pressed { background-color: #c4e2f2; }"
+            "QPushButton:disabled { background-color: #eef4f8; color: #9aaec2; border-color: #cbdbe7; }"
+        )
     if is_dark():
         return (
             "QPushButton { background-color: #2a2a2a; color: #f0f0f0; "
@@ -617,8 +698,11 @@ def _secondary_button_stylesheet() -> str:
 
 
 def _is_windows_light_app_light() -> bool:
-    """Windows の配色設定がライト側かを簡易判定する。"""
-    return not is_dark() and not detect_system_dark()
+    """Windows の配色設定がライト側かを簡易判定する（ネイティブのライト描画のときだけ True）。
+
+    クリスタルは全体の QSS でボタンを描くので、ライト土台でも False にする。
+    """
+    return not is_dark() and not is_crystal() and not detect_system_dark()
 
 # ステータス表示
 STATUS_CLEARED = "✔"
@@ -641,6 +725,8 @@ _MODE_ORDER: Dict[str, int] = {
 
 _CACHE_DIR = BASE_DIR / "cache"
 _COVER_CACHE_DIR = _CACHE_DIR / "covers"
+# 入っている譜面フォルダについて自分で計算したハッシュ（SongHashData.dat に無い・古いもの）
+_INSTALLED_HASH_STORE = _CACHE_DIR / "installed_level_hashes.json"
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -850,22 +936,30 @@ def show_bplist_covers_dialog(
     import base64 as _b64
 
     dlg = QDialog(parent)
-    dlg.setWindowTitle("Export Complete" if title.startswith("Export Complete") else title)
+    title_en, title_ja = _localize_covers_title(title)
+    if title.startswith("Export Complete"):
+        set_window_title(dlg, "Export Complete", "出力完了")
+    else:
+        set_window_title(dlg, title_en, title_ja)
     dlg.resize(720, 540)
 
     outer = QVBoxLayout(dlg)
     outer.setSpacing(8)
     outer.setContentsMargins(12, 12, 12, 12)
 
-    title_lbl = QLabel(title)
+    title_lbl = make_label(title_en, title_ja)
     title_lbl.setStyleSheet("font-weight: bold; font-size: 13px;")
     outer.addWidget(title_lbl)
 
     folder_row = QHBoxLayout()
-    summary_lbl = QLabel(f"{len(filenames)} file(s) saved to:  {folder}")
+    summary_lbl = make_label(
+        f"{len(filenames)} file(s) saved to:  {folder}",
+        f"{len(filenames)} 個のファイルを保存しました:  {folder}",
+    )
     summary_lbl.setWordWrap(True)
     folder_row.addWidget(summary_lbl, 1)
-    btn_open_folder = QPushButton("Open Folder")
+    btn_open_folder = QPushButton()
+    set_text(btn_open_folder, "Open Folder", "フォルダを開く")
     btn_open_folder.setFixedWidth(100)
     btn_open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
     folder_row.addWidget(btn_open_folder)
@@ -906,7 +1000,7 @@ def show_bplist_covers_dialog(
                 )
             )
         else:
-            img_lbl.setText("(no image)")
+            set_text(img_lbl, "(no image)", "（画像なし）")
         img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         img_lbl.setFixedSize(thumb + 4, thumb + 4)
         img_lbl.setStyleSheet("border: 1px solid #555; background: #1a1a1a;")
@@ -931,7 +1025,7 @@ def show_bplist_covers_dialog(
     outer.addWidget(scroll, 1)
 
     if errors:
-        err_lbl = QLabel("Errors:\n" + "\n".join(errors[:10]))
+        err_lbl = make_label("Errors:\n" + "\n".join(errors[:10]), "エラー:\n" + "\n".join(errors[:10]))
         err_lbl.setStyleSheet("color: #ff6666;")
         err_lbl.setWordWrap(True)
         outer.addWidget(err_lbl)
@@ -983,9 +1077,9 @@ def show_bl_mapper_top_dialog(parent: Optional[QWidget], cache_data: dict, limit
 
     filter_row = QHBoxLayout()
     filter_row.setSpacing(6)
-    filter_row.addWidget(QLabel("Filter:"))
+    filter_row.addWidget(make_label("Filter:", "絞り込み:"))
     filter_edit = QLineEdit(dlg)
-    filter_edit.setPlaceholderText("Filter mapper names...")
+    set_placeholder(filter_edit, "Filter mapper names...", "マッパー名で絞り込み...")
     filter_row.addWidget(filter_edit, 1)
     layout.addLayout(filter_row)
 
@@ -1029,11 +1123,14 @@ def show_bl_mapper_top_dialog(parent: Optional[QWidget], cache_data: dict, limit
             table.setItem(row - 1, 2, played_item)
         summary_count = len(visible_rows)
         played_total = sum(count_value for _mapper_name, count_value in visible_rows)
-        title_label.setText(
+        set_text(
+            title_label,
             f"Showing {summary_count:,} / {unique_mappers:,} mappers from BeatLeader best-score cache\n"
-            f"Fetched: {fetched_at}   Unique mappers: {unique_mappers:,}   Played maps: {total_maps:,}   Unknown: {unknown_maps:,}"
+            f"Fetched: {fetched_at}   Unique mappers: {unique_mappers:,}   Played maps: {total_maps:,}   Unknown: {unknown_maps:,}",
+            f"BeatLeader のベストスコアのキャッシュから {summary_count:,} / {unique_mappers:,} マッパーを表示\n"
+            f"取得: {fetched_at}   マッパー数: {unique_mappers:,}   プレイしたマップ: {total_maps:,}   不明: {unknown_maps:,}",
         )
-        played_total_label.setText(f"Played Total: {played_total:,}")
+        set_text(played_total_label, f"Played Total: {played_total:,}", f"プレイ数の合計: {played_total:,}")
 
     filter_edit.textChanged.connect(lambda _text: _apply_mapper_rows())
     _apply_mapper_rows()
@@ -1043,12 +1140,23 @@ def show_bl_mapper_top_dialog(parent: Optional[QWidget], cache_data: dict, limit
     button_row = QHBoxLayout()
     button_row.addWidget(played_total_label)
     button_row.addStretch()
-    btn_refresh_since = QPushButton("Load New")
-    btn_refresh_since.setToolTip("前回キャッシュ日時以降の BeatLeader データだけを追加で読み込みます")
-    btn_full = QPushButton("Load All")
-    btn_full.setToolTip("BeatLeader データを先頭からすべて読み込み直して集計を作り直します")
-    btn_close = QPushButton("Close")
-    btn_close.setToolTip("Mapper List ダイアログを閉じます")
+    btn_refresh_since = QPushButton()
+    set_text(btn_refresh_since, "Load New", "新着を読み込み")
+    set_tooltip(
+        btn_refresh_since,
+        "Load only BeatLeader data newer than the last cache date",
+        "前回キャッシュ日時以降の BeatLeader データだけを追加で読み込みます",
+    )
+    btn_full = QPushButton()
+    set_text(btn_full, "Load All", "すべて読み込み")
+    set_tooltip(
+        btn_full,
+        "Reload all BeatLeader data and rebuild the counts",
+        "BeatLeader データを先頭からすべて読み込み直して集計を作り直します",
+    )
+    btn_close = QPushButton()
+    set_text(btn_close, "Close", "閉じる")
+    set_tooltip(btn_close, "Close the Mapper List dialog", "Mapper List ダイアログを閉じます")
     btn_close.setDefault(True)
 
     def _set_action(action: str) -> None:
@@ -1738,7 +1846,7 @@ def _sort_dir_from_mode(sort_mode: str) -> str:
         "bl_watched_desc", "bl_mapper_played_desc",
         "bl_maps_watched_desc", "bl_maps_played_desc",
         "status_desc", "song_desc", "date_desc", "playtime_desc", "diff_desc", "mode_desc", "cat_desc",
-        "mapper_desc", "author_desc",
+        "mapper_desc", "author_desc", "memo_desc",
     ) else "asc"
 
 
@@ -1914,13 +2022,13 @@ def _make_bplist(title: str, entries: List[MapEntry], image: str = "") -> dict:
 def _save_bplist(parent: QWidget, title: str, entries: List[MapEntry], init_dir: str = "", image: str = "") -> Optional[str]:
     """bplist ファイルを保存ダイアログで保存する。保存したファイルのパスを返す（キャンセル時は None）。"""
     if not entries:
-        QMessageBox.information(parent, "Export", "No maps to export.")
+        QMessageBox.information(parent, ui_text("Export", "出力"), ui_text("No maps to export.", "出力するマップがありません。"))
         return None
 
     safe_title = title.replace(" ", "_").replace("/", "-")
     default_name = str(Path(init_dir) / f"{safe_title}.bplist") if init_dir else f"{safe_title}.bplist"
     path, _ = QFileDialog.getSaveFileName(
-        parent, "Save bplist file", default_name,
+        parent, ui_text("Save bplist file", "bplist ファイルを保存"), default_name,
         "BeatSaber Playlist (*.bplist);;JSON (*.json)"
     )
     if not path:
@@ -1931,7 +2039,7 @@ def _save_bplist(parent: QWidget, title: str, entries: List[MapEntry], init_dir:
         Path(path).write_text(json.dumps(bplist, ensure_ascii=False, indent=2), encoding="utf-8")
         return path
     except Exception as e:
-        QMessageBox.critical(parent, "Save Error", str(e))
+        QMessageBox.critical(parent, ui_text("Save Error", "保存エラー"), str(e))
         return None
 
 
@@ -2209,6 +2317,47 @@ class _SnapshotRefreshSignals(QObject):
     done = Signal(int, list)
 
 
+class _ToggleSwitch(QCheckBox):
+    """スイッチの形で描くチェックボックス。"""
+
+    _TRACK = QSize(28, 14)
+
+    def sizeHint(self) -> QSize:  # type: ignore[override]
+        fm = self.fontMetrics()
+        return QSize(self._TRACK.width() + 5 + fm.horizontalAdvance(self.text()) + 2, max(fm.height(), 16))
+
+    def minimumSizeHint(self) -> QSize:  # type: ignore[override]
+        return self.sizeHint()
+
+    def hitButton(self, pos) -> bool:  # type: ignore[override]
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        on = self.isChecked()
+        track = QRectF(0.5, (self.height() - self._TRACK.height()) / 2 + 0.5,
+                       self._TRACK.width() - 1, self._TRACK.height() - 1)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        text_color = self.palette().color(QPalette.ColorRole.WindowText)
+        fill = QColor("#1976d2")
+        off_color = QColor("#9a9a9a" if is_dark() else "#707070")
+        # キー操作の位置が分かるよう、フォーカス中は枠を文字色にする
+        painter.setPen(QPen(text_color if self.hasFocus() else (fill if on else off_color), 1))
+        painter.setBrush(fill if on else Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(track, track.height() / 2, track.height() / 2)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#ffffff") if on else off_color)
+        radius = track.height() / 2
+        painter.drawEllipse(QPointF(track.right() - radius if on else track.left() + radius, track.center().y()), 4, 4)
+        painter.setPen(text_color)
+        painter.drawText(
+            self.rect().adjusted(self._TRACK.width() + 5, 0, 0, 0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self.text(),
+        )
+        painter.end()
+
+
 class _PreviewSignals(QObject):
     loaded = Signal(int, str, bytes)
     error = Signal(int, str)
@@ -2270,11 +2419,30 @@ _BATCH_PRESETS: List[_BatchPreset] = [
 ]
 
 
-def _sort_entries(entries: List[MapEntry], sort_mode: str, mapper_played_counts: Optional[Dict[str, int]] = None) -> List[MapEntry]:
-    """sort_mode に従って MapEntry をソートした新しいリストを返す。"""
+def _sort_entries(
+    entries: List[MapEntry],
+    sort_mode: str,
+    mapper_played_counts: Optional[Dict[str, int]] = None,
+    memo_keys: Optional[Dict[str, Tuple[int, int]]] = None,
+) -> List[MapEntry]:
+    """sort_mode に従って MapEntry をソートした新しいリストを返す。
+
+    memo_keys は memo_* のときに使う {ハッシュ（大文字）: (区分, 更新日時)}。表の表示もこの順に従う。
+    """
     result = list(entries)
     if sort_mode == "playlist_order":
         # Open モード：読み込んだプレイリストの曲順を保つ
+        return result
+    if sort_mode in ("memo_desc", "memo_asc"):
+        # 区分の順は向きによらず同じで、更新日時だけを反転する
+        sign = -1 if sort_mode == "memo_desc" else 1
+        keys = memo_keys or {}
+
+        def memo_key(e: MapEntry) -> Tuple[int, int, str]:
+            group, updated = keys.get((e.song_hash or "").upper(), (map_memo.SORT_NONE, 0))
+            return (group, sign * updated, e.song_name.lower())
+
+        result.sort(key=memo_key)
         return result
     if mapper_played_counts is None:
         mapper_played_counts = _build_bl_mapper_played_counts(entries)
@@ -2824,6 +2992,8 @@ def _sort_indicator_from_mode(sort_mode: str) -> Tuple[int, Qt.SortOrder]:
         "status_asc": (_COL_STATUS, Qt.SortOrder.AscendingOrder),
         "song_desc": (_COL_SONG, Qt.SortOrder.DescendingOrder),
         "song_asc": (_COL_SONG, Qt.SortOrder.AscendingOrder),
+        "memo_desc": (_COL_MEMO, Qt.SortOrder.DescendingOrder),
+        "memo_asc": (_COL_MEMO, Qt.SortOrder.AscendingOrder),
         "date_desc": (_COL_SOURCE_DATE, Qt.SortOrder.DescendingOrder),
         "date_asc": (_COL_SOURCE_DATE, Qt.SortOrder.AscendingOrder),
         "duration_desc": (_COL_DURATION, Qt.SortOrder.DescendingOrder),
@@ -3107,49 +3277,56 @@ def _run_export_configs(
 _COL_STATUS = 0
 _COL_COVER = 1
 _COL_SONG = 2
-_COL_ONECLICK = 3
-_COL_DELETE = 4
-_COL_SOURCE_DATE = 5
-_COL_DURATION = 6
-_COL_DIFF = 7
-_COL_MODE = 8
-_COL_SS_PLAYED = 9
-_COL_SS_RANK = 10
-_COL_SS_STARS = 11
-_COL_SS_ACC = 12
-_COL_SS_PP = 13
-_COL_BL_PLAYED = 14
-_COL_BL_RANK = 15
-_COL_BL_STARS = 16
-_COL_BL_ACC = 17
-_COL_BL_PP = 18
-_COL_BL_WATCHED = 19
-_COL_ACC_PLAYED = 20
-_COL_ACC_CAT = 21
-_COL_ACC_COMPLEXITY = 22
-_COL_ACC_ACC = 23
-_COL_ACC_AP = 24
-_COL_ACC_RANK = 25
-_COL_RL_PLAYED = 26
-_COL_RL_CAT = 27
-_COL_RL_COMPLEXITY = 28
-_COL_RL_ACC = 29
-_COL_RL_AP = 30
-_COL_RL_RANK = 31
-_COL_BS_RATE = 32
-_COL_BS_UPVOTES = 33
-_COL_BS_DOWNVOTES = 34
-_COL_FC = 35
-_COL_MOD = 36
-_COL_MAPPER = 37
-_COL_AUTHOR = 38
-_COL_BL_MAPPER_PLAYED = 39
-_COL_BL_MAPS_PLAYED = 40
-_COL_BL_MAPS_WATCHED = 41
-_COL_COUNT = 42
+_COL_MEMO = 3
+_COL_ONECLICK = 4
+_COL_DELETE = 5
+_COL_SOURCE_DATE = 6
+_COL_DURATION = 7
+_COL_DIFF = 8
+_COL_MODE = 9
+_COL_SS_PLAYED = 10
+_COL_SS_RANK = 11
+_COL_SS_STARS = 12
+_COL_SS_ACC = 13
+_COL_SS_PP = 14
+_COL_BL_PLAYED = 15
+_COL_BL_RANK = 16
+_COL_BL_STARS = 17
+_COL_BL_ACC = 18
+_COL_BL_PP = 19
+_COL_BL_WATCHED = 20
+_COL_ACC_PLAYED = 21
+_COL_ACC_CAT = 22
+_COL_ACC_COMPLEXITY = 23
+_COL_ACC_ACC = 24
+_COL_ACC_AP = 25
+_COL_ACC_RANK = 26
+_COL_RL_PLAYED = 27
+_COL_RL_CAT = 28
+_COL_RL_COMPLEXITY = 29
+_COL_RL_ACC = 30
+_COL_RL_AP = 31
+_COL_RL_RANK = 32
+_COL_BS_RATE = 33
+_COL_BS_UPVOTES = 34
+_COL_BS_DOWNVOTES = 35
+_COL_FC = 36
+_COL_MOD = 37
+_COL_MAPPER = 38
+_COL_AUTHOR = 39
+_COL_BL_MAPPER_PLAYED = 40
+_COL_BL_MAPS_PLAYED = 41
+_COL_BL_MAPS_WATCHED = 42
+_COL_COUNT = 43
+
+# Memo / DL / Del 列の既定幅
+_BUTTON_COLUMN_WIDTH = 46
+# 列幅の保存値の版。版の無い保存値の Memo 列は、以前の既定幅（60）のままなら今の既定幅に直す
+_COLUMN_WIDTHS_REV = 1
+_OLD_MEMO_COLUMN_WIDTH = 60
 
 _COL_LABELS = [
-    "Status", "Cover", "Song", "DL", "Del", "Date", "Length", "Diff", "Mode",
+    "Status", "Cover", "Song", "Memo", "DL", "Del", "Date", "Length", "Diff", "Mode",
     "Played", "Rank", "★", "Acc %", "PP",
     "Played", "Rank", "★", "Acc %", "PP", "Watched",
     "Played", "Category", "Cmplx", "Acc %", "AP", "Rank",
@@ -3182,8 +3359,222 @@ class _PreviewSelectionChanged(Exception):
     """プレビューの取得を待っている間に、別の曲が選ばれた。"""
 
 
+_MEMO_ICON_CACHE: Dict[Tuple[bool, bool], QIcon] = {}
+_UPDATE_DOWNLOAD_ICON: Optional[QIcon] = None
+
+
+def _update_download_icon() -> QIcon:
+    """更新ありの DL アイコン。通常の DL（緑の丸に下矢印）と見分けられるよう、
+    橙の丸に、回る矢印（更新）と下矢印を描く。ライト・ダークのどちらの背景でも縁取りで見える。"""
+    global _UPDATE_DOWNLOAD_ICON
+    if _UPDATE_DOWNLOAD_ICON is not None:
+        return _UPDATE_DOWNLOAD_ICON
+    pixmap = QPixmap(128, 128)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor("#8A3A00"), 8))
+    painter.setBrush(QColor("#F08A24"))
+    painter.drawEllipse(QRectF(6, 6, 116, 116))
+    white = QColor("#FFFFFF")
+    # 回る矢印：右上から時計回りに 300 度の弧と、その先端の矢じり
+    painter.setPen(QPen(white, 9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawArc(QRectF(26, 26, 76, 76), 60 * 16, -300 * 16)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(white)
+    painter.drawPolygon(QPolygonF([QPointF(70, 14), QPointF(92, 34), QPointF(64, 44)]))
+    # 中央の下矢印
+    painter.setPen(QPen(white, 9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.drawLine(QPointF(64, 46), QPointF(64, 78))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPolyline(QPolygonF([QPointF(52, 68), QPointF(64, 81), QPointF(76, 68)]))
+    painter.end()
+    _UPDATE_DOWNLOAD_ICON = QIcon(pixmap)
+    return _UPDATE_DOWNLOAD_ICON
+
+
+def _memo_icon(has_memo: bool, dark: bool) -> QIcon:
+    """鉛筆アイコンを描く。メモがあれば色付き、無ければ薄い輪郭だけにする。"""
+    key = (has_memo, dark)
+    icon = _MEMO_ICON_CACHE.get(key)
+    if icon is not None:
+        return icon
+    pixmap = QPixmap(96, 96)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # 先端が左の横向きの鉛筆を描き、先端が左下を向くように回す
+    painter.translate(48, 48)
+    painter.rotate(-45)
+    if has_memo:
+        body, wood, eraser = QColor("#FFC83D"), QColor("#FFE7B8"), QColor("#E0607E")
+        line = QColor("#FFF3D0") if dark else QColor("#5A3A00")
+        lead = QColor("#FFFFFF") if dark else QColor("#2B1B00")
+    else:
+        body = wood = eraser = QColor(0, 0, 0, 0)
+        line = QColor(255, 255, 255, 80) if dark else QColor(0, 0, 0, 75)
+        lead = line
+    painter.setPen(QPen(line, 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.setBrush(wood)
+    painter.drawPolygon(QPolygonF([QPointF(-42, 0), QPointF(-22, -11), QPointF(-22, 11)]))
+    painter.setBrush(body)
+    painter.drawRect(QRectF(-22, -11, 46, 22))
+    painter.setBrush(eraser)
+    painter.drawRect(QRectF(24, -11, 14, 22))
+    painter.setBrush(lead)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawPolygon(QPolygonF([QPointF(-43, 0), QPointF(-33, -6), QPointF(-33, 6)]))
+    painter.end()
+    icon = QIcon(pixmap)
+    _MEMO_ICON_CACHE[key] = icon
+    return icon
+
+
+_MEMO_SEARCH_TOOLTIP = (
+    "Filter the loaded list by memo text. Separate keywords with spaces to match all of them.",
+    "読み込み後の一覧をメモの本文で絞り込みます。スペース区切りで複数キーワードのAND検索ができます",
+)
+_HEADER_TOOLTIP_JA = {
+    "Published": "公開日",
+    "Ranked": "Ranked になった日",
+    "Date": "日付",
+    "Played": "プレイ日時",
+    "Rank": "順位",
+    "Category": "カテゴリ",
+    "Cmplx": "マップの複雑さ (Complexity)",
+    "Acc %": "精度 (%)",
+}
+
+
+def _plain_tooltip(text: str) -> str:
+    """本文をリッチテキストとして解釈させず、改行を保って出すツールチップにする。"""
+    return f'<div style="white-space: pre-wrap;">{html.escape(text)}</div>'
+
+
+def _memo_message(
+    parent: QWidget,
+    icon: QMessageBox.Icon,
+    text: str,
+    buttons: QMessageBox.StandardButton = QMessageBox.StandardButton.Ok,
+) -> QMessageBox.StandardButton:
+    box = QMessageBox(icon, "Memo", text, buttons, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    if buttons & QMessageBox.StandardButton.No:
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+    result = QMessageBox.StandardButton(box.exec())
+    box.deleteLater()
+    return result
+
+
+class _MemoButton(QPushButton):
+    """一覧の鉛筆ボタン。行の entry と、反映済みの表示内容を持つ。"""
+
+    def __init__(self, entry: MapEntry) -> None:
+        super().__init__("")
+        self.entry = entry
+        self.view: Optional[Tuple[bool, bool, Tuple[str, str], bool]] = None
+
+
+class _MemoEditDialog(QDialog):
+    """1曲分のメモを編集するダイアログ。"""
+
+    def __init__(
+        self,
+        memo_dir: Path,
+        info: map_memo.SongInfo,
+        state: map_memo.MemoState,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._memo_dir = memo_dir
+        self._info = info
+        self._opened = state
+        set_window_title(self, "Memo", "メモ")
+        self.resize(460, 300)
+        layout = QVBoxLayout(self)
+        for text, bold in ((info.song_name, True), (f"Mapper: {info.level_author}", False)):
+            label = QLabel(text)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            if bold:
+                font = label.font()
+                font.setBold(True)
+                label.setFont(font)
+            layout.addWidget(label)
+        self._editor = QPlainTextEdit()
+        self._editor.setAccessibleName("Memo text")
+        self._editor.setPlainText(state.text)
+        # 入力欄に入れた直後の内容。NBSP などは入力欄で変わるので、差分はこれと比べて取る
+        self._shown = self._editor.toPlainText()
+        layout.addWidget(self._editor, 1)
+        self._warning = QLabel("")
+        self._warning.setWordWrap(True)
+        self._warning.setStyleSheet(f"color: {'#FFB74D' if is_dark() else '#B45309'};")
+        layout.addWidget(self._warning)
+        hint = make_label("Saving an empty memo deletes it.", "メモを空にして保存すると削除されます。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        localize_button_box(buttons)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._editor.textChanged.connect(self._update_warning)
+        self._update_warning()
+        self._editor.moveCursor(QTextCursor.MoveOperation.End)
+        self._editor.setFocus()
+
+    def can_edit_safely(self) -> bool:
+        """入力欄に入れても文字が落ちていないか（組になっていないサロゲートなどは落ちる）。"""
+        return len(self._shown) == len(map_memo.normalize_newlines(self._opened.text))
+
+    def _update_warning(self) -> None:
+        lines = map_memo.count_lines(self._editor.toPlainText())
+        over = lines > map_memo.MAX_LINES
+        self._warning.setText(
+            f"This memo has {lines} lines. MapMemo accepts up to {map_memo.MAX_LINES} lines in the game "
+            "(you can still save it)." if over else ""
+        )
+        self._warning.setVisible(over)
+
+    def _save(self) -> None:
+        """保存する。外での変更は確認し、失敗したら入力を残したまま理由を出す。"""
+        text = map_memo.merge_edited_text(self._opened.text, self._shown, self._editor.toPlainText())
+        deleting = map_memo.is_blank(text)
+        accepted: Optional[map_memo.MemoState] = None
+        while True:
+            try:
+                map_memo.save_memo(self._memo_dir, self._info, self._opened, text, accepted)
+                break
+            except map_memo.MemoConflict as conflict:
+                action = "Delete it?" if deleting else "Overwrite it with your text?"
+                message = {
+                    map_memo.CONFLICT_UPDATED: f"This memo was changed outside this window.\n{action}",
+                    map_memo.CONFLICT_CREATED: f"A memo was created outside this window.\n{action}",
+                    map_memo.CONFLICT_DELETED: "This memo was deleted outside this window.\nCreate it again?",
+                }[conflict.kind]
+                if conflict.current.text:
+                    message += f"\n\nCurrent memo:\n{conflict.current.text}"
+                answer = _memo_message(
+                    self, QMessageBox.Icon.Question, message,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                accepted = conflict.current
+            except (map_memo.MemoBlocked, OSError, ValueError) as exc:
+                _memo_message(self, QMessageBox.Icon.Warning, f"The memo was not saved.\n{exc}")
+                return
+        self.accept()
+
+
 class PlaylistWindow(QMainWindow):
     """Playlist 画面デモ。"""
+
+    settings_requested = Signal()
 
     def __init__(
         self,
@@ -3192,8 +3583,8 @@ class PlaylistWindow(QMainWindow):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Playlist / Maps")
-        self.resize(1652, 910)
+        set_window_title(self, *PLAYLIST_WINDOW_TITLE)
+        self.resize(*self._DEFAULT_WINDOW_SIZE)
         self._initialize_window_state(steam_id, initial_source_tab)
         root = self._build_base_layout()
 
@@ -3224,7 +3615,7 @@ class PlaylistWindow(QMainWindow):
         _selection_status_layout = QHBoxLayout(self._selection_status_row)
         _selection_status_layout.setContentsMargins(4, 0, 0, 0)
         _selection_status_layout.setSpacing(0)
-        self._selection_status_label = QLabel("0 rows selected")
+        self._selection_status_label = make_label("0 rows selected", "0 行を選択中")
         self._selection_status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._selection_status_label.setMinimumHeight(18)
         _selection_status_layout.addWidget(self._selection_status_label)
@@ -3232,26 +3623,30 @@ class PlaylistWindow(QMainWindow):
         self._btn_download_selected.setIcon(QIcon(str(RESOURCES_DIR / "onclick_download.png")))
         self._btn_download_selected.setIconSize(QSize(18, 18))
         self._btn_download_selected.setFixedWidth(34)
-        self._btn_download_selected.setToolTip("選択中の譜面をまとめてダウンロードします")
+        set_tooltip(self._btn_download_selected, "Download the selected maps", "選択中のマップをまとめてダウンロードします")
         self._btn_download_selected.setEnabled(False)
         self._btn_download_selected.clicked.connect(self._download_selected_entries)
         self._register_secondary_buttons(self._btn_download_selected)
         _selection_status_layout.addSpacing(8)
         _selection_status_layout.addWidget(self._btn_download_selected)
-        self._beatsaver_cache_status_label = QLabel("BeatSaver cache: idle")
+        self._beatsaver_cache_status_label = make_label("BeatSaver cache: idle", "BeatSaver キャッシュ: 待機中")
         self._beatsaver_cache_status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._beatsaver_cache_status_label.setMinimumHeight(18)
         self._beatsaver_cache_status_label.setStyleSheet("color: #aaa;")
         _selection_status_layout.addSpacing(12)
         _selection_status_layout.addWidget(self._beatsaver_cache_status_label)
-        self._bl_mapper_cache_status_label = QLabel("Mapper cache: idle")
+        self._bl_mapper_cache_status_label = make_label("Mapper cache: idle", "Mapper キャッシュ: 待機中")
         self._bl_mapper_cache_status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._bl_mapper_cache_status_label.setMinimumHeight(18)
         self._bl_mapper_cache_status_label.setStyleSheet("color: #aaa;")
         _selection_status_layout.addSpacing(12)
         _selection_status_layout.addWidget(self._bl_mapper_cache_status_label)
         self._btn_mapper_top = QPushButton("Mapper List")
-        self._btn_mapper_top.setToolTip("Show BeatLeader mapper counts from cached data")
+        set_tooltip(
+            self._btn_mapper_top,
+            "Show BeatLeader mapper counts from cached data",
+            "キャッシュ済みの BeatLeader データから Mapper ごとの件数を表示します",
+        )
         self._btn_mapper_top.clicked.connect(self._on_mapper_top_clicked)
         self._register_secondary_buttons(self._btn_mapper_top)
         _selection_status_layout.addSpacing(8)
@@ -3269,7 +3664,7 @@ class PlaylistWindow(QMainWindow):
         self._inline_progress_bar.setTextVisible(False)
         self._inline_progress_bar.setVisible(False)
         self._inline_progress_cancel = QPushButton("✖")
-        self._inline_progress_cancel.setToolTip("読み込みをキャンセル")
+        set_tooltip(self._inline_progress_cancel, "Cancel loading", "読み込みをキャンセル")
         self._inline_progress_cancel.setFixedSize(20, 20)
         # 共通の secondary スタイルに上書きされないよう、登録せず専用スタイルを当てる。
         self._inline_progress_cancel.setStyleSheet(
@@ -3290,19 +3685,19 @@ class PlaylistWindow(QMainWindow):
         _selection_status_layout.addSpacing(10)
 
         self._btn_row_height_up = QPushButton("▲")
-        self._btn_row_height_up.setToolTip("行の高さを大きくする")
+        set_tooltip(self._btn_row_height_up, "Increase row height", "行の高さを大きくする")
         self._btn_row_height_up.setFixedWidth(28)
         self._btn_row_height_up.clicked.connect(self._on_row_height_up)
         self._btn_row_height_dn = QPushButton("▼")
-        self._btn_row_height_dn.setToolTip("行の高さを小さくする")
+        set_tooltip(self._btn_row_height_dn, "Decrease row height", "行の高さを小さくする")
         self._btn_row_height_dn.setFixedWidth(28)
         self._btn_row_height_dn.clicked.connect(self._on_row_height_dn)
 
         self._btn_scroll_top = QPushButton("↑")
-        self._btn_scroll_top.setToolTip("一覧を一番上までスクロール")
+        set_tooltip(self._btn_scroll_top, "Scroll to the top", "一覧を一番上までスクロール")
         self._btn_scroll_top.clicked.connect(self._scroll_table_to_top)
         self._btn_scroll_bottom = QPushButton("↓")
-        self._btn_scroll_bottom.setToolTip("一覧を一番下までスクロール")
+        set_tooltip(self._btn_scroll_bottom, "Scroll to the bottom", "一覧を一番下までスクロール")
         self._btn_scroll_bottom.clicked.connect(self._scroll_table_to_bottom)
         self._register_secondary_buttons(
             self._btn_row_height_up,
@@ -3366,22 +3761,36 @@ class PlaylistWindow(QMainWindow):
         _preview_title_row.setContentsMargins(0, 0, 0, 0)
         _preview_layout.addWidget(self._preview_title_widget, 0)
 
-        self._preview_title_label = QLabel("No map selected")
+        self._preview_title_label = QLabel(ui_text("No map selected", "マップが選択されていません"))
         self._preview_title_label.setWordWrap(False)
         self._preview_title_label.setStyleSheet("font-weight: 600;")
         _preview_title_row.addWidget(self._preview_title_label, 1)
 
-        self._preview_translate_button = QPushButton("Translate")
+        self._mtran_settings = mtran.load_mtran_settings()
+        self._mtran_toggle = _ToggleSwitch("MTran")
+        self._mtran_toggle.setChecked(self._mtran_settings.enabled)
+        # MTranServer が使えるか（None = まだ分からない）。接続できないと分かったら ToolTip を導入の案内にする
+        self._mtran_available: Optional[bool] = None
+        set_tooltip(self._mtran_toggle, *mtran.toggle_tooltip(None))
+        self._mtran_toggle.toggled.connect(self._on_mtran_toggled)
+        _preview_title_row.addWidget(self._mtran_toggle, 0)
+
+        self._preview_translate_button = QPushButton()
+        set_text(self._preview_translate_button, "Translate", "翻訳")
         self._preview_translate_button.setVisible(True)
         self._preview_translate_button.setEnabled(False)
-        self._preview_translate_button.setToolTip("Translate BeatSaver description with Google")
+        set_tooltip(
+            self._preview_translate_button,
+            "Translate BeatSaver description with Google",
+            "BeatSaver のマップの説明を Google で翻訳",
+        )
         self._preview_translate_button.clicked.connect(self._translate_preview_description)
         self._register_secondary_buttons(self._preview_translate_button)
         _preview_title_row.addWidget(self._preview_translate_button, 0)
 
         self._preview_bsr_button = QPushButton("")
         self._preview_bsr_button.setVisible(False)
-        self._preview_bsr_button.setToolTip("Copy BSR")
+        set_tooltip(self._preview_bsr_button, "Copy BSR", "BSR をコピー")
         self._preview_bsr_button.setProperty("copy_text", "")
         self._preview_bsr_button.clicked.connect(self._copy_preview_bsr)
         self._register_secondary_buttons(self._preview_bsr_button)
@@ -3398,10 +3807,11 @@ class PlaylistWindow(QMainWindow):
         _preview_media_layout.setContentsMargins(0, 0, 0, 0)
         _preview_content_layout.addWidget(_preview_media_col, 0)
 
-        self._preview_image = QLabel("(no cover)")
+        self._preview_image = make_label("(no cover)", "（カバーなし）")
         self._preview_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._preview_image.setFixedSize(160, 160)
-        self._preview_image.setStyleSheet("border: 1px solid #555; background: #1a1a1a;")
+        # 地はどのテーマでも黒なので、「カバーなし」などの文字も明るい色に固定する
+        self._preview_image.setStyleSheet("border: 1px solid #555; background: #1a1a1a; color: #c8c8c8;")
         _preview_media_layout.addWidget(self._preview_image, 0, Qt.AlignmentFlag.AlignTop)
 
         _preview_link_rows = QVBoxLayout()
@@ -3444,9 +3854,33 @@ class PlaylistWindow(QMainWindow):
         self._apply_preview_meta_frame_theme()
         _preview_text_layout.addWidget(self._preview_meta_text, 1)
 
+        self._mtran_status_label = QLabel("")
+        self._mtran_status_label.setWordWrap(True)
+        self._mtran_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._mtran_status_label.setVisible(False)
+        _preview_text_layout.addWidget(self._mtran_status_label, 0)
+        self._mtran_status_buttons = QWidget()
+        _mtran_button_row = QHBoxLayout(self._mtran_status_buttons)
+        _mtran_button_row.setContentsMargins(0, 0, 0, 0)
+        _mtran_button_row.setSpacing(4)
+        self._btn_mtran_retry = QPushButton()
+        set_text(self._btn_mtran_retry, "Retry", "再試行")
+        set_tooltip(self._btn_mtran_retry, "Retry translation", "翻訳をやり直します")
+        self._btn_mtran_retry.clicked.connect(self._retry_mtran_preview)
+        self._btn_mtran_settings = QPushButton()
+        set_text(self._btn_mtran_settings, "Settings", "設定")
+        set_tooltip(self._btn_mtran_settings, "Open translation settings", "翻訳の設定を開きます")
+        self._btn_mtran_settings.clicked.connect(self.settings_requested)
+        self._register_secondary_buttons(self._btn_mtran_retry, self._btn_mtran_settings)
+        _mtran_button_row.addWidget(self._btn_mtran_retry)
+        _mtran_button_row.addWidget(self._btn_mtran_settings)
+        _mtran_button_row.addStretch(1)
+        self._mtran_status_buttons.setVisible(False)
+        _preview_text_layout.addWidget(self._mtran_status_buttons, 0)
+
         self._btn_preview_open = QPushButton("")
         self._btn_preview_open.setEnabled(False)
-        self._btn_preview_open.setToolTip("Open on BeatSaver")
+        set_tooltip(self._btn_preview_open, "Open on BeatSaver", "BeatSaver で開く")
         self._btn_preview_open.setIcon(QIcon(str(RESOURCES_DIR / "beatsaver_logo.png")))
         self._btn_preview_open.setIconSize(QSize(18, 18))
         self._btn_preview_open.setFixedWidth(34)
@@ -3456,7 +3890,7 @@ class PlaylistWindow(QMainWindow):
 
         self._btn_preview_download = QPushButton("")
         self._btn_preview_download.setEnabled(False)
-        self._btn_preview_download.setToolTip("OneClickDownload")
+        set_tooltip(self._btn_preview_download, "OneClickDownload", "OneClickDownload でダウンロード")
         self._btn_preview_download.setIcon(QIcon(str(RESOURCES_DIR / "onclick_download.png")))
         self._btn_preview_download.setIconSize(QSize(18, 18))
         self._btn_preview_download.setFixedWidth(34)
@@ -3469,7 +3903,7 @@ class PlaylistWindow(QMainWindow):
         self._btn_preview_ss_replay.setIcon(QIcon(str(RESOURCES_DIR / "ss_replay_btn.png")))
         self._btn_preview_ss_replay.setIconSize(QSize(18, 18))
         self._btn_preview_ss_replay.setEnabled(False)
-        self._btn_preview_ss_replay.setToolTip("My Replay on ScoreSaber")
+        set_tooltip(self._btn_preview_ss_replay, "My Replay on ScoreSaber", "ScoreSaber で自分のリプレイを開く")
         self._btn_preview_ss_replay.setFixedWidth(34)
         self._btn_preview_ss_replay.clicked.connect(self._open_selected_preview_url)
         self._register_secondary_buttons(self._btn_preview_ss_replay)
@@ -3479,7 +3913,7 @@ class PlaylistWindow(QMainWindow):
         self._btn_preview_ss1_replay.setIcon(QIcon(str(RESOURCES_DIR / "ss_no1_replay_btn.png")))
         self._btn_preview_ss1_replay.setIconSize(QSize(18, 18))
         self._btn_preview_ss1_replay.setEnabled(False)
-        self._btn_preview_ss1_replay.setToolTip("Global #1 Replay on ScoreSaber")
+        set_tooltip(self._btn_preview_ss1_replay, "Global #1 Replay on ScoreSaber", "ScoreSaber で世界1位のリプレイを開く")
         self._btn_preview_ss1_replay.setFixedWidth(34)
         self._btn_preview_ss1_replay.clicked.connect(self._open_selected_preview_url)
         self._register_secondary_buttons(self._btn_preview_ss1_replay)
@@ -3487,7 +3921,7 @@ class PlaylistWindow(QMainWindow):
 
         self._btn_preview_bl = QPushButton("")
         self._btn_preview_bl.setEnabled(False)
-        self._btn_preview_bl.setToolTip("Open on BeatLeader")
+        set_tooltip(self._btn_preview_bl, "Open on BeatLeader", "BeatLeader で開く")
         self._btn_preview_bl.setIcon(QIcon(str(RESOURCES_DIR / "beatleader_logo.webp")))
         self._btn_preview_bl.setIconSize(QSize(18, 18))
         self._btn_preview_bl.setFixedWidth(34)
@@ -3499,7 +3933,7 @@ class PlaylistWindow(QMainWindow):
         self._btn_preview_replay.setIcon(QIcon(str(RESOURCES_DIR / "replay_btn.png")))
         self._btn_preview_replay.setIconSize(QSize(18, 18))
         self._btn_preview_replay.setEnabled(False)
-        self._btn_preview_replay.setToolTip("Open replay")
+        set_tooltip(self._btn_preview_replay, "Open replay", "リプレイを開く")
         self._btn_preview_replay.setFixedWidth(34)
         self._btn_preview_replay.clicked.connect(self._open_selected_preview_url)
         self._register_secondary_buttons(self._btn_preview_replay)
@@ -3509,7 +3943,7 @@ class PlaylistWindow(QMainWindow):
         self._btn_preview_global1_replay.setIcon(QIcon(str(RESOURCES_DIR / "global_no1_replay_btn.png")))
         self._btn_preview_global1_replay.setIconSize(QSize(18, 18))
         self._btn_preview_global1_replay.setEnabled(False)
-        self._btn_preview_global1_replay.setToolTip("Global #1 Replay on BeatLeader")
+        set_tooltip(self._btn_preview_global1_replay, "Global #1 Replay on BeatLeader", "BeatLeader で世界1位のリプレイを開く")
         self._btn_preview_global1_replay.setFixedWidth(34)
         self._btn_preview_global1_replay.clicked.connect(self._open_selected_preview_url)
         self._register_secondary_buttons(self._btn_preview_global1_replay)
@@ -3519,7 +3953,7 @@ class PlaylistWindow(QMainWindow):
         self._btn_preview_local1_replay.setIcon(QIcon(str(RESOURCES_DIR / "local_no1_replay_btn.png")))
         self._btn_preview_local1_replay.setIconSize(QSize(18, 18))
         self._btn_preview_local1_replay.setEnabled(False)
-        self._btn_preview_local1_replay.setToolTip("Local #1 Replay on BeatLeader")
+        set_tooltip(self._btn_preview_local1_replay, "Local #1 Replay on BeatLeader", "BeatLeader で国内1位のリプレイを開く")
         self._btn_preview_local1_replay.setFixedWidth(34)
         self._btn_preview_local1_replay.clicked.connect(self._open_selected_preview_url)
         self._register_secondary_buttons(self._btn_preview_local1_replay)
@@ -3528,9 +3962,9 @@ class PlaylistWindow(QMainWindow):
         # リプレイを開くビューアの切り替え（BeatLeader / ArcViewer）。3行目の左に配置。
         self._replay_viewer_group = QButtonGroup(self)
         self._rb_replay_bl = QRadioButton("BL")
-        self._rb_replay_bl.setToolTip("リプレイを BeatLeader のビューアで開く")
+        set_tooltip(self._rb_replay_bl, "Open replays in the BeatLeader viewer", "リプレイを BeatLeader のビューアで開く")
         self._rb_replay_arc = QRadioButton("Arc")
-        self._rb_replay_arc.setToolTip("リプレイを ArcViewer で開く")
+        set_tooltip(self._rb_replay_arc, "Open replays in ArcViewer", "リプレイを ArcViewer で開く")
         self._replay_viewer_group.addButton(self._rb_replay_bl)
         self._replay_viewer_group.addButton(self._rb_replay_arc)
         self._rb_replay_bl.setChecked(True)
@@ -3550,19 +3984,29 @@ class PlaylistWindow(QMainWindow):
         self._right_splitter.addWidget(_top_pane)
 
         _batch_title_row = QHBoxLayout()
-        _batch_title = QLabel("Batch Export")
+        _batch_title = make_label("Batch Export", "Batch 出力")
         _batch_title.setStyleSheet("font-weight: bold; font-size: 13px;")
         _batch_title_row.addWidget(_batch_title)
         _batch_title_row.addStretch()
-        self._btn_bq_load = QPushButton("⏴ Load")
-        self._btn_bq_load.setToolTip("選択中の1件から Source / Filter / Export Style を復元")
+        self._btn_bq_load = QPushButton()
+        set_text(self._btn_bq_load, "⏴ Load", "⏴ 読み込み")
+        set_tooltip(
+            self._btn_bq_load,
+            "Restore Source / Filter / Export Style from the selected entry",
+            "選択中の1件から「読み込み元」「読み込んだリストの絞り込み」「出力」の設定を復元",
+        )
         self._btn_bq_load.setEnabled(False)
         self._btn_bq_load.clicked.connect(self._batch_restore_selected)
         self._register_secondary_buttons(self._btn_bq_load)
         _batch_title_row.addWidget(self._btn_bq_load)
-        self._btn_preview_cover = QPushButton("🖼️ Playlist Covers")
+        self._btn_preview_cover = QPushButton()
+        set_text(self._btn_preview_cover, "🖼️ Playlist Covers", "🖼️ プレイリストのカバー")
         self._register_secondary_buttons(self._btn_preview_cover)
-        self._btn_preview_cover.setToolTip("出力フォルダを選んで .bplist のカバー画像を一覧表示します")
+        set_tooltip(
+            self._btn_preview_cover,
+            "Select an export folder and view the .bplist cover images",
+            "出力フォルダを選んで .bplist のカバー画像を一覧表示します",
+        )
         self._btn_preview_cover.clicked.connect(self._show_cover_preview)
         _batch_title_row.addWidget(self._btn_preview_cover)
         _top_layout.addLayout(_batch_title_row)
@@ -3571,28 +4015,36 @@ class PlaylistWindow(QMainWindow):
         self._batch_queue_list.setAlternatingRowColors(True)
         self._batch_queue_list.setWordWrap(True)
         self._batch_queue_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self._batch_queue_list.setToolTip("チェックした項目のみ出力されます（行選択でRemove対象）")
+        set_tooltip(
+            self._batch_queue_list,
+            "Export checked entries only (select a row to remove it)",
+            "チェックした項目のみ出力されます（行選択でRemove対象）",
+        )
         _top_layout.addWidget(self._batch_queue_list, 1)
 
         _queue_btn_row = QHBoxLayout()
-        _btn_bq_all = QPushButton("All")
-        _btn_bq_all.setToolTip("すべてを有効化")
+        _btn_bq_all = QPushButton()
+        set_text(_btn_bq_all, "All", "全選択")
+        set_tooltip(_btn_bq_all, "Enable all entries", "すべてを有効化")
         _btn_bq_all.clicked.connect(lambda: self._batch_set_all_enabled(True))
         _queue_btn_row.addWidget(_btn_bq_all)
-        _btn_bq_none = QPushButton("None")
-        _btn_bq_none.setToolTip("すべてを無効化")
+        _btn_bq_none = QPushButton()
+        set_text(_btn_bq_none, "None", "全解除")
+        set_tooltip(_btn_bq_none, "Disable all entries", "すべてを無効化")
         _btn_bq_none.clicked.connect(lambda: self._batch_set_all_enabled(False))
         _queue_btn_row.addWidget(_btn_bq_none)
-        self._batch_count_label = QLabel("0 items")
+        self._batch_count_label = make_label("0 items", "0 件")
         _queue_btn_row.addWidget(self._batch_count_label)
         _queue_btn_row.addStretch()
-        self._btn_bq_remove = QPushButton("Remove")
-        self._btn_bq_remove.setToolTip("選択行を削除")
+        self._btn_bq_remove = QPushButton()
+        set_text(self._btn_bq_remove, "Remove", "削除")
+        set_tooltip(self._btn_bq_remove, "Remove the selected row", "選択行を削除")
         self._btn_bq_remove.setEnabled(False)
         self._btn_bq_remove.clicked.connect(self._batch_remove_selected)
         _queue_btn_row.addWidget(self._btn_bq_remove)
-        _btn_bq_clear = QPushButton("Clear")
-        _btn_bq_clear.setToolTip("すべてを削除")
+        _btn_bq_clear = QPushButton()
+        set_text(_btn_bq_clear, "Clear", "クリア")
+        set_tooltip(_btn_bq_clear, "Remove all entries", "すべてを削除")
         _btn_bq_clear.clicked.connect(self._batch_clear)
         _queue_btn_row.addWidget(_btn_bq_clear)
         self._register_secondary_buttons(_btn_bq_all, _btn_bq_none, self._btn_bq_remove, _btn_bq_clear)
@@ -3600,7 +4052,8 @@ class PlaylistWindow(QMainWindow):
         _top_layout.addLayout(_queue_btn_row)
 
         _export_all_btn_row = QHBoxLayout()
-        self._btn_batch_export_all = QPushButton("📤 Export All")
+        self._btn_batch_export_all = QPushButton()
+        set_text(self._btn_batch_export_all, "📤 Export All", "📤 すべて出力")
         self._btn_batch_export_all.clicked.connect(self._batch_export_all)
         self._btn_batch_export_all.setFixedHeight(26)
         self._btn_batch_export_all.setStyleSheet(
@@ -3618,7 +4071,7 @@ class PlaylistWindow(QMainWindow):
         _bot_layout.setContentsMargins(0, 0, 0, 0)
         self._right_splitter.addWidget(_bot_pane)
 
-        _bot_layout.addWidget(QLabel("Quick Presets:"))
+        _bot_layout.addWidget(make_label("Quick Presets:", "クイックプリセット:"))
 
         self._preset_list_w = _PresetListWidget()
         self._preset_list_w.setAlternatingRowColors(True)
@@ -3631,12 +4084,14 @@ class PlaylistWindow(QMainWindow):
         _bot_layout.addWidget(self._preset_list_w, 1)
 
         _preset_btn_row = QHBoxLayout()
-        _btn_pa = QPushButton("All")
+        _btn_pa = QPushButton()
+        set_text(_btn_pa, "All", "全選択")
         _btn_pa.clicked.connect(
             lambda: [self._preset_list_w.item(i).setCheckState(Qt.CheckState.Checked)
                      for i in range(self._preset_list_w.count())]
         )
-        _btn_pn = QPushButton("None")
+        _btn_pn = QPushButton()
+        set_text(_btn_pn, "None", "全解除")
         _btn_pn.clicked.connect(
             lambda: [self._preset_list_w.item(i).setCheckState(Qt.CheckState.Unchecked)
                      for i in range(self._preset_list_w.count())]
@@ -3644,14 +4099,16 @@ class PlaylistWindow(QMainWindow):
         _preset_btn_row.addWidget(_btn_pa)
         _preset_btn_row.addWidget(_btn_pn)
         _preset_btn_row.addStretch()
-        self._btn_add_presets = QPushButton("➕ Add to Batch")
+        self._btn_add_presets = QPushButton()
+        set_text(self._btn_add_presets, "➕ Add to Batch", "➕ Batch に追加")
         self._register_secondary_buttons(_btn_pa, _btn_pn, self._btn_add_presets)
         self._set_nonshrinking_button_width(_btn_pa, _btn_pn, self._btn_add_presets)
         self._btn_add_presets.clicked.connect(self._batch_add_presets)
         _preset_btn_row.addWidget(self._btn_add_presets)
         _bot_layout.addLayout(_preset_btn_row)
 
-        self._btn_quick_export = QPushButton("📤 Quick Export")
+        self._btn_quick_export = QPushButton()
+        set_text(self._btn_quick_export, "📤 Quick Export", "📤 クイック出力")
         self._btn_quick_export.clicked.connect(self._quick_export_presets)
         self._btn_quick_export.setFixedHeight(26)
         self._btn_quick_export.setStyleSheet(
@@ -3675,7 +4132,7 @@ class PlaylistWindow(QMainWindow):
             self._btn_quick_export.sizeHint().width() + 24,
         ))
 
-        self._right_splitter.setSizes([280, 280, 220])
+        self._right_splitter.setSizes(self._default_right_splitter_sizes())
 
         # ── バッチ状態 ──
         self._export_dir: str = load_playlist_export_dir()
@@ -3736,6 +4193,22 @@ class PlaylistWindow(QMainWindow):
         self._preview_signals.loaded.connect(self._on_preview_loaded)
         self._preview_signals.error.connect(self._on_preview_error)
         self._preview_signals.replay_links_resolved.connect(self._on_preview_replay_links_resolved)
+        self._mtran_network = QNetworkAccessManager(self)
+        self._mtran_network.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self._mtran_reply: Optional[QNetworkReply] = None
+        self._mtran_dialog: Optional[QDialog] = None
+        # 譜面説明の自動翻訳：表示中の説明と設定の組を key にして、別の譜面の訳文を表示しない
+        self._mtran_preview_reply: Optional[QNetworkReply] = None
+        self._mtran_preview_key: Optional[tuple] = None
+        self._mtran_preview_error: Tuple[Optional[tuple], str] = (None, "")
+        self._mtran_translations: Dict[tuple, str] = {}
+        self._mtran_preview_timer = QTimer(self)
+        self._mtran_preview_timer.setSingleShot(True)
+        self._mtran_preview_timer.setInterval(_MTRAN_DELAY_MS)
+        self._mtran_preview_timer.timeout.connect(self._start_mtran_preview)
+        self._mtran_probe_reply: Optional[QNetworkReply] = None
+        # 接続確認は非同期。画面の表示を待たせないよう、起動処理が終わってから送る
+        QTimer.singleShot(0, self, self._probe_mtran)
         self._thumbnail_signals = _ThumbnailSignals()
         self._thumbnail_signals.loaded.connect(self._on_thumbnail_loaded)
         self._thumbnail_signals.error.connect(self._on_thumbnail_error)
@@ -3755,6 +4228,24 @@ class PlaylistWindow(QMainWindow):
         self._installed_beatsaber_dir = ""
         self._installed_level_keys = set()
         self._installed_level_dirs = {}
+        # 同じ key のフォルダが複数あるときのために、key ごとの全フォルダも持つ
+        self._installed_level_all_dirs: Dict[str, List[Path]] = {}
+        self._installed_hash_cache = installed_maps.InstalledHashCache(_INSTALLED_HASH_STORE)
+        # 譜面フォルダのハッシュを別スレッドで計算する（画面のスレッドで多くのフォルダを読むと固まる）
+        self._hash_worker: Optional[threading.Thread] = None
+        self._hash_worker_dirs: List[Path] = []
+        self._hash_worker_timer = QTimer(self)
+        self._hash_worker_timer.setInterval(150)
+        self._hash_worker_timer.timeout.connect(self._poll_hash_worker)
+        # MapMemo のメモ（索引はフォルダを1回列挙して作り、本文は見えている行だけ読む）
+        self._memo_dir: Optional[Path] = None
+        self._memo_index: Dict[str, List[map_memo.MemoFile]] = {}
+        self._memo_index_error = ""
+        self._memo_states: Dict[str, Tuple[List[map_memo.MemoFile], map_memo.MemoState]] = {}
+        self._memo_search_texts: Dict[str, Tuple[List[map_memo.MemoFile], Tuple[str, ...]]] = {}
+        # 表ごとの、最後に描画した entries と、最後に Memo 列で並べたときの値（Export も同じ値で並べる）
+        self._memo_sort_entries: Dict[QTableWidget, List[MapEntry]] = {}
+        self._memo_sort_keys: Dict[QTableWidget, Dict[str, Tuple[int, int]]] = {}
         self._row_height = 34
         self._restored_snapshot_state = None
         self._restored_maps_state = None
@@ -3786,7 +4277,8 @@ class PlaylistWindow(QMainWindow):
         self._beatsaver_meta_completed_hashes = set()
         self._beatsaver_meta_active_hash = ""
         self._preview_description_text = ""
-        self._preview_title_full_text = "No map selected"
+        self._preview_title_full_text = ui_text("No map selected", "マップが選択されていません")
+        self._preview_title_is_placeholder = True
         self._table_render_token = 0
         self._table_render_active = False
         self._pending_restore_entry = None
@@ -3832,7 +4324,8 @@ class PlaylistWindow(QMainWindow):
 
     def _build_source_group(self, root: QVBoxLayout) -> None:
         """Source セクションと Maps 用の BeatSaver load 条件 UI を構築する。"""
-        src_group = QGroupBox("Source")
+        src_group = QGroupBox()
+        set_text(src_group, "Source", "読み込み元")
         src_vbox = QVBoxLayout(src_group)
         src_vbox.setSpacing(4)
         src_vbox.setContentsMargins(6, 16, 6, 4)
@@ -3841,8 +4334,13 @@ class PlaylistWindow(QMainWindow):
         self._source_tabs.setDocumentMode(True)
         self._source_tabs.setStyleSheet(self._source_tabs_stylesheet())
         # タブ行の右端に Default Layout ボタンを配置する
-        self._btn_default_layout = QPushButton("Default Layout")
-        self._btn_default_layout.setToolTip("ウィンドウサイズ・分割位置・行高を既定値に戻す")
+        self._btn_default_layout = QPushButton()
+        set_text(self._btn_default_layout, "Default Layout", "既定のレイアウト")
+        set_tooltip(
+            self._btn_default_layout,
+            "Reset window size, splitter positions, and row height",
+            "ウィンドウサイズ・分割位置・行高を既定値に戻す",
+        )
         self._btn_default_layout.clicked.connect(self._on_default_layout)
         self._source_tabs.setCornerWidget(self._btn_default_layout, Qt.Corner.TopRightCorner)
         src_vbox.addWidget(self._source_tabs)
@@ -3857,15 +4355,16 @@ class PlaylistWindow(QMainWindow):
         maps_layout.setSpacing(4)
         maps_layout.setContentsMargins(0, 0, 0, 0)
 
-        self._source_tab_snapshot_idx = self._source_tabs.addTab(snapshot_tab, "Snapshot")
-        self._source_tab_maps_idx = self._source_tabs.addTab(maps_tab, "Maps")
+        self._source_tab_snapshot_idx = self._source_tabs.addTab(snapshot_tab, ui_text(*term("snapshot")))
+        self._source_tab_maps_idx = self._source_tabs.addTab(maps_tab, ui_text(*term("maps")))
 
         self._src_group = QButtonGroup(self)
         self._rb_ss = QRadioButton(SOURCE_SS)
         self._rb_bl = QRadioButton(SOURCE_BL)
         self._rb_acc_rl = QRadioButton(SOURCE_ACC_RL)
         self._rb_bs = QRadioButton(SOURCE_BS)
-        self._rb_open = QRadioButton(SOURCE_OPEN)
+        self._rb_open = QRadioButton()
+        set_text(self._rb_open, SOURCE_OPEN, "プレイリストを開く")
         self._rb_ss.setChecked(True)
         self._secondary_buttons = []
         self._last_snapshot_source_button = self._rb_ss
@@ -3884,14 +4383,15 @@ class PlaylistWindow(QMainWindow):
         src_row2.addWidget(self._rb_open)
 
         self._open_edit = QLineEdit()
-        self._open_edit.setPlaceholderText(".bplist / .json file path...")
+        set_placeholder(self._open_edit, ".bplist / .json file path...", ".bplist / .json ファイルのパス...")
         self._open_edit.setEnabled(False)
         self._open_edit.setMinimumWidth(240)
-        self._btn_browse = QPushButton("Browse...")
+        self._btn_browse = QPushButton()
+        set_text(self._btn_browse, "Browse...", "参照...")
         self._register_secondary_buttons(self._btn_browse)
         self._btn_browse.setEnabled(False)
         self._btn_browse.clicked.connect(self._browse_bplist)
-        self._svc_label = QLabel("Service:")
+        self._svc_label = make_label("Service:", "サービス:")
         self._svc_label.setEnabled(False)
         self._svc_combo = QComboBox()
         self._svc_combo.addItem("None", userData="none")
@@ -3909,7 +4409,8 @@ class PlaylistWindow(QMainWindow):
 
         self._src_group.addButton(self._rb_bs, 4)
 
-        self._btn_load = QPushButton("⏵  Load")
+        self._btn_load = QPushButton()
+        set_text(self._btn_load, "⏵  Load", "⏵  読み込み")
         self._btn_load.setMinimumHeight(28)
         self._btn_load.setMinimumWidth(90)
         self._btn_load.setStyleSheet(
@@ -3920,7 +4421,8 @@ class PlaylistWindow(QMainWindow):
             " QPushButton:disabled { background-color: #555; color: #aaa; }"
         )
         self._btn_load.clicked.connect(self._on_load_clicked)
-        self._last_load_label = QLabel("Last Loaded: -")
+        self._last_load_label = QLabel()
+        self._show_last_load_text("Last Loaded: -")
         self._last_load_label.setStyleSheet("color: #aaa;")
 
         self._load_footer_widget = QWidget()
@@ -3952,40 +4454,49 @@ class PlaylistWindow(QMainWindow):
         bs_filter_row_bottom = QHBoxLayout()
         bs_filter_row_bottom.setContentsMargins(0, 0, 0, 0)
         bs_filter_row_bottom.setSpacing(8)
-        self._bs_filter_label = QLabel("BeatSaver Load:")
-        self._bs_query_label = QLabel("Query:")
+        self._bs_filter_label = make_label("BeatSaver Load:", "BeatSaver の読み込み:")
+        self._bs_query_label = make_label("Query:", "検索語:")
         self._bs_query_edit = QLineEdit()
-        self._bs_query_edit.setPlaceholderText("Optional BeatSaver API query")
-        self._bs_query_edit.setToolTip("Load時に BeatSaver API へ渡す検索語です。空欄なら新着を対象にします")
+        set_placeholder(self._bs_query_edit, "Optional BeatSaver API query", "BeatSaver API の検索語（任意）")
+        set_tooltip(
+            self._bs_query_edit,
+            "Query sent to BeatSaver on Load. Leave blank for recent maps.",
+            "読み込み時に BeatSaver API へ渡す検索語です。空欄なら新着を対象にします",
+        )
         self._bs_query_edit.setMinimumWidth(180)
-        self._bs_max_label = QLabel("MAX:")
+        self._bs_max_label = make_label("MAX:", "最大:")
         self._bs_max_maps = QSpinBox()
         self._bs_max_maps.setRange(1, 1000)
         self._bs_max_maps.setValue(1000)
-        self._bs_max_maps.setToolTip("Load時に取得する最大件数")
+        set_tooltip(self._bs_max_maps, "Maximum number of maps to fetch on Load", "読み込み時に取得する最大件数")
         self._bs_date_mode_group = QButtonGroup(self)
-        self._bs_all_label = QRadioButton("All")
-        self._bs_all_label.setToolTip("日付で絞り込まない（全期間を対象にする）")
-        self._bs_window_label = QRadioButton("Last")
+        self._bs_all_label = QRadioButton()
+        set_text(self._bs_all_label, "All", "全期間")
+        set_tooltip(self._bs_all_label, "Include all dates", "日付で絞り込まない（全期間を対象にする）")
+        self._bs_window_label = QRadioButton()
+        set_text(self._bs_window_label, "Last", "直近")
         self._bs_days = QSpinBox()
         self._bs_days.setRange(1, 365)
         self._bs_days.setValue(7)
-        self._bs_days.setSuffix(" days")
-        self._bs_days.setToolTip("今日から何日前までを検索対象にするか")
-        self._bs_from_label = QRadioButton("From / To")
+        self._bs_days.setSuffix(ui_text(" days", " 日"))
+        add_language_listener(self._on_ui_language_changed)
+        set_tooltip(self._bs_days, "Number of days to search back from today", "今日から何日前までを検索対象にするか")
+        self._bs_from_label = QRadioButton()
+        set_text(self._bs_from_label, "From / To", "期間")
         self._bs_from_date = QDateEdit()
         self._bs_from_date.setCalendarPopup(True)
         self._bs_from_date.setDisplayFormat("yyyy/MM/dd")
         self._bs_from_date.setMinimumWidth(120)
-        self._bs_from_date.setToolTip("固定の検索開始日")
-        self._bs_to_label = QLabel("To:")
+        set_tooltip(self._bs_from_date, "Fixed start date for the search", "固定の検索開始日")
+        self._bs_to_label = make_label("To:", "〜")
         self._bs_to_date = QDateEdit()
         self._bs_to_date.setCalendarPopup(True)
         self._bs_to_date.setDisplayFormat("yyyy/MM/dd")
         self._bs_to_date.setMinimumWidth(120)
-        self._bs_to_date.setToolTip("固定の検索終了日")
-        self._bs_to_latest_btn = QPushButton("Latest")
-        self._bs_to_latest_btn.setToolTip("To を今日の日付に設定します")
+        set_tooltip(self._bs_to_date, "Fixed end date for the search", "固定の検索終了日")
+        self._bs_to_latest_btn = QPushButton()
+        set_text(self._bs_to_latest_btn, *term("latest"))
+        set_tooltip(self._bs_to_latest_btn, "Set To date to today", "終了日を今日の日付に設定します")
         self._bs_date_mode_group.addButton(self._bs_all_label)
         self._bs_date_mode_group.addButton(self._bs_window_label)
         self._bs_date_mode_group.addButton(self._bs_from_label)
@@ -3993,7 +4504,7 @@ class PlaylistWindow(QMainWindow):
         self._bs_min_rating = QSlider(Qt.Orientation.Horizontal)
         self._bs_min_rating.setRange(0, 100)
         self._bs_min_rating.setValue(50)
-        self._bs_min_rating.setToolTip("BeatSaver rating (%) の下限")
+        set_tooltip(self._bs_min_rating, "Minimum BeatSaver rating (%)", "BeatSaver rating (%) の下限")
         self._bs_min_rating.setFixedWidth(110)
         self._bs_load_filter_label = QLabel("BeatSaver:")
         self._bs_rating_label = QLabel("Rating ≥")
@@ -4005,16 +4516,18 @@ class PlaylistWindow(QMainWindow):
         self._bs_min_votes = QSlider(Qt.Orientation.Horizontal)
         self._bs_min_votes.setRange(0, 1000)
         self._bs_min_votes.setValue(0)
-        self._bs_min_votes.setToolTip("BeatSaver votes の下限")
+        set_tooltip(self._bs_min_votes, "Minimum BeatSaver vote count", "BeatSaver votes の下限")
         self._bs_min_votes.setFixedWidth(110)
         self._bs_votes_value_label = QSpinBox()
         self._bs_votes_value_label.setRange(0, 1000)
         self._bs_votes_value_label.setValue(0)
         self._bs_votes_value_label.setFixedWidth(72)
         self._bs_votes_label = QLabel("Votes ≥")
-        self._cb_bs_unranked = QCheckBox("Unranked only")
+        self._cb_bs_unranked = QCheckBox()
+        set_text(self._cb_bs_unranked, "Unranked only", "Unranked のみ")
         self._cb_bs_unranked.setChecked(True)
-        self._cb_bs_no_ai = QCheckBox("Exclude AI")
+        self._cb_bs_no_ai = QCheckBox()
+        set_text(self._cb_bs_no_ai, "Exclude AI", "AI を除外")
         self._cb_bs_no_ai.setChecked(True)
         bs_filter_row_top.addWidget(self._bs_query_label)
         bs_filter_row_top.addWidget(self._bs_query_edit)
@@ -4078,7 +4591,8 @@ class PlaylistWindow(QMainWindow):
 
     def _build_filter_group(self, root: QVBoxLayout) -> None:
         """Loaded List Filter セクションを構築する。"""
-        filter_group = QGroupBox("Loaded List Filter")
+        filter_group = QGroupBox()
+        set_text(filter_group, "Loaded List Filter", "読み込んだリストの絞り込み")
         filter_layout = QVBoxLayout(filter_group)
         filter_layout.setSpacing(6)
         filter_layout.setContentsMargins(6, 16, 6, 9)
@@ -4109,7 +4623,7 @@ class PlaylistWindow(QMainWindow):
         self._star_max.valueChanged.connect(self._apply_filter)
         filter_row1.addWidget(self._star_max)
 
-        self._cat_filter_label = QLabel("Category:")
+        self._cat_filter_label = make_label("Category:", "カテゴリ:")
         self._cat_filter_label.setVisible(False)
         filter_row1.addWidget(self._cat_filter_label)
         self._cb_cat_true = QCheckBox("True")
@@ -4162,7 +4676,11 @@ class PlaylistWindow(QMainWindow):
         self._mapper_played_filter_slider.setRange(0, 5000)
         self._mapper_played_filter_slider.setValue(0)
         self._mapper_played_filter_slider.setFixedWidth(110)
-        self._mapper_played_filter_slider.setToolTip("Mapper Played cache count の下限")
+        set_tooltip(
+            self._mapper_played_filter_slider,
+            "Minimum cached Mapper Played count",
+            "保存済みの Mapper Played の数の下限",
+        )
         self._mapper_played_filter_slider.valueChanged.connect(self._on_mapper_played_filter_changed)
         self._mapper_played_filter_value = QSpinBox()
         self._mapper_played_filter_value.setRange(0, 5000)
@@ -4189,41 +4707,72 @@ class PlaylistWindow(QMainWindow):
         self._apply_bs_date_mode_ui()
         self._set_bs_rating_value(50)
         self._set_bs_votes_value(0)
-        self._count_label = QLabel("0 maps")
+        self._count_label = make_label("0 maps", "0 マップ")
         filter_row1.addWidget(self._count_label)
 
-        filter_row2.addWidget(QLabel("🔍 Song: "))
+        filter_row2.addWidget(make_label("🔍 Song: ", "🔍 曲: "))
         self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("Filter loaded rows by song / author / mapper...")
-        self._search_edit.setToolTip("Load後の一覧を絞り込みます。スペース区切りで複数キーワードのAND検索ができます")
-        self._search_edit.setMinimumWidth(180)
+        set_placeholder(self._search_edit, "Filter loaded rows by song / author / mapper...", "曲名・作者・マッパーで絞り込み...")
+        set_tooltip(
+            self._search_edit,
+            "Filter the loaded list. Separate keywords with spaces to match all of them.",
+            "読み込み後の一覧を絞り込みます。スペース区切りで複数キーワードのAND検索ができます",
+        )
+        # 入力欄を2つ並べても、ウィンドウの最小の幅がほとんど増えないようにする
+        self._search_edit.setMinimumWidth(64)
         self._search_edit.textChanged.connect(self._apply_filter)
         filter_row2.addWidget(self._search_edit)
+        filter_row2.addWidget(make_label("📝 Memo:", "📝 メモ:"))
+        self._memo_search_edit = QLineEdit()
+        set_placeholder(self._memo_search_edit, "Filter by memo text...", "メモの文字で絞り込み...")
+        set_tooltip(self._memo_search_edit, *_MEMO_SEARCH_TOOLTIP)
+        self._memo_search_edit.setMinimumWidth(64)
+        self._memo_search_warning = self._memo_search_edit.addAction(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning),
+            QLineEdit.ActionPosition.TrailingPosition,
+        )
+        self._memo_search_warning.setVisible(False)
+        self._memo_search_edit.textChanged.connect(self._apply_filter)
+        filter_row2.addWidget(self._memo_search_edit)
 
-        filter_row2.addSpacing(20)
-        filter_row2.addWidget(QLabel("Status:"))
-        self._cb_sts_cleared = QCheckBox("Cleared ✔")
+        filter_row2.addSpacing(8)
+        filter_row2.addWidget(make_label("Status:", "状態:"))
+        self._cb_sts_cleared = QCheckBox()
+        set_text(self._cb_sts_cleared, "Cleared ✔", "クリア ✔")
         self._cb_sts_cleared.setChecked(True)
         self._cb_sts_cleared.toggled.connect(self._apply_filter)
         self._cb_sts_nf = QCheckBox("NF ⚠")
         self._cb_sts_nf.setChecked(True)
         self._cb_sts_nf.toggled.connect(self._apply_filter)
-        self._cb_sts_unplayed = QCheckBox("Unplayed ✖")
+        self._cb_sts_unplayed = QCheckBox()
+        set_text(self._cb_sts_unplayed, "Unplayed ✖", "未プレイ ✖")
         self._cb_sts_unplayed.setChecked(True)
         self._cb_sts_unplayed.toggled.connect(self._apply_filter)
-        self._cb_sts_queued = QCheckBox("Que [Q]")
+        self._cb_sts_queued = QCheckBox()
+        set_text(self._cb_sts_queued, "Que [Q]", "キュー [Q]")
         self._cb_sts_queued.setChecked(False)
         self._cb_sts_queued.toggled.connect(self._apply_filter)
-        self._cb_bs_not_downloaded = QCheckBox("Not downloaded")
+        self._cb_bs_not_downloaded = QCheckBox()
+        set_text(self._cb_bs_not_downloaded, "Not downloaded", "未ダウンロード")
         self._cb_bs_not_downloaded.setChecked(True)
-        self._cb_bs_not_downloaded.setToolTip("Beat Saber に未ダウンロードの譜面を表示します")
+        set_tooltip(
+            self._cb_bs_not_downloaded,
+            "Show maps not downloaded to Beat Saber",
+            "Beat Saber に未ダウンロードのマップを表示します",
+        )
         self._cb_bs_not_downloaded.toggled.connect(self._apply_filter)
-        self._cb_bs_downloaded = QCheckBox("Downloaded")
+        self._cb_bs_downloaded = QCheckBox()
+        set_text(self._cb_bs_downloaded, "Downloaded", "ダウンロード済み")
         self._cb_bs_downloaded.setChecked(True)
-        self._cb_bs_downloaded.setToolTip("Beat Saber にダウンロード済みの譜面を表示します")
+        set_tooltip(self._cb_bs_downloaded, "Show maps downloaded to Beat Saber", "Beat Saber にダウンロード済みのマップを表示します")
         self._cb_bs_downloaded.toggled.connect(self._apply_filter)
-        self._cb_top_diff_only = QCheckBox("Highest diff only")
-        self._cb_top_diff_only.setToolTip("複数難易度がある場合、最高難易度の譜面のみを表示します")
+        self._cb_top_diff_only = QCheckBox()
+        set_text(self._cb_top_diff_only, "Highest diff only", "最高難易度のみ")
+        set_tooltip(
+            self._cb_top_diff_only,
+            "Show only the highest difficulty when a map has multiple difficulties",
+            "複数難易度がある場合、最高難易度のマップのみを表示します",
+        )
         self._cb_top_diff_only.setChecked(self._highest_diff_only_snapshot)
         self._cb_top_diff_only.toggled.connect(self._on_top_diff_only_toggled)
         filter_row2.addWidget(self._cb_sts_cleared)
@@ -4234,7 +4783,8 @@ class PlaylistWindow(QMainWindow):
         filter_row2.addWidget(self._cb_bs_downloaded)
         filter_row2.addWidget(self._cb_top_diff_only)
         filter_row2.addStretch()
-        self._btn_filter_reset = QPushButton("Reset")
+        self._btn_filter_reset = QPushButton()
+        set_text(self._btn_filter_reset, "Reset", "リセット")
         self._register_secondary_buttons(self._btn_filter_reset)
         self._btn_filter_reset.clicked.connect(self._on_reset_filters_clicked)
         filter_row2.addWidget(self._btn_filter_reset)
@@ -4245,18 +4795,22 @@ class PlaylistWindow(QMainWindow):
 
     def _build_export_group(self, root: QVBoxLayout) -> None:
         """Export セクションを構築する。"""
-        export_group = QGroupBox("Export")
+        export_group = QGroupBox()
+        set_text(export_group, "Export", "出力")
         export_row = QHBoxLayout(export_group)
         export_row.setSpacing(12)
 
-        export_row.addWidget(QLabel("Style:  "))
+        export_row.addWidget(make_label("Style:  ", "形式:  "))
         self._export_style_grp = QButtonGroup(self)
-        self._rb_exp_single = QRadioButton("Single file")
-        self._rb_exp_single.setToolTip("単一ファイルとして出力します")
-        self._rb_exp_split = QRadioButton("Split by ★")
-        self._rb_exp_split.setToolTip("★ごとにファイルを分割して出力します")
-        self._rb_exp_split_alt = QRadioButton("Split by Month")
-        self._rb_exp_split_alt.setToolTip("月ごとにファイルを分割して出力します")
+        self._rb_exp_single = QRadioButton()
+        set_text(self._rb_exp_single, "Single file", "1 ファイル")
+        set_tooltip(self._rb_exp_single, "Export as a single file", "単一ファイルとして出力します")
+        self._rb_exp_split = QRadioButton()
+        set_text(self._rb_exp_split, "Split by ★", "★ごとに分割")
+        set_tooltip(self._rb_exp_split, "Export a separate file for each star rating", "★ごとにファイルを分割して出力します")
+        self._rb_exp_split_alt = QRadioButton()
+        set_text(self._rb_exp_split_alt, "Split by Month", "月ごとに分割")
+        set_tooltip(self._rb_exp_split_alt, "Export a separate file for each month", "月ごとにファイルを分割して出力します")
         self._rb_exp_split_alt.setVisible(False)
 
         self._rb_exp_single.setChecked(True)
@@ -4268,31 +4822,41 @@ class PlaylistWindow(QMainWindow):
         export_row.addWidget(self._rb_exp_split_alt)
 
         export_row.addSpacing(16)
-        export_row.addWidget(QLabel("Sort:"))
+        export_row.addWidget(make_label("Sort:", "並び順:"))
         self._sort_label = QLabel("★ ↑")
         self._sort_label.setStyleSheet("color: #aaa; font-style: italic;")
-        self._sort_label.setToolTip("テーブルヘッダをクリックしてソートを変えるとここに反映されます")
+        set_tooltip(
+            self._sort_label,
+            "Click a table header to change the sort order shown here",
+            "テーブルヘッダをクリックしてソートを変えるとここに反映されます",
+        )
         export_row.addWidget(self._sort_label)
 
         self._export_info_label = QLabel("")
         export_row.addWidget(self._export_info_label)
         export_row.addStretch()
 
-        self._btn_export = QPushButton("📤 Export")
-        self._btn_export.setToolTip(
-            "Content と Style の条件に従って bplist を出力します。\n"
-            "フィルタ中の範囲が対象です。\n"
-            "分割出力の場合は保存フォルダを選択してください。"
+        self._btn_export = QPushButton()
+        set_text(self._btn_export, "📤 Export", "📤 出力")
+        set_tooltip(
+            self._btn_export,
+            "Export the filtered maps to bplist using the selected Content and Style.\n"
+            "Choose a destination folder when splitting the output.",
+            "絞り込み中のマップを、選んだ「形式」と「並び順」で bplist に出力します。\n"
+            "分割出力の場合は保存フォルダを選択してください。",
         )
         self._btn_export.clicked.connect(self._on_export)
         self._apply_export_button_theme()
         export_row.addWidget(self._btn_export)
 
-        self._btn_add_to_batch = QPushButton("➕ Add to Batch")
+        self._btn_add_to_batch = QPushButton()
+        set_text(self._btn_add_to_batch, "➕ Add to Batch", "➕ Batch に追加")
         self._register_secondary_buttons(self._btn_add_to_batch)
-        self._btn_add_to_batch.setToolTip(
-            "フィルタ中のマップを Batch Export キューに追加します。\n"
-            "Content / Style の設定が反映されます。"
+        set_tooltip(
+            self._btn_add_to_batch,
+            "Add the filtered maps to the Batch Export queue with the selected Content and Style.",
+            "絞り込み中のマップを Batch 出力のキューに追加します。\n"
+            "「形式」「並び順」の設定も反映されます。",
         )
         self._btn_add_to_batch.clicked.connect(self._add_to_batch)
         export_row.addWidget(self._btn_add_to_batch)
@@ -4308,6 +4872,13 @@ class PlaylistWindow(QMainWindow):
         if app is not None:
             app.removeEventFilter(self)
             app.installEventFilter(self)
+        # 閉じている間は翻訳を要求しないので、開いたときに表示中の譜面説明を翻訳する
+        if not event.spontaneous():
+            self._show_preview_description()
+            # 導入の案内を出しているときは、閉じている間に MTranServer を入れた・起動したかを確かめ直す
+            self._reprobe_mtran_if_unavailable()
+        # 非表示中に一覧が再構築された場合は、表示後の行にボタンを補う。
+        self._schedule_hydrate(self._table)
         if self._initial_restore_started:
             return
         self._initial_restore_started = True
@@ -4320,10 +4891,16 @@ class PlaylistWindow(QMainWindow):
         skip_snapshot_restore = self._skip_initial_snapshot_restore
         self._skip_initial_snapshot_restore = False
         if has_saved_playlist_window_state():
-            self._show_load_progress_dialog("Loading saved view...")
+            self._show_load_progress_dialog(ui_text("Loading saved view...", "保存した表示を読み込み中..."))
             close_progress = True
         try:
+            self._right_sizes_restored = False
             self._load_window_state()
+            # 保存した大きさ・既定の大きさが作業領域より大きいときは収める
+            self._fit_window_to_screen()
+            if not self._right_sizes_restored:
+                # 保存が無いときは、表示後の高さで譜面詳細を中身に要る高さにする
+                self._apply_default_right_splitter_sizes()
             if self._initial_center_pending:
                 self._center_on_screen()
                 self._initial_center_pending = False
@@ -4335,7 +4912,7 @@ class PlaylistWindow(QMainWindow):
                 # 空の Maps タブを即座に表示する（すぐ Search するため）。
                 self._restored_maps_state = None
             if self._is_maps_tab() and self._restored_maps_state:
-                self._show_load_progress_dialog("Restoring Maps view...")
+                self._show_load_progress_dialog(ui_text(f"Restoring {term('maps')[0]} view...", f"{term('maps')[1]}の表示を復元中..."))
                 self._schedule_deferred_maps_restore()
                 close_progress = False
             self._update_filter_export_ui()
@@ -4364,7 +4941,7 @@ class PlaylistWindow(QMainWindow):
     def _restore_saved_maps_state_deferred(self) -> None:
         """保存済み Maps 一覧の復元を進捗ダイアログ付きで実行する。"""
         self._deferred_maps_restore_scheduled = False
-        self._show_load_progress_dialog("Restoring Maps view...")
+        self._show_load_progress_dialog(ui_text(f"Restoring {term('maps')[0]} view...", f"{term('maps')[1]}の表示を復元中..."))
         try:
             self._restore_saved_maps_state()
         finally:
@@ -4389,6 +4966,9 @@ class PlaylistWindow(QMainWindow):
         """Playlist / Maps 共通の一覧テーブルを初期設定込みで生成する。"""
         table = _PlaylistTableWidget(0, _COL_COUNT, self)
         table.setHorizontalHeaderLabels(_COL_LABELS)
+        # Memo 列は、ほかの列から移って最初に押したときは新しい順
+        memo_header = table.horizontalHeaderItem(_COL_MEMO)
+        memo_header.setData(Qt.ItemDataRole.InitialSortOrderRole, Qt.SortOrder.DescendingOrder.value)
         _deleg = _NoFocusItemDelegate(table)
         table.setItemDelegate(_deleg)
         table.viewport().installEventFilter(_deleg)
@@ -4409,6 +4989,10 @@ class PlaylistWindow(QMainWindow):
         table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        # Qt が並べ替える前に Memo 列の値を更新するため、setSortingEnabled より先につなぐ
+        table.horizontalHeader().sortIndicatorChanged.connect(
+            lambda col, order, current_table=table: self._on_sort_indicator_changed(current_table, col, order)
+        )
         table.setSortingEnabled(True)
         table.setAlternatingRowColors(True)
         table.setShowGrid(False)
@@ -4426,8 +5010,9 @@ class PlaylistWindow(QMainWindow):
         table.setColumnWidth(_COL_STATUS, 52)
         table.setColumnWidth(_COL_COVER, self._thumbnail_edge_size())
         table.setColumnWidth(_COL_SONG, 260)
-        table.setColumnWidth(_COL_ONECLICK, 46)
-        table.setColumnWidth(_COL_DELETE, 46)
+        table.setColumnWidth(_COL_MEMO, _BUTTON_COLUMN_WIDTH)
+        table.setColumnWidth(_COL_ONECLICK, _BUTTON_COLUMN_WIDTH)
+        table.setColumnWidth(_COL_DELETE, _BUTTON_COLUMN_WIDTH)
         table.setColumnWidth(_COL_SOURCE_DATE, 112)
         table.setColumnWidth(_COL_DURATION, 40)
         table.setColumnWidth(_COL_DIFF, 26)
@@ -4470,7 +5055,23 @@ class PlaylistWindow(QMainWindow):
         table.itemSelectionChanged.connect(self._update_preview_from_selection)
         table.itemSelectionChanged.connect(table.viewport().update)
         table.verticalScrollBar().valueChanged.connect(lambda _value, current_table=table: self._hydrate_visible_row_widgets(current_table))
+        # リサイズで新しく見えるようになった行にもセルウィジェットを作る
+        table.verticalScrollBar().rangeChanged.connect(
+            lambda *_args, current_table=table: self._schedule_hydrate(current_table)
+        )
         return table
+
+    def _schedule_hydrate(self, table: QTableWidget) -> None:
+        """イベントループへ戻ってから、見えている行のセルウィジェットを作る。"""
+        QTimer.singleShot(0, table, lambda: self._hydrate_visible_row_widgets(table))
+
+    def _on_sort_indicator_changed(self, table: QTableWidget, col: int, order: Qt.SortOrder) -> None:
+        """Memo 列なら並べ替えの前に最新のメモを読む。並べ替え後に見える行のセルウィジェットも作る。"""
+        if col == _COL_MEMO:
+            self._refresh_memo_index()
+            self._capture_memo_sort_keys(table)
+            self._set_memo_sort_values(table, order)
+        self._schedule_hydrate(table)
 
     def _visible_snapshot_service_columns(self) -> Dict[str, Tuple[int, ...]]:
         """Snapshot タブでサービス別に表示する列グループ定義を返す。"""
@@ -4502,7 +5103,7 @@ class PlaylistWindow(QMainWindow):
         col: int,
         text: str,
         icon_path: Optional[Path] = None,
-        tooltip: Optional[str] = None,
+        tooltip: Optional[Tuple[str, str]] = None,
     ) -> None:
         """指定列のヘッダ文言・アイコン・ツールチップをまとめて更新する。"""
         item = self._table.horizontalHeaderItem(col)
@@ -4510,7 +5111,8 @@ class PlaylistWindow(QMainWindow):
             item = QTableWidgetItem()
             self._table.setHorizontalHeaderItem(col, item)
         item.setText(text)
-        item.setToolTip(tooltip or text)
+        english, japanese = tooltip or (text, _HEADER_TOOLTIP_JA.get(text, text))
+        set_tooltip(item, english, japanese)
         if icon_path is not None and icon_path.exists():
             item.setIcon(QIcon(str(icon_path)))
         else:
@@ -4537,16 +5139,18 @@ class PlaylistWindow(QMainWindow):
             self._all_entries = self._maps_all_entries
             self._filtered = self._maps_filtered
             self._table_stack.setCurrentWidget(self._maps_table)
-            self._last_load_label.setText(self._maps_last_load_text)
+            self._show_last_load_text(self._maps_last_load_text)
         else:
             self._table = self._snapshot_table
             self._all_entries = self._snapshot_all_entries
             self._filtered = self._snapshot_filtered
             self._table_stack.setCurrentWidget(self._snapshot_table)
-            self._last_load_label.setText(self._snapshot_last_load_text)
+            self._show_last_load_text(self._snapshot_last_load_text)
         if self._table.rowCount() != len(self._filtered):
             self._refresh_table(self._filtered)
-        self._count_label.setText(f"{len(self._filtered):,} maps")
+        # 隠れている間に作り直された表は、見えている行のセルウィジェットがまだ無い
+        self._schedule_hydrate(self._table)
+        set_text(self._count_label, f"{len(self._filtered):,} maps", f"{len(self._filtered):,} マップ")
         self._update_sort_label()
         self._update_selection_status()
         self._update_beatsaver_cache_status()
@@ -4588,18 +5192,20 @@ class PlaylistWindow(QMainWindow):
         inflight = len(self._beatsaver_meta_inflight_hashes)
         pending = len(self._beatsaver_meta_pending_set)
         if error_text:
-            self._beatsaver_cache_status_label.setText(f"BeatSaver cache: {error_text}")
+            set_text(self._beatsaver_cache_status_label, f"BeatSaver cache: {error_text}", f"BeatSaver キャッシュ: {error_text}")
             return
         if total <= 0:
-            self._beatsaver_cache_status_label.setText("BeatSaver cache: idle")
+            set_text(self._beatsaver_cache_status_label, "BeatSaver cache: idle", "BeatSaver キャッシュ: 待機中")
             return
         if inflight > 0 or pending > 0:
             active_text = f", active hash: {self._beatsaver_meta_active_hash[:12]}" if self._beatsaver_meta_active_hash else ""
-            self._beatsaver_cache_status_label.setText(
-                f"BeatSaver cache: {done}/{total} done, {inflight} active, {pending} queued{active_text}"
+            set_text(
+                self._beatsaver_cache_status_label,
+                f"BeatSaver cache: {done}/{total} done, {inflight} active, {pending} queued{active_text}",
+                f"BeatSaver キャッシュ: {done}/{total} 完了、{inflight} 取得中、{pending} 待ち{active_text}",
             )
             return
-        self._beatsaver_cache_status_label.setText(f"BeatSaver cache: {done}/{total} done")
+        set_text(self._beatsaver_cache_status_label, f"BeatSaver cache: {done}/{total} done", f"BeatSaver キャッシュ: {done}/{total} 完了")
 
     def _update_bl_mapper_cache_status(self, error_text: str = "") -> None:
         """Mapper Played cache の有無と取得日時をステータス表示へ反映する。"""
@@ -4610,20 +5216,22 @@ class PlaylistWindow(QMainWindow):
         self._btn_mapper_top.setVisible(is_maps)
         self._btn_mapper_top.setEnabled(bool(self._steam_id))
         if error_text:
-            self._bl_mapper_cache_status_label.setText(f"Mapper cache: {error_text}")
+            set_text(self._bl_mapper_cache_status_label, f"Mapper cache: {error_text}", f"Mapper キャッシュ: {error_text}")
             return
         if not self._steam_id:
-            self._bl_mapper_cache_status_label.setText("Mapper cache: N/A")
+            set_text(self._bl_mapper_cache_status_label, "Mapper cache: N/A", "Mapper キャッシュ: N/A")
             return
         cache_data = load_bl_mapper_played_cache(self._steam_id)
         if cache_data is None:
-            self._bl_mapper_cache_status_label.setText("Mapper cache: none")
+            set_text(self._bl_mapper_cache_status_label, "Mapper cache: none", "Mapper キャッシュ: なし")
             return
         fetched_at_text = _format_cache_timestamp_local(str(cache_data.get("fetched_at") or ""))
         unique_mappers = int(cache_data.get("unique_mappers") or 0)
         total_maps = int(cache_data.get("total_ranked_played_maps") or 0)
-        self._bl_mapper_cache_status_label.setText(
-            f"Mapper cache: {fetched_at_text} / {unique_mappers:,} mappers / {total_maps:,} maps"
+        set_text(
+            self._bl_mapper_cache_status_label,
+            f"Mapper cache: {fetched_at_text} / {unique_mappers:,} mappers / {total_maps:,} maps",
+            f"Mapper キャッシュ: {fetched_at_text} / {unique_mappers:,} マッパー / {total_maps:,} マップ",
         )
 
     def _queue_beatsaver_cache_entries(
@@ -4779,21 +5387,89 @@ class PlaylistWindow(QMainWindow):
 
     def _on_default_layout(self) -> None:
         """ウィンドウサイズ・分割位置・行高を既定値に戻す。"""
-        self.resize(1652, 910)
+        if self.isMaximized() or self.isFullScreen():
+            # 最大化のままだと、解除したときの大きさが作業領域に収まらないので先に戻す
+            self.showNormal()
+        self.resize(*self._DEFAULT_WINDOW_SIZE)
+        # 既定の高さでも、タイトルバーを含めてタスクバーの上に収まるようにする
+        self._fit_window_to_screen()
         self._splitter.setSizes([1249, 390])
-        self._right_splitter.setSizes([280, 280, 220])
+        self._apply_default_right_splitter_sizes()
         self._row_height = 34
         self._apply_row_height(refresh_table=True)
         self._apply_default_column_widths()
         self._save_window_state()
 
+        # ウィンドウの大きさの変更が反映された後の高さで、右側の分割を取り直して保存する
+        def _reapply() -> None:
+            self._apply_default_right_splitter_sizes()
+            self._save_window_state()
+
+        QTimer.singleShot(0, _reapply)
+
+    # 既定のウィンドウの大きさ（タイトルバー・枠を除く）。作業領域に入らないときは縮める
+    _DEFAULT_WINDOW_SIZE = (1652, 910)
+    # 右側の Batch 出力とクイックプリセットに分ける高さの比
+    _DEFAULT_RIGHT_LOWER_RATIO = (280, 220)
+    # 枠がまだ付いていない（表示前）ときに見込む Windows の枠の大きさ（左右計・上下計）
+    _FALLBACK_FRAME_EXTRA = (16, 40)
+    # 枠の大きさの丸めの誤差に見込む論理ピクセル
+    _FRAME_ROUNDING_ALLOWANCE = 2
+
+    def _fit_window_to_screen(self) -> None:
+        """ウィンドウをタイトルバー・枠を含めて画面の作業領域（タスクバーを除く範囲）に収める。
+
+        大きさは作業領域より大きいときだけ縮め、最小の大きさは下回らない。
+        はみ出した位置は作業領域の中へ戻す。
+        """
+        if self.isMaximized() or self.isFullScreen():
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        frame = self.frameGeometry()
+        geo = self.geometry()
+        extra_w = frame.width() - geo.width()
+        extra_h = frame.height() - geo.height()
+        if extra_h <= 0:
+            extra_w, extra_h = self._FALLBACK_FRAME_EXTRA
+        # 125% や 150% では枠の大きさが論理ピクセルに丸められて小さく出るので、少し余分に見込む
+        extra_w += self._FRAME_ROUNDING_ALLOWANCE
+        extra_h += self._FRAME_ROUNDING_ALLOWANCE
+        width = min(self.width(), max(self.minimumWidth(), avail.width() - extra_w))
+        height = min(self.height(), max(self.minimumHeight(), avail.height() - extra_h))
+        if (width, height) != (self.width(), self.height()):
+            self.resize(width, height)
+        frame_w = width + extra_w
+        frame_h = height + extra_h
+        x = max(avail.left(), min(frame.left(), avail.left() + avail.width() - frame_w))
+        y = max(avail.top(), min(frame.top(), avail.top() + avail.height() - frame_h))
+        if (x, y) != (frame.left(), frame.top()):
+            self.move(x, y)
+
+    def _default_right_splitter_sizes(self) -> List[int]:
+        """右側の分割の既定値。譜面詳細は中身に要る高さだけにし、残りを Batch とプリセットに分ける。"""
+        preview = self._preview_pane.minimumSizeHint().height()
+        upper, lower = self._DEFAULT_RIGHT_LOWER_RATIO
+        total = sum(self._right_splitter.sizes())
+        rest = total - preview
+        if total <= 0 or rest < upper + lower:
+            return [preview, upper, lower]
+        batch = rest * upper // (upper + lower)
+        return [preview, batch, rest - batch]
+
+    def _apply_default_right_splitter_sizes(self) -> None:
+        """右側の分割を既定値にする。"""
+        self._right_splitter.setSizes(self._default_right_splitter_sizes())
+
     # 既定の列幅（cache/playlist_window.json の実測値。0 は非表示列でスキップ）
     _DEFAULT_SNAPSHOT_COLUMN_WIDTHS = [
-        52, 34, 215, 0, 0, 78, 42, 26, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        52, 34, 215, _BUTTON_COLUMN_WIDTH, 0, 0, 78, 42, 26, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 110, 70, 58, 64, 52, 60, 0, 0, 0, 32, 45, 120, 109, 0, 0, 0,
     ]
     _DEFAULT_MAPS_COLUMN_WIDTHS = [
-        52, 34, 236, 46, 46, 112, 42, 26, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        52, 34, 236, _BUTTON_COLUMN_WIDTH, _BUTTON_COLUMN_WIDTH, _BUTTON_COLUMN_WIDTH, 112, 42, 26, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 97, 32, 32, 0, 0, 120, 120, 54, 106, 32,
     ]
 
@@ -4808,8 +5484,18 @@ class PlaylistWindow(QMainWindow):
         return [table.columnWidth(i) for i in range(table.columnCount())]
 
     @staticmethod
+    def _migrate_column_widths(widths):
+        """版の無い保存値の Memo 列が以前の既定幅なら、今の既定幅に直す。ほかの列と、ユーザーが変えた幅は残す。"""
+        if isinstance(widths, list) and len(widths) == _COL_COUNT and widths[_COL_MEMO] == _OLD_MEMO_COLUMN_WIDTH:
+            return widths[:_COL_MEMO] + [_BUTTON_COLUMN_WIDTH] + widths[_COL_MEMO + 1:]
+        return widths
+
+    @staticmethod
     def _apply_column_widths(table, widths) -> None:
         """保存済みの列幅をテーブルへ適用する（列数が一致する場合のみ）。"""
+        if isinstance(widths, list) and len(widths) == _COL_COUNT - 1:
+            # Memo 列を追加する前（42 列）の保存値。Memo の位置に既定幅を補い、ほかの列幅は引き継ぐ
+            widths = widths[:_COL_MEMO] + [_BUTTON_COLUMN_WIDTH] + widths[_COL_MEMO:]
         if not isinstance(widths, list) or len(widths) != table.columnCount():
             return
         for i, w in enumerate(widths):
@@ -4826,6 +5512,7 @@ class PlaylistWindow(QMainWindow):
             payload["window_height"] = self.height()
             payload["row_height"] = self._row_height
             payload["snapshot_column_widths"] = self._column_widths(self._snapshot_table)
+            payload["column_widths_rev"] = _COLUMN_WIDTHS_REV
             payload["maps_column_widths"] = self._column_widths(self._maps_table)
             payload["last_load_text_snapshot"] = self._snapshot_last_load_text
             payload["last_load_text_maps"] = self._maps_last_load_text
@@ -4876,8 +5563,15 @@ class PlaylistWindow(QMainWindow):
         right_sizes = data.get("right_splitter_sizes")
         if isinstance(right_sizes, list) and len(right_sizes) == 3:
             self._right_splitter.setSizes([int(s) for s in right_sizes])
-        self._apply_column_widths(self._snapshot_table, data.get("snapshot_column_widths"))
-        self._apply_column_widths(self._maps_table, data.get("maps_column_widths"))
+            self._right_sizes_restored = True
+        for table, key in (
+            (self._snapshot_table, "snapshot_column_widths"),
+            (self._maps_table, "maps_column_widths"),
+        ):
+            widths = data.get(key)
+            if "column_widths_rev" not in data:
+                widths = self._migrate_column_widths(widths)
+            self._apply_column_widths(table, widths)
         if isinstance(row_height, int):
             self._row_height = max(18, min(row_height, 64))
             self._apply_row_height(refresh_table=False)
@@ -5018,6 +5712,29 @@ class PlaylistWindow(QMainWindow):
 
     def _source_tabs_stylesheet(self) -> str:
         """Snapshot / Maps タブに適用するテーマ別スタイルシートを返す。"""
+        if is_crystal() and is_dark():
+            return (
+                "QTabWidget::pane { border: 0; margin: 0; padding: 0; }"
+                "QTabBar::tab { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                " stop:0 #1b3c66, stop:1 #10284a); color: #bcd6ee; border: 1px solid #2c5f92;"
+                " border-bottom: 0; border-top-left-radius: 4px; border-top-right-radius: 4px;"
+                " padding: 6px 14px; margin-right: 2px; }"
+                "QTabBar::tab:hover { background: #1f4f80; color: #ffffff; border-color: #8fe6ff; }"
+                "QTabBar::tab:selected { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                " stop:0 #3fb6d8, stop:1 #1c6a9a); color: #ffffff; border-color: #9cf2ff; font-weight: 600; }"
+            )
+        if is_crystal():
+            return (
+                "QTabWidget::pane { border: 0; margin: 0; padding: 0; }"
+                "QTabBar::tab { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                " stop:0 #ffffff, stop:1 #e2f1f9); color: #35587e; border: 1px solid #a9d3e8;"
+                " border-bottom: 0; border-top-left-radius: 4px; border-top-right-radius: 4px;"
+                " padding: 6px 14px; margin-right: 2px; }"
+                "QTabBar::tab:hover { background: #eef9fd; color: #0b1f45; border-color: #8a7cd8; }"
+                "QTabBar::tab:selected { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                " stop:0 #ffffff, stop:0.48 #d8f2fa, stop:0.52 #b6e3f3, stop:1 #c8c0f2); color: #0b1f45;"
+                " border-color: #5fb0d4; font-weight: 600; }"
+            )
         if is_dark():
             return (
                 "QTabWidget::pane { border: 0; margin: 0; padding: 0; }"
@@ -5070,6 +5787,24 @@ class PlaylistWindow(QMainWindow):
 
     def _apply_preview_menu_theme(self, menu: QMenu) -> None:
         """プレビュー右クリックメニューへ現在テーマに合った配色を適用する。"""
+        if is_crystal() and is_dark():
+            menu.setStyleSheet(
+                "QMenu { background: #0c1f3c; color: #dcf4ff; border: 1px solid #3f86b8; }"
+                "QMenu::item { background: #0c1f3c; color: #dcf4ff; padding: 6px 24px 6px 24px; }"
+                "QMenu::item:selected { background: #1c5c8c; color: #ffffff; }"
+                "QMenu::item:disabled { color: #5a7290; }"
+                "QMenu::separator { height: 1px; background: #2c5f92; margin: 4px 8px; }"
+            )
+            return
+        if is_crystal():
+            menu.setStyleSheet(
+                "QMenu { background: #fbfeff; color: #13294f; border: 1px solid #7fc4dc; }"
+                "QMenu::item { background: #fbfeff; color: #13294f; padding: 6px 24px 6px 24px; }"
+                "QMenu::item:selected { background: #d6eef8; color: #0b1f45; }"
+                "QMenu::item:disabled { color: #9aaec2; }"
+                "QMenu::separator { height: 1px; background: #c3dced; margin: 4px 8px; }"
+            )
+            return
         if is_dark():
             menu.setStyleSheet(
                 "QMenu { background: #2b2b2b; color: #f3f4f6; border: 1px solid #5f6368; }"
@@ -5087,12 +5822,16 @@ class PlaylistWindow(QMainWindow):
 
     def _apply_preview_meta_frame_theme(self) -> None:
         """プレビューパネル外枠と本文欄にテーマ別スタイルを適用する。"""
-        if is_dark():
+        if is_dark() or is_crystal():
+            if is_crystal():
+                pane_border, pane_bg = ("#3f86b8", "#0c1e3a") if is_dark() else ("#8fcbe0", "#fbfeff")
+            else:
+                pane_border, pane_bg = "#5f6368", "#262626"
             self._preview_pane.setStyleSheet(
                 "#previewPane {"
-                " border: 1px solid #5f6368;"
+                f" border: 1px solid {pane_border};"
                 " border-radius: 4px;"
-                " background-color: #262626;"
+                f" background-color: {pane_bg};"
                 "}"
             )
             self._preview_text_col.setStyleSheet("QWidget { border: none; background: transparent; }")
@@ -5151,11 +5890,17 @@ class PlaylistWindow(QMainWindow):
         """プレビュー本文の右クリックメニューへ翻訳アクションを追加して表示する。"""
         menu = self._preview_meta_text.createStandardContextMenu()
         self._apply_preview_menu_theme(menu)
-        selected_text = self._preview_meta_text.textCursor().selectedText().replace("\u2029", "\n").strip()
-        if selected_text:
+        selected_text = self._preview_meta_text.textCursor().selectedText().replace("\u2029", "\n")
+        if selected_text.strip():
             menu.addSeparator()
             action = menu.addAction("Translate with Google")
             action.triggered.connect(lambda _checked=False, text=selected_text: self._translate_preview_text(text))
+            action = menu.addAction("Translate with MTranServer")
+            action.setEnabled(self._mtran_settings.enabled and self._mtran_reply is None)
+            mtran_text = selected_text.replace("\u2028", "\n")
+            action.triggered.connect(
+                lambda _checked=False, text=mtran_text: self._translate_preview_text_with_mtran(text)
+            )
         menu.exec(self._preview_meta_text.mapToGlobal(position))
 
     def _translate_preview_text(self, text: str) -> None:
@@ -5166,6 +5911,242 @@ class PlaylistWindow(QMainWindow):
         QDesktopServices.openUrl(
             QUrl(f"https://translate.google.com/?sl=auto&tl=ja&text={quote(selected_text)}&op=translate")
         )
+
+    def _post_mtran(self, text: str) -> QNetworkReply:
+        """設定の接続先へ翻訳を要求する。時間切れになったら中断する。"""
+        settings = self._mtran_settings
+        request = QNetworkRequest(QUrl(f"{settings.url}/translate"))
+        request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/json")
+        request.setAttribute(
+            QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QNetworkRequest.RedirectPolicy.ManualRedirectPolicy,
+        )
+        if settings.token:
+            request.setRawHeader(b"Authorization", f"Bearer {settings.token}".encode("utf-8"))
+        reply = self._mtran_network.post(request, settings.payload(text))
+        timeout = QTimer(reply)
+        timeout.setSingleShot(True)
+        timeout.setTimerType(Qt.TimerType.PreciseTimer)
+        timeout.timeout.connect(reply.abort)
+        reply.finished.connect(timeout.stop)
+        timeout.start(_MTRAN_TIMEOUT_MS)
+        return reply
+
+    def _set_mtran_available(self, available: Optional[bool]) -> None:
+        """MTranServer が使えるかを覚え、トグルの ToolTip を合わせる。分からない（None）ときは前の状態のまま。"""
+        if available is None or available == self._mtran_available:
+            return
+        self._mtran_available = available
+        set_tooltip(self._mtran_toggle, *mtran.toggle_tooltip(available))
+
+    def _note_mtran_reply(self, reply: QNetworkReply) -> None:
+        """翻訳の応答で使えるかを決める。送り済みの接続確認の結果より新しいので、そちらは捨てる。"""
+        available = self._mtran_reply_availability(reply)
+        if available is None:
+            return
+        probe = self._mtran_probe_reply
+        self._mtran_probe_reply = None
+        if probe is not None:
+            probe.abort()
+        self._set_mtran_available(available)
+
+    def _reprobe_mtran_if_unavailable(self) -> None:
+        """導入の案内を出しているときだけ確かめ直す（確認中は前の ToolTip のまま）。"""
+        if self._mtran_available is False and self._mtran_probe_reply is None:
+            self._probe_mtran()
+
+    def _probe_mtran(self) -> None:
+        """設定の接続先に MTranServer があるかを確かめる（非同期・短い時間切れ）。"""
+        previous = self._mtran_probe_reply
+        self._mtran_probe_reply = None
+        if previous is not None:
+            previous.abort()
+        request = QNetworkRequest(QUrl(f"{self._mtran_settings.url}/languages"))
+        request.setAttribute(
+            QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QNetworkRequest.RedirectPolicy.ManualRedirectPolicy,
+        )
+        reply = self._mtran_network.get(request)
+        timeout = QTimer(reply)
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(reply.abort)
+        reply.finished.connect(timeout.stop)
+        timeout.start(mtran.PROBE_TIMEOUT_MS)
+        self._mtran_probe_reply = reply
+        reply.finished.connect(self._on_mtran_probe_finished)
+
+    def _on_mtran_probe_finished(self) -> None:
+        reply = self.sender()
+        reply.deleteLater()
+        if reply is not self._mtran_probe_reply:
+            return  # 接続先を変えたあとに届いた前の確認
+        self._mtran_probe_reply = None
+        self._set_mtran_available(self._mtran_reply_availability(reply))
+
+    @staticmethod
+    def _mtran_reply_availability(reply: QNetworkReply) -> Optional[bool]:
+        return mtran.availability(
+            reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute),
+            timed_out=reply.error() in (
+                QNetworkReply.NetworkError.OperationCanceledError,
+                QNetworkReply.NetworkError.TimeoutError,
+            ),
+        )
+
+    @staticmethod
+    def _read_mtran_reply(reply: QNetworkReply) -> Tuple[str, str]:
+        """応答から (訳文, エラー表示) を作る。"""
+        error = reply.error()
+        return mtran.read_result(
+            reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute),
+            bytes(reply.readAll()) if reply.isOpen() else b"",
+            timed_out=error in (
+                QNetworkReply.NetworkError.OperationCanceledError,
+                QNetworkReply.NetworkError.TimeoutError,
+            ),
+            failed=error != QNetworkReply.NetworkError.NoError,
+        )
+
+    def _translate_preview_text_with_mtran(self, text: str) -> None:
+        """選択したプレビュー本文を MTranServer で翻訳し、別ウィンドウに表示する。"""
+        if not self._mtran_settings.enabled or self._mtran_reply is not None or not text.strip():
+            return
+        reply = self._post_mtran(text)
+        self._mtran_reply = reply
+        reply.finished.connect(self._on_mtran_translation_finished)
+
+    def _on_mtran_translation_finished(self) -> None:
+        reply = self.sender()
+        reply.deleteLater()
+        if reply is not self._mtran_reply:
+            return
+        self._mtran_reply = None
+        self._note_mtran_reply(reply)
+        title = ui_text("MTranServer Translation", "MTranServer の翻訳")
+        translation, message = self._read_mtran_reply(reply)
+        if translation:
+            self._show_mtran_translation(title, translation)
+        else:
+            QMessageBox.warning(self, title, message)
+
+    def _abort_mtran_preview(self) -> None:
+        """譜面説明の翻訳待ちをやめる。届いた応答は捨てる。"""
+        self._mtran_preview_timer.stop()
+        reply = self._mtran_preview_reply
+        self._mtran_preview_reply = None
+        self._mtran_preview_key = None
+        if reply is not None:
+            reply.abort()
+
+    def _abort_mtran_requests(self) -> None:
+        """譜面説明と選択した文の両方の翻訳待ちをやめる。"""
+        self._abort_mtran_preview()
+        reply = self._mtran_reply
+        self._mtran_reply = None
+        if reply is not None:
+            reply.abort()
+
+    def _set_mtran_status(self, text: str, *, failed: bool = False) -> None:
+        """譜面説明の下に翻訳の状態を表示する。失敗時は再実行と設定のボタンを出す。"""
+        self._mtran_status_label.setText(text)
+        self._mtran_status_label.setVisible(bool(text))
+        self._mtran_status_buttons.setVisible(failed)
+
+    def _show_preview_description(self) -> None:
+        """譜面説明を表示する。翻訳が ON なら訳文に置き換え、無ければ翻訳を要求する。"""
+        source = self._preview_description_text
+        if not self._mtran_settings.enabled or not source:
+            self._abort_mtran_preview()
+            self._set_mtran_status("")
+            self._preview_meta_text.setHtml(_preview_text_to_html(source))
+            return
+        key = (source, *self._mtran_settings.key)
+        translation = self._mtran_translations.get(key)
+        self._preview_meta_text.setHtml(_preview_text_to_html(translation or source))
+        if key == self._mtran_preview_key:
+            return  # 同じ説明を翻訳している途中
+        self._abort_mtran_preview()
+        if self._mtran_preview_error[0] != key:
+            self._mtran_preview_error = (None, "")
+        if translation:
+            self._set_mtran_status("")
+        elif self._mtran_preview_error[0] == key:
+            # 一覧の更新でも呼ばれるので、失敗した説明は自動では要求し直さない
+            self._set_mtran_status(self._mtran_preview_error[1], failed=True)
+        elif not self.isVisible():
+            self._set_mtran_status("")
+        else:
+            self._mtran_preview_key = key
+            self._set_mtran_status("Translating...")
+            self._mtran_preview_timer.start()
+
+    def _start_mtran_preview(self) -> None:
+        """表示中の譜面説明の翻訳を要求する。"""
+        if self._mtran_preview_key is None:
+            return
+        reply = self._post_mtran(self._mtran_preview_key[0])
+        self._mtran_preview_reply = reply
+        reply.finished.connect(self._on_mtran_preview_finished)
+
+    def _on_mtran_preview_finished(self) -> None:
+        reply = self.sender()
+        reply.deleteLater()
+        if reply is not self._mtran_preview_reply:
+            return
+        key = self._mtran_preview_key
+        self._mtran_preview_reply = None
+        self._mtran_preview_key = None
+        self._note_mtran_reply(reply)
+        translation, message = self._read_mtran_reply(reply)
+        if translation:
+            self._mtran_translations[key] = translation
+        else:
+            self._mtran_preview_error = (key, message)
+        self._show_preview_description()
+
+    def _retry_mtran_preview(self) -> None:
+        self._mtran_preview_error = (None, "")
+        self._show_preview_description()
+
+    def _on_mtran_toggled(self, checked: bool) -> None:
+        mtran.save_mtran_enabled(checked)
+        self._mtran_settings = replace(self._mtran_settings, enabled=checked)
+        if not checked:
+            self._abort_mtran_requests()
+        else:
+            self._reprobe_mtran_if_unavailable()
+        self._retry_mtran_preview()
+
+    def reload_mtran_settings(self) -> None:
+        """Settings で変えた翻訳の設定を、表示中の譜面説明に反映する。"""
+        enabled = self._mtran_toggle.isChecked()
+        previous = self._mtran_settings.key
+        self._mtran_settings = replace(mtran.load_mtran_settings(), enabled=enabled)
+        if self._mtran_settings.key != previous:
+            self._abort_mtran_requests()
+            self._retry_mtran_preview()
+        if self._mtran_settings.url != previous[1]:
+            # 接続先を変えたら確かめ直す。結果が出るまでは前の ToolTip のまま
+            self._probe_mtran()
+
+    def _show_mtran_translation(self, title: str, translation: str) -> None:
+        if self._mtran_dialog is not None:
+            self._mtran_dialog.close()
+            self._mtran_dialog.deleteLater()
+        dialog = QDialog(self)
+        self._mtran_dialog = dialog
+        dialog.setWindowTitle(title)
+        dialog.resize(540, 280)
+        layout = QVBoxLayout(dialog)
+        result = QTextEdit(dialog)
+        result.setReadOnly(True)
+        result.setPlainText(translation)
+        layout.addWidget(result)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
+        localize_button_box(buttons)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.show()
 
     def _build_list_state_payload(self, entries: List[MapEntry], source_key: str, sort_mode: str, last_load_text: str) -> Optional[dict]:
         # 再起動後に「最後に見ていた画面」を戻すための最小 state。
@@ -5396,9 +6377,15 @@ class PlaylistWindow(QMainWindow):
                 deleg = tbl.itemDelegate()
                 if isinstance(deleg, _NoFocusItemDelegate):
                     deleg.close_open_editors()
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            # 前面に戻ったとき、ゲームや設定画面での変更を反映する
+            self._refresh_memo_index()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         """終了時に現在のウィンドウ状態を保存してから閉じる。"""
+        self._abort_mtran_requests()
+        if self._mtran_dialog is not None:
+            self._mtran_dialog.close()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -5600,9 +6587,9 @@ class PlaylistWindow(QMainWindow):
         self._update_table_visual_mode()
         self._update_score_headers()
         if index == self._source_tab_maps_idx:
-            self._btn_load.setText("🔍  Search")
+            set_text(self._btn_load, "🔍  Search", "🔍  検索")
         else:
-            self._btn_load.setText("⏵  Load")
+            set_text(self._btn_load, "⏵  Load", "⏵  読み込み")
 
     def _set_load_footer_host(self, host: QWidget) -> None:
         """Load ボタン行を Snapshot 側または Maps 側のホストへ付け替える。"""
@@ -5639,20 +6626,28 @@ class PlaylistWindow(QMainWindow):
         is_bs = self._rb_bs.isChecked()
         is_maps = self._is_maps_tab()
         if is_acc:
-            self._rb_exp_split.setText("Split by Category (True / Standard / Tech)")
-            self._rb_exp_split.setToolTip("カテゴリごとにファイルを分割して出力します")
+            set_text(self._rb_exp_split, "Split by Category (True / Standard / Tech)", "カテゴリごとに分割 (True / Standard / Tech)")
+            set_tooltip(self._rb_exp_split, "Export a separate file for each category", "カテゴリごとにファイルを分割して出力します")
             self._rb_exp_split_alt.setVisible(False)
             if self._rb_exp_split_alt.isChecked():
                 self._rb_exp_split.setChecked(True)
         elif is_maps:
-            self._rb_exp_split.setText("Split by Week")
-            self._rb_exp_split.setToolTip("月曜から日曜ごとにファイルを分割して出力します")
-            self._rb_exp_split_alt.setText("Split by Month")
-            self._rb_exp_split_alt.setToolTip("月初から月末ごとにファイルを分割して出力します")
+            set_text(self._rb_exp_split, "Split by Week", "週ごとに分割")
+            set_tooltip(
+                self._rb_exp_split,
+                "Export a separate file for each Monday–Sunday week",
+                "月曜から日曜ごとにファイルを分割して出力します",
+            )
+            set_text(self._rb_exp_split_alt, "Split by Month", "月ごとに分割")
+            set_tooltip(
+                self._rb_exp_split_alt,
+                "Export a separate file for each calendar month",
+                "月初から月末ごとにファイルを分割して出力します",
+            )
             self._rb_exp_split_alt.setVisible(True)
         else:
-            self._rb_exp_split.setText("Split by ★")
-            self._rb_exp_split.setToolTip("★ごとにファイルを分割して出力します")
+            set_text(self._rb_exp_split, "Split by ★", "★ごとに分割")
+            set_tooltip(self._rb_exp_split, "Export a separate file for each star rating", "★ごとにファイルを分割して出力します")
             self._rb_exp_split_alt.setVisible(False)
             if self._rb_exp_split_alt.isChecked():
                 self._rb_exp_split.setChecked(True)
@@ -5683,11 +6678,19 @@ class PlaylistWindow(QMainWindow):
         if hasattr(self, "_bl_mapper_cache_status_label"):
             self._bl_mapper_cache_status_label.setVisible(is_maps)
         if is_bs:
-            self._search_edit.setPlaceholderText("Filter loaded BeatSaver rows by song / author / mapper...")
-            self._search_edit.setToolTip("Load後の BeatSaver 一覧を絞り込みます。Load Query は下の BeatSaver 行で指定します")
+            set_placeholder(self._search_edit, "Filter loaded BeatSaver rows by song / author / mapper...", "BeatSaver の行を曲名・作者・マッパーで絞り込み...")
+            set_tooltip(
+                self._search_edit,
+                "Filter the loaded BeatSaver list. Set the Load Query in the BeatSaver row below.",
+                "読み込み後の BeatSaver 一覧を絞り込みます。読み込み時の検索語は下の「BeatSaver の読み込み:」の行で指定します",
+            )
         else:
-            self._search_edit.setPlaceholderText("Filter loaded rows by song / author / mapper...")
-            self._search_edit.setToolTip("Load後の一覧を絞り込みます。スペース区切りで複数キーワードのAND検索ができます")
+            set_placeholder(self._search_edit, "Filter loaded rows by song / author / mapper...", "曲名・作者・マッパーで絞り込み...")
+            set_tooltip(
+                self._search_edit,
+                "Filter the loaded list. Separate keywords with spaces to match all of them.",
+                "読み込み後の一覧を絞り込みます。スペース区切りで複数キーワードのAND検索ができます",
+            )
         self._update_table_visual_mode()
 
     def _update_table_visual_mode(self) -> None:
@@ -5756,9 +6759,10 @@ class PlaylistWindow(QMainWindow):
         ]:
             self._set_table_header_item(col, text, bl_icon)
         # 👀 列は ToolTip を "Watched" にする
-        self._set_table_header_item(_COL_BL_WATCHED, "👀", bl_icon, tooltip="Watched")
-        self._set_table_header_item(_COL_BL_MAPS_WATCHED, "👀", bl_icon, tooltip="Watched")
-        self._set_table_header_item(_COL_BL_MAPPER_PLAYED, "MP", bl_icon, tooltip="Mapper Played")
+        self._set_table_header_item(_COL_BL_WATCHED, "👀", bl_icon, tooltip=("Watched", "視聴回数"))
+        self._set_table_header_item(_COL_BL_MAPS_WATCHED, "👀", bl_icon, tooltip=("Watched", "視聴回数"))
+        self._set_table_header_item(_COL_BL_MAPPER_PLAYED, "MP", bl_icon,
+                                    tooltip=("Mapper Played", "Mapper ごとのプレイ済みマップ数"))
         for col, text in [
             (_COL_ACC_PLAYED, "Played"), (_COL_ACC_CAT, "Category"), (_COL_ACC_COMPLEXITY, "Cmplx"), (_COL_ACC_ACC, "Acc %"), (_COL_ACC_AP, "AP"), (_COL_ACC_RANK, "Rank"),
         ]:
@@ -5777,6 +6781,8 @@ class PlaylistWindow(QMainWindow):
             return "status_desc" if is_desc else "status_asc"
         if col == _COL_SONG:
             return "song_desc" if is_desc else "song_asc"
+        if col == _COL_MEMO:
+            return "memo_desc" if is_desc else "memo_asc"
         if col == _COL_SOURCE_DATE:
             return "date_desc" if is_desc else "date_asc"
         if col == _COL_DURATION:
@@ -5880,6 +6886,13 @@ class PlaylistWindow(QMainWindow):
             if safe:
                 parts.append(f"q_{safe}")
 
+        # メモの検索テキスト（Song と同じ安全化）
+        memo_search = self._memo_search_edit.text().strip()
+        if memo_search:
+            safe = re.sub(r'[\\/:*?"<>|]', '', memo_search).strip().replace(" ", "-")[:20]
+            if safe:
+                parts.append(f"memo_{safe}")
+
         # ★レンジ
         s_min = self._star_min.value()
         s_max = self._star_max.value()
@@ -5976,6 +6989,7 @@ class PlaylistWindow(QMainWindow):
         """検索・星・Status などのフィルタ UI を現在タブ向け既定値へ戻す。"""
         widgets = [
             self._search_edit,
+            self._memo_search_edit,
             self._star_min,
             self._star_max,
             self._bs_filter_min_rating,
@@ -5997,6 +7011,7 @@ class PlaylistWindow(QMainWindow):
             widget.blockSignals(True)
         try:
             self._search_edit.clear()
+            self._memo_search_edit.clear()
             self._star_min.setValue(0.0)
             self._star_max.setValue(20.0)
             self._set_bs_rating_value(50)
@@ -6032,7 +7047,7 @@ class PlaylistWindow(QMainWindow):
         else:
             load_text = f"Last Loaded: {datetime.now().strftime('%Y/%m/%d %H:%M:%S')}"
             self._snapshot_last_load_text = load_text
-        self._last_load_label.setText(load_text)
+        self._show_last_load_text(load_text)
         self._load_data()
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -6089,16 +7104,16 @@ class PlaylistWindow(QMainWindow):
         elif self._rb_open.isChecked():
             file_path_str = self._open_edit.text().strip()
             if not file_path_str:
-                QMessageBox.warning(self, "Open Playlist", "Please specify a .bplist or .json file.")
+                QMessageBox.warning(self, _OPEN_PLAYLIST_TITLE(), ui_text("Please specify a .bplist or .json file.", ".bplist か .json のファイルを指定してください。"))
                 self._btn_load.setEnabled(True)
                 return
             pending_open_path = Path(file_path_str)
             if not pending_open_path.exists():
-                QMessageBox.warning(self, "Open Playlist", f"File not found:\n{pending_open_path}")
+                QMessageBox.warning(self, _OPEN_PLAYLIST_TITLE(), ui_text("File not found:\n", "ファイルがありません:\n") + str(pending_open_path))
                 self._btn_load.setEnabled(True)
                 return
             if pending_open_path.suffix.lower() not in (".bplist", ".json"):
-                QMessageBox.warning(self, "Open Playlist", "Unsupported file type. Please open a .bplist or .json file.")
+                QMessageBox.warning(self, _OPEN_PLAYLIST_TITLE(), ui_text("Unsupported file type. Please open a .bplist or .json file.", "開けない種類のファイルです。.bplist か .json のファイルを開いてください。"))
                 self._btn_load.setEnabled(True)
                 return
             pending_open_service = str(self._svc_combo.currentData() or "none")
@@ -6113,25 +7128,26 @@ class PlaylistWindow(QMainWindow):
             return
 
         prep_steps = 4
-        self._update_load_progress_dialog(0, prep_steps, "Preparing load... 0%")
+        self._update_load_progress_dialog(0, prep_steps, ui_text("Preparing load... 0%", "読み込みの準備中... 0%"))
         if reset_filters and not self._rb_bs.isChecked():
             self._reset_filters()
-        self._update_load_progress_dialog(1, prep_steps, "Preparing load... 25%")
+        self._update_load_progress_dialog(1, prep_steps, ui_text("Preparing load... 25%", "読み込みの準備中... 25%"))
         self._all_entries = []
         self._filtered = []
         self._table.setRowCount(0)
         self._sync_active_table_state()
-        self._update_load_progress_dialog(2, prep_steps, "Preparing load... 50%")
+        self._update_load_progress_dialog(2, prep_steps, ui_text("Preparing load... 50%", "読み込みの準備中... 50%"))
         self._clear_preview()
-        self._update_load_progress_dialog(3, prep_steps, "Preparing load... 75%")
+        self._update_load_progress_dialog(3, prep_steps, ui_text("Preparing load... 75%", "読み込みの準備中... 75%"))
         self._setWindowTitle_source(pending_title)
         if pending_open_path is not None and pending_open_service == "accsaber_rl":
             self._open_bplist_path = pending_open_path
-        self._update_load_progress_dialog(4, prep_steps, "Preparing load... 100%")
+        self._update_load_progress_dialog(4, prep_steps, ui_text("Preparing load... 100%", "読み込みの準備中... 100%"))
         self._start_async_load(worker_fn)
 
-    def _show_load_progress_dialog(self, label: str = "Loading...") -> None:
+    def _show_load_progress_dialog(self, label: str = "") -> None:
         """共通のロード進捗表示（モーダルダイアログ or ステータスバー埋め込み）を出す。"""
+        label = label or ui_text("Loading...", "読み込み中...")
         if self._inline_progress_active:
             self._inline_progress_label.setText(label)
             self._inline_progress_label.setVisible(True)
@@ -6144,8 +7160,8 @@ class PlaylistWindow(QMainWindow):
             dlg.show()
             QApplication.processEvents()
             return
-        dlg = QProgressDialog(label, "Cancel", 0, 0, self)
-        dlg.setWindowTitle("Loading")
+        dlg = QProgressDialog(label, ui_text("Cancel", "キャンセル"), 0, 0, self)
+        dlg.setWindowTitle(ui_text("Loading", "読み込み中"))
         dlg.setMinimumWidth(340)
         dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
         dlg.setAutoClose(False)
@@ -6194,7 +7210,7 @@ class PlaylistWindow(QMainWindow):
 
     def _start_async_load(self, worker_fn) -> None:
         """API 取得をスレッドで実行して進捗表示を出す。"""
-        self._show_load_progress_dialog("Loading...")
+        self._show_load_progress_dialog()
         if self._inline_progress_active:
             # 埋め込み中はタブ切替だけ止めて、それ以外の操作は許可する。
             self._source_tabs.tabBar().setEnabled(False)
@@ -6237,8 +7253,8 @@ class PlaylistWindow(QMainWindow):
             dlg.show()
             QApplication.processEvents()
             return
-        dlg = QProgressDialog(label, "Cancel", 0, 0, self)
-        dlg.setWindowTitle("BeatLeader Mapper Top")
+        dlg = QProgressDialog(label, ui_text("Cancel", "キャンセル"), 0, 0, self)
+        dlg.setWindowTitle("BeatLeader Mapper List")
         dlg.setMinimumWidth(380)
         dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
         dlg.setAutoClose(False)
@@ -6268,7 +7284,7 @@ class PlaylistWindow(QMainWindow):
     def _on_mapper_top_clicked(self) -> None:
         """Mapper List ボタン押下時にキャッシュ表示または再集計を開始する。"""
         if not self._steam_id:
-            QMessageBox.information(self, "BeatLeader Mapper Top", "Steam ID is not available.")
+            QMessageBox.information(self, "BeatLeader Mapper List", ui_text("Steam ID is not available.", "Steam ID がありません。"))
             return
         cache_data = load_bl_mapper_played_cache(self._steam_id)
         if cache_data is None:
@@ -6283,16 +7299,16 @@ class PlaylistWindow(QMainWindow):
         if not self._steam_id:
             return
         labels = {
-            "local": "Building mapper stats from local caches...",
-            "since": "Refreshing mapper stats since cache date...",
-            "full": "Running full mapper stats rebuild...",
+            "local": ui_text("Building mapper stats from local caches...", "保存済みのデータから Mapper の集計を作成中..."),
+            "since": ui_text("Refreshing mapper stats since cache date...", "前回以降の Mapper の集計を更新中..."),
+            "full": ui_text("Running full mapper stats rebuild...", "Mapper の集計をすべて作り直し中..."),
         }
         self._bl_mapper_stats_silent = silent
         self._btn_mapper_top.setEnabled(False)
         if silent:
-            self._update_bl_mapper_cache_status(labels.get(mode, "Updating mapper stats..."))
+            self._update_bl_mapper_cache_status(labels.get(mode, ui_text("Updating mapper stats...", "Mapper の集計を更新中...")))
         else:
-            self._show_bl_mapper_progress_dialog(labels.get(mode, "Updating mapper stats..."))
+            self._show_bl_mapper_progress_dialog(labels.get(mode, ui_text("Updating mapper stats...", "Mapper の集計を更新中...")))
             dlg = self._bl_mapper_stats_progress_dlg
             if dlg is not None:
                 def _on_cancel() -> None:
@@ -6366,7 +7382,7 @@ class PlaylistWindow(QMainWindow):
         self._update_bl_mapper_cache_status(short_message)
         if silent:
             return
-        QMessageBox.warning(self, "BeatLeader Mapper Top", short_message)
+        QMessageBox.warning(self, "BeatLeader Mapper List", short_message)
 
     def _run_load_open_rl(self, sigs: _LoadSignals, bplist_path: Path, steam_id: Optional[str]) -> None:
         """open + AccSaber RL の非同期ロードタスク。"""
@@ -6499,7 +7515,7 @@ class PlaylistWindow(QMainWindow):
             self._all_entries.extend(entries)
             self._apply_filter()
             self._sync_active_table_state()
-            self._count_label.setText(f"{len(self._filtered):,} maps")
+            set_text(self._count_label, f"{len(self._filtered):,} maps", f"{len(self._filtered):,} マップ")
         except Exception:  # noqa: BLE001
             import traceback
             traceback.print_exc()
@@ -6535,8 +7551,8 @@ class PlaylistWindow(QMainWindow):
             self._btn_load.setEnabled(True)
             QMessageBox.critical(
                 self,
-                "Load Error",
-                f"読み込み結果の反映中にエラーが発生しました:\n{exc}",
+                _LOAD_ERROR_TITLE(),
+                ui_text("An error occurred while showing the loaded list:\n", "読み込み結果の反映中にエラーが発生しました:\n") + str(exc),
             )
 
     def _on_load_finished_impl(self, entries: List[MapEntry]) -> None:
@@ -6545,7 +7561,7 @@ class PlaylistWindow(QMainWindow):
             and self._steam_id
             and _load_mapper_load_new_after_maps_setting()
         )
-        self._update_load_progress_dialog(0, 3, "Applying loaded data...")
+        self._update_load_progress_dialog(0, 3, ui_text("Applying loaded data...", "読み込んだデータを反映中..."))
         self._btn_load.setEnabled(True)
         # Snapshot 系ソースのサービス列補完（_refresh_snapshot_entries_service_columns）は
         # 巨大キャッシュの同期パースで UI を長時間ブロックするため、各 _run_load_* の
@@ -6566,30 +7582,43 @@ class PlaylistWindow(QMainWindow):
             self._refresh_maps_entries_from_player_caches()
         finally:
             self._btn_load.setEnabled(True)
-        self._update_load_progress_dialog(1, 3, "Preparing table...")
+        self._update_load_progress_dialog(1, 3, ui_text("Preparing table...", "一覧を準備中..."))
         if not entries:
-            self._count_label.setText("0 maps")
+            set_text(self._count_label, "0 maps", "0 マップ")
             self._save_window_state()
             self._close_load_progress_dialog()
             if self._rb_bs.isChecked():
+                from_text = self._bs_from_date.date().toString('yyyy/MM/dd')
+                to_text = self._bs_to_date.date().toString('yyyy/MM/dd')
                 if self._current_bs_date_mode() == "dates":
-                    date_summary = (
-                        f"From: {self._bs_from_date.date().toString('yyyy/MM/dd')}\n"
-                        f"To: {self._bs_to_date.date().toString('yyyy/MM/dd')}\n"
-                    )
+                    date_summary = ui_text(f"From: {from_text}\nTo: {to_text}\n", f"期間: {from_text} 〜 {to_text}\n")
                 else:
-                    date_summary = f"Days: {self._bs_days.value()}\n"
+                    days = self._bs_days.value()
+                    date_summary = ui_text(f"Days: {days}\n", f"直近: {days} 日\n")
+                query = self._bs_query_edit.text().strip()
+                unranked = self._cb_bs_unranked.isChecked()
+                no_ai = self._cb_bs_no_ai.isChecked()
+                # 条件の名前は画面の入力欄の表示に合わせる
                 QMessageBox.information(
                     self,
                     "BeatSaver",
-                    "条件に一致する譜面が見つかりませんでした。\n\n"
-                    f"Load Query: {self._bs_query_edit.text().strip() or '(empty)'}\n"
-                    f"Max: {self._bs_max_maps.value()}\n"
-                    f"{date_summary}"
-                    f"Rating >= {self._bs_min_rating.value()}%\n"
-                    f"Votes >= {self._bs_min_votes.value()}\n"
-                    f"Unranked only: {'on' if self._cb_bs_unranked.isChecked() else 'off'}\n"
-                    f"Exclude AI: {'on' if self._cb_bs_no_ai.isChecked() else 'off'}"
+                    ui_text(
+                        "No maps matched the conditions.\n\n"
+                        f"Load Query: {query or '(empty)'}\n"
+                        f"Max: {self._bs_max_maps.value()}\n",
+                        "条件に一致するマップが見つかりませんでした。\n\n"
+                        f"検索語: {query or '（空欄）'}\n"
+                        f"最大: {self._bs_max_maps.value()}\n",
+                    )
+                    + date_summary
+                    + f"Rating >= {self._bs_min_rating.value()}%\n"
+                    + f"Votes >= {self._bs_min_votes.value()}\n"
+                    + ui_text(
+                        f"Unranked only: {'on' if unranked else 'off'}\n"
+                        f"Exclude AI: {'on' if no_ai else 'off'}",
+                        f"Unranked のみ: {'オン' if unranked else 'オフ'}\n"
+                        f"AI を除外: {'オン' if no_ai else 'オフ'}",
+                    )
                 )
             self._clear_preview()
             return
@@ -6619,11 +7648,11 @@ class PlaylistWindow(QMainWindow):
             self._update_sort_label()
         else:
             self._set_current_tab_sort_mode(self._current_sort_mode())
-        self._update_load_progress_dialog(2, 3, "Rendering rows...")
+        self._update_load_progress_dialog(2, 3, ui_text("Rendering rows...", "行を表示中..."))
         self._apply_filter()
         if not self._rb_bs.isChecked():
             self._queue_beatsaver_cache_for_current_entries()
-        self._update_load_progress_dialog(3, 3, "Finalizing view...")
+        self._update_load_progress_dialog(3, 3, ui_text("Finalizing view...", "表示を仕上げ中..."))
         self._save_window_state()
         self._close_load_progress_dialog()
         if should_auto_mapper_load_new and self._btn_mapper_top.isEnabled():
@@ -6632,7 +7661,7 @@ class PlaylistWindow(QMainWindow):
     def _on_load_error(self, msg: str) -> None:
         self._close_load_progress_dialog()
         self._btn_load.setEnabled(True)
-        QMessageBox.critical(self, "Load Error", msg)
+        QMessageBox.critical(self, _LOAD_ERROR_TITLE(), msg)
 
     def _selected_entry(self) -> Optional[MapEntry]:
         selection_model = self._table.selectionModel()
@@ -6664,15 +7693,16 @@ class PlaylistWindow(QMainWindow):
     def _clear_preview(self) -> None:
         self._preview_selection_token += 1
         self._preview_image.setPixmap(QPixmap())
-        self._preview_image.setText("(no cover)")
+        set_text(self._preview_image, "(no cover)", "（カバーなし）")
         self._preview_description_text = ""
-        self._preview_title_full_text = "No map selected"
+        self._preview_title_full_text = ui_text("No map selected", "マップが選択されていません")
+        self._preview_title_is_placeholder = True
         self._preview_translate_button.setEnabled(False)
         self._preview_bsr_button.setText("")
         self._preview_bsr_button.setProperty("copy_text", "")
         self._preview_bsr_button.setVisible(False)
         self._update_preview_title_label()
-        self._preview_meta_text.clear()
+        self._show_preview_description()
         self._btn_preview_open.setEnabled(False)
         self._btn_preview_open.setProperty("url", "")
         self._btn_preview_bl.setEnabled(False)
@@ -6681,6 +7711,7 @@ class PlaylistWindow(QMainWindow):
         self._btn_preview_replay.setProperty("url", "")
         self._btn_preview_download.setEnabled(False)
         self._btn_preview_download.setProperty("url", "")
+        self._set_preview_download_outdated(False)
         self._btn_preview_global1_replay.setEnabled(False)
         self._btn_preview_global1_replay.setProperty("url", "")
         self._btn_preview_global1_replay.setProperty("leaderboard_id", "")
@@ -6788,7 +7819,7 @@ class PlaylistWindow(QMainWindow):
             self._update_preview_from_selection()
 
     def _update_preview_title_label(self) -> None:
-        available_width = self._preview_title_widget.width()
+        available_width = self._preview_title_widget.width() - self._mtran_toggle.sizeHint().width() - 6
         if self._preview_translate_button.isVisible():
             available_width -= self._preview_translate_button.sizeHint().width() + 6
         if self._preview_bsr_button.isVisible():
@@ -6837,6 +7868,7 @@ class PlaylistWindow(QMainWindow):
                 entry.beatleader_replay_url = replay_url
 
         self._preview_title_full_text = entry.song_name or "(untitled)"
+        self._preview_title_is_placeholder = False
         has_bl_stats_source = bool(entry.leaderboard_id and entry.source in ("beatleader", "beatsaver"))
         if entry.beatsaver_key:
             bsr_text = f"BSR: {entry.beatsaver_key or '-'}"
@@ -6850,9 +7882,8 @@ class PlaylistWindow(QMainWindow):
 
         self._preview_description_text = str(entry.beatsaver_description or "").strip()
         self._preview_translate_button.setEnabled(bool(self._preview_description_text))
-        details = [self._preview_description_text] if self._preview_description_text else []
         self._update_preview_title_label()
-        self._preview_meta_text.setHtml(_preview_text_to_html("\n".join(details)))
+        self._show_preview_description()
         self._btn_preview_open.setEnabled(bool(entry.beatsaver_page_url))
         self._btn_preview_open.setProperty("url", entry.beatsaver_page_url)
         song_hash = (entry.song_hash or "").upper()
@@ -6866,6 +7897,7 @@ class PlaylistWindow(QMainWindow):
         self._btn_preview_replay.setEnabled(bool(entry.beatleader_replay_url))
         self._btn_preview_replay.setProperty("url", entry.beatleader_replay_url)
         self._btn_preview_download.setEnabled(self._can_download_beatsaver_entry(entry))
+        self._set_preview_download_outdated(self._is_beatsaver_entry_outdated(entry))
         self._btn_preview_download.setProperty("url", entry.beatsaver_download_url)
 
         # ScoreSaber リプレイ（自分 / Global #1）
@@ -6941,7 +7973,7 @@ class PlaylistWindow(QMainWindow):
         cover_url = entry.beatsaver_cover_url
         if not cover_url:
             self._preview_image.setPixmap(QPixmap())
-            self._preview_image.setText("(no cover)")
+            set_text(self._preview_image, "(no cover)", "（カバーなし）")
             return
         self._current_preview_url = cover_url
         cached = self._preview_cache.get(cover_url)
@@ -6957,7 +7989,7 @@ class PlaylistWindow(QMainWindow):
         self._preview_token += 1
         token = self._preview_token
         self._preview_image.setPixmap(QPixmap())
-        self._preview_image.setText("Loading cover...")
+        set_text(self._preview_image, "Loading cover...", "カバーを読み込み中...")
 
         def _task() -> None:
             try:
@@ -6977,7 +8009,7 @@ class PlaylistWindow(QMainWindow):
         pixmap = QPixmap()
         if not pixmap.loadFromData(data):
             self._preview_image.setPixmap(QPixmap())
-            self._preview_image.setText("(failed to decode image)")
+            set_text(self._preview_image, "(failed to decode image)", "（画像を読み込めません）")
             return
         self._preview_image.setPixmap(
             pixmap.scaled(
@@ -6987,7 +8019,7 @@ class PlaylistWindow(QMainWindow):
                 Qt.TransformationMode.SmoothTransformation,
             )
         )
-        self._preview_image.setText("")
+        set_text(self._preview_image, "", "")
 
     def _on_preview_loaded(self, token: int, url: str, data: bytes) -> None:
         if token != self._preview_token or url != self._current_preview_url:
@@ -7001,7 +8033,7 @@ class PlaylistWindow(QMainWindow):
         if token != self._preview_token:
             return
         self._preview_image.setPixmap(QPixmap())
-        self._preview_image.setText(f"(cover load failed)\n{msg}")
+        set_text(self._preview_image, f"(cover load failed)\n{msg}", f"（カバーを取得できません）\n{msg}")
 
     def _on_preview_replay_links_resolved(
         self,
@@ -7252,8 +8284,8 @@ class PlaylistWindow(QMainWindow):
             if not url:
                 QMessageBox.information(
                     self,
-                    "ScoreSaber Replay",
-                    "この譜面の ScoreSaber #1 リプレイが見つかりませんでした。",
+                    ui_text("ScoreSaber Replay", "ScoreSaber のリプレイ"),
+                    ui_text("No ScoreSaber #1 replay was found for this map.", "このマップの ScoreSaber #1 リプレイが見つかりませんでした。"),
                 )
         # リプレイ系ボタンは選択中のビューア（BeatLeader / ArcViewer）に合わせて変換する。
         if url and sender in (
@@ -7353,13 +8385,19 @@ class PlaylistWindow(QMainWindow):
             self._installed_level_keys.add(beatsaver_key)
             if installed_dir is not None:
                 self._installed_level_dirs[beatsaver_key] = installed_dir
+                dirs = self._installed_level_all_dirs.setdefault(beatsaver_key, [])
+                if installed_dir not in dirs:
+                    dirs.append(installed_dir)
         self._refresh_beatsaver_entry_install_state(target_entry)
 
-    def _can_download_beatsaver_entry(self, entry: MapEntry) -> bool:
+    def _can_download_beatsaver_entry(self, entry: MapEntry, compute: bool = False) -> bool:
         return (
             entry.source == "beatsaver"
             and bool(self._resolve_beatsaver_download_url(entry))
-            and not self._is_beatsaver_entry_installed(entry)
+            and (
+                not self._is_beatsaver_entry_installed(entry)
+                or self._is_beatsaver_entry_outdated(entry, compute=compute)
+            )
         )
 
     def _installed_beatsaver_map_dir(self, entry: MapEntry) -> Optional[Path]:
@@ -7378,7 +8416,7 @@ class PlaylistWindow(QMainWindow):
         custom_levels_dir = self._custom_levels_dir()
         if not custom_levels_dir:
             if show_dialogs:
-                QMessageBox.warning(self, "OneClickDownload", "Beat Saber フォルダが設定されていません。Settings で設定してください。")
+                QMessageBox.warning(self, "OneClickDownload", ui_text("The Beat Saber folder is not set. Set it in Settings.", "Beat Saber フォルダが設定されていません。「設定」で設定してください。"))
             return False
 
         if self._io_busy():
@@ -7386,19 +8424,40 @@ class PlaylistWindow(QMainWindow):
         download_url = self._run_blocking_io(lambda: self._resolve_beatsaver_download_url(entry))
         if not download_url:
             if show_dialogs:
-                QMessageBox.warning(self, "OneClickDownload", "ダウンロード URL を取得できませんでした。")
+                QMessageBox.warning(self, "OneClickDownload", ui_text("Could not get the download URL.", "ダウンロード URL を取得できませんでした。"))
             return False
 
+        # 更新ありなら、入っている古い版のフォルダを新しい版で置き換える
+        old_dirs: List[Path] = []
         if self._is_beatsaver_entry_installed(entry):
-            self._refresh_downloaded_state_after_install(entry)
-            if show_dialogs:
-                QMessageBox.information(self, "OneClickDownload", "この譜面はすでに Beat Saber に入っています。")
-            return True
+            if not self._is_beatsaver_entry_outdated(entry, compute=True):
+                self._refresh_downloaded_state_after_install(entry)
+                if show_dialogs:
+                    QMessageBox.information(self, "OneClickDownload", ui_text("This map is already in Beat Saber.", "このマップはすでに Beat Saber に入っています。"))
+                return True
+            beatsaver_key = str(entry.beatsaver_key or "").strip().lower()
+            old_dirs = list(self._installed_level_all_dirs.get(beatsaver_key) or [])
+            single = self._installed_level_dirs.get(beatsaver_key)
+            if single is not None and single not in old_dirs:
+                old_dirs.append(single)
+        old_hashes = {str(d): self._installed_hash_cache.hash_of(d, compute=True) for d in old_dirs}
+        beatsaver_key = str(entry.beatsaver_key or "").strip().lower()
+        leftovers: List[str] = []
 
         target_dir = custom_levels_dir / self._build_beatsaver_folder_name(entry)
 
         def _download_and_install() -> None:
             # 別スレッドで動く（Qt の部品には触らない）
+            # 上書きで消すのは、BeatSaver でこの key の古い版だと確かめられたフォルダだけ。
+            # フォルダ名の先頭が key に見えるだけの別の譜面を消さないため。
+            for old_dir in old_dirs:
+                if not installed_maps.old_version_belongs_to_key(
+                    _get_shared_session(), old_hashes.get(str(old_dir)) or "", beatsaver_key, BEATSAVER_API_BASE
+                ):
+                    raise RuntimeError(ui_text(
+                        f"Did not overwrite: could not confirm that the folder \"{old_dir.name}\" is an older version of this map on BeatSaver.",
+                        f"上書きしませんでした。フォルダ「{old_dir.name}」がこのマップの古い版だと BeatSaver で確かめられませんでした。",
+                    ))
             custom_levels_dir.mkdir(parents=True, exist_ok=True)
             response = _get_shared_session().get(download_url, timeout=60, headers={"Accept": "*/*"})
             response.raise_for_status()
@@ -7415,22 +8474,72 @@ class PlaylistWindow(QMainWindow):
 
                 map_root = self._find_beatsaver_map_root(extract_dir)
                 if map_root is None:
-                    raise RuntimeError("譜面 zip の中に Info.dat が見つかりませんでした。")
-                if target_dir.exists():
-                    raise RuntimeError(f"保存先フォルダがすでに存在します: {target_dir.name}")
-                shutil.copytree(map_root, target_dir)
+                    raise RuntimeError(ui_text("Info.dat was not found in the map zip.", "マップの zip の中に Info.dat が見つかりませんでした。"))
+                replacing = {str(d).lower() for d in old_dirs}
+                if target_dir.exists() and str(target_dir).lower() not in replacing:
+                    raise RuntimeError(ui_text(f"The destination folder already exists: {target_dir.name}", f"保存先フォルダがすでに存在します: {target_dir.name}"))
+                if not old_dirs:
+                    shutil.copytree(map_root, target_dir)
+                    return
+                # 上書き：新しい版を CustomLevels の中の作業用フォルダへ写し、古い版を退避用の名前に
+                # 変えてから（名前の変更は途中で半端に消えない）、作業用フォルダを正式な名前にする。
+                # 古い版が使用中で名前を変えられなければ、元に戻して古い版をそのまま残す。
+                # 作業用・退避用の名前は英数字で始めないので、途中で残っても譜面とは数えない。
+                staging_dir = custom_levels_dir / f"~mbss_update_{target_dir.name}"
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir)
+                shutil.copytree(map_root, staging_dir)
+                moved: List[Tuple[Path, Path]] = []
+                try:
+                    for index, old_dir in enumerate(old_dirs):
+                        if not old_dir.exists():
+                            continue
+                        backup_dir = custom_levels_dir / f"~mbss_old_{index}_{old_dir.name}"
+                        if backup_dir.exists():
+                            shutil.rmtree(backup_dir)
+                        old_dir.rename(backup_dir)
+                        moved.append((old_dir, backup_dir))
+                    staging_dir.rename(target_dir)
+                except Exception:
+                    for old_dir, backup_dir in reversed(moved):
+                        try:
+                            backup_dir.rename(old_dir)
+                        except Exception:
+                            pass
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    raise
+                for _old_dir, backup_dir in moved:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                    if backup_dir.exists():
+                        leftovers.append(backup_dir.name)
 
         try:
             self._run_blocking_io(_download_and_install)
         except Exception as exc:
             if show_dialogs:
-                QMessageBox.critical(self, "OneClickDownload", f"譜面のダウンロードに失敗しました。\n\n{exc}")
+                QMessageBox.critical(self, "OneClickDownload", ui_text("Failed to download the map.\n\n", "マップのダウンロードに失敗しました。\n\n") + str(exc))
             return False
 
+        if old_dirs:
+            self._installed_level_all_dirs[beatsaver_key] = [target_dir]
+            self._installed_hash_cache.remember(target_dir, installed_maps.compute_level_hash(target_dir))
+            self._installed_hash_cache.save()
         self._refresh_downloaded_state_after_install(entry, installed_dir=target_dir)
+        if leftovers and show_dialogs:
+            QMessageBox.warning(
+                self,
+                "OneClickDownload",
+                ui_text(
+                    "The map was updated, but the old version's folder could not be removed. Delete it from CustomLevels:\n\n",
+                    "マップは更新しましたが、古い版のフォルダを消せませんでした。CustomLevels から消してください。\n\n",
+                ) + "\n".join(leftovers),
+            )
         return True
 
     def _delete_beatsaver_entry(self, entry: MapEntry, show_dialogs: bool = False) -> bool:
+        if self._io_busy():
+            # ダウンロード・上書きの途中。同じフォルダを同時に触らないよう、何もしない
+            return False
         target_dir = self._installed_beatsaver_map_dir(entry)
         if target_dir is None:
             self._refresh_installed_levels_cache(force=True)
@@ -7441,13 +8550,14 @@ class PlaylistWindow(QMainWindow):
             shutil.rmtree(target_dir)
         except Exception as exc:
             if show_dialogs:
-                QMessageBox.critical(self, "Delete Map", f"譜面の削除に失敗しました。\n\n{exc}")
+                QMessageBox.critical(self, _DELETE_MAP_TITLE(), ui_text("Failed to delete the map.\n\n", "マップの削除に失敗しました。\n\n") + str(exc))
             return False
 
         beatsaver_key = str(entry.beatsaver_key or "").strip().lower()
         if beatsaver_key:
             self._installed_level_keys.discard(beatsaver_key)
             self._installed_level_dirs.pop(beatsaver_key, None)
+            self._installed_level_all_dirs.pop(beatsaver_key, None)
         self._refresh_beatsaver_entry_install_state(entry)
         return True
 
@@ -7457,7 +8567,7 @@ class PlaylistWindow(QMainWindow):
             return
         entry = self._selected_entry()
         if entry is None:
-            QMessageBox.information(self, "OneClickDownload", "譜面が選択されていません。")
+            QMessageBox.information(self, "OneClickDownload", ui_text("No map is selected.", "マップが選択されていません。"))
             return
         self._download_beatsaver_entry(entry)
 
@@ -7467,11 +8577,11 @@ class PlaylistWindow(QMainWindow):
             return
         entries = [
             entry for entry in self._selected_entries()
-            if self._can_download_beatsaver_entry(entry)
+            if self._can_download_beatsaver_entry(entry, compute=True)
         ]
         if not entries:
             if show_dialogs:
-                QMessageBox.information(self, "Download", "ダウンロード可能な譜面が選択されていません。")
+                QMessageBox.information(self, _DOWNLOAD_TITLE(), ui_text("No downloadable maps are selected.", "ダウンロード可能なマップが選択されていません。"))
             return
 
         success_count = 0
@@ -7487,14 +8597,15 @@ class PlaylistWindow(QMainWindow):
         if failed_count:
             QMessageBox.warning(
                 self,
-                "Download",
-                f"{success_count} maps downloaded, {failed_count} failed.",
+                _DOWNLOAD_TITLE(),
+                ui_text(f"{success_count} maps downloaded, {failed_count} failed.",
+                        f"{success_count} 件のマップをダウンロードしました。{failed_count} 件は失敗しました。"),
             )
         else:
             QMessageBox.information(
                 self,
-                "Download",
-                f"{success_count} maps downloaded.",
+                _DOWNLOAD_TITLE(),
+                ui_text(f"{success_count} maps downloaded.", f"{success_count} 件のマップをダウンロードしました。"),
             )
 
     def _maps_table_selected_entries(self) -> List[MapEntry]:
@@ -7515,6 +8626,8 @@ class PlaylistWindow(QMainWindow):
 
     def _delete_selected_entries(self, show_dialogs: bool = False) -> None:
         """Maps 一覧で選択中のダウンロード済み譜面を Beat Saber から削除する。"""
+        if self._io_busy():
+            return
         self._refresh_installed_levels_cache(force=True)
         entries = [
             entry for entry in self._maps_table_selected_entries()
@@ -7522,7 +8635,7 @@ class PlaylistWindow(QMainWindow):
         ]
         if not entries:
             if show_dialogs:
-                QMessageBox.information(self, "Delete Map", "削除できる譜面が選択されていません。")
+                QMessageBox.information(self, _DELETE_MAP_TITLE(), ui_text("No deletable maps are selected.", "削除できるマップが選択されていません。"))
             return
 
         deleted = 0
@@ -7536,12 +8649,12 @@ class PlaylistWindow(QMainWindow):
         if not show_dialogs:
             return
         if failed:
-            QMessageBox.warning(self, "Delete Map", f"{deleted} maps deleted, {failed} failed.")
+            QMessageBox.warning(self, _DELETE_MAP_TITLE(), ui_text(f"{deleted} maps deleted, {failed} failed.", f"{deleted} 件のマップを削除しました。{failed} 件は失敗しました。"))
         else:
-            QMessageBox.information(self, "Delete Map", f"{deleted} maps deleted.")
+            QMessageBox.information(self, _DELETE_MAP_TITLE(), ui_text(f"{deleted} maps deleted.", f"{deleted} 件のマップを削除しました。"))
 
     def _setWindowTitle_source(self, src: str) -> None:
-        self.setWindowTitle(f"Playlist / Maps - {src}")
+        set_window_title(self, f"{PLAYLIST_WINDOW_TITLE[0]} - {src}", f"{PLAYLIST_WINDOW_TITLE[1]} - {src}")
 
     def _open_batch_export(self) -> None:
         pass  # 互換性のため残す（右パネルは常時表示）
@@ -7585,7 +8698,7 @@ class PlaylistWindow(QMainWindow):
             self._batch_queue_list.addItem(item)
             if cfg.enabled:
                 enabled_count += 1
-        self._batch_count_label.setText(f"{enabled_count} item{'s' if enabled_count != 1 else ''}")
+        set_text(self._batch_count_label, f"{enabled_count} item{'s' if enabled_count != 1 else ''}", f"{enabled_count} 件")
         self._batch_queue_list.blockSignals(False)
         self._update_batch_queue_actions()
 
@@ -7612,7 +8725,7 @@ class PlaylistWindow(QMainWindow):
         }
         source_button = radio_map.get(cfg.source)
         if source_button is None:
-            QMessageBox.information(self, "Batch Load", f"Unsupported source: {cfg.source}")
+            QMessageBox.information(self, ui_text("Batch Load", "Batch の読み込み"), ui_text("Unsupported source: ", "対応していない読み込み元: ") + str(cfg.source))
             return
 
         self._reset_filters()
@@ -7620,6 +8733,7 @@ class PlaylistWindow(QMainWindow):
 
         widgets = [
             self._search_edit,
+            self._memo_search_edit,
             self._star_min,
             self._star_max,
             self._cb_sts_cleared,
@@ -7651,6 +8765,7 @@ class PlaylistWindow(QMainWindow):
             widget.blockSignals(True)
         try:
             self._search_edit.setText(cfg.song_filter)
+            self._memo_search_edit.clear()
             self._star_min.setValue(cfg.star_min)
             self._star_max.setValue(cfg.star_max)
             self._cb_sts_cleared.setChecked(cfg.show_cleared)
@@ -7695,7 +8810,7 @@ class PlaylistWindow(QMainWindow):
             self._batch_configs[row].enabled = (item.checkState() == Qt.CheckState.Checked)
             self._batch_save_configs()
             enabled_count = sum(1 for cfg in self._batch_configs if cfg.enabled)
-            self._batch_count_label.setText(f"{enabled_count} item{'s' if enabled_count != 1 else ''}")
+            set_text(self._batch_count_label, f"{enabled_count} item{'s' if enabled_count != 1 else ''}", f"{enabled_count} 件")
 
     def _batch_remove_selected(self) -> None:
         rows = sorted(
@@ -7711,8 +8826,9 @@ class PlaylistWindow(QMainWindow):
         if not self._batch_configs:
             return
         ans = QMessageBox.question(
-            self, "Clear Queue",
-            f"Clear all {len(self._batch_configs)} items from the queue?",
+            self, ui_text("Clear Queue", "キューのクリア"),
+            ui_text(f"Clear all {len(self._batch_configs)} items from the queue?",
+                    f"キューの {len(self._batch_configs)} 件をすべて削除しますか？"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -7725,7 +8841,7 @@ class PlaylistWindow(QMainWindow):
     def _add_to_batch(self) -> None:
         """現在のフィルタ条件をバッチキューに追加する。"""
         if not self._all_entries:
-            QMessageBox.information(self, "Add to Batch", "No data loaded.")
+            QMessageBox.information(self, _ADD_TO_BATCH_TITLE(), ui_text("No data loaded.", "読み込んだデータがありません。"))
             return
 
         search_text = self._search_edit.text().strip()
@@ -7743,9 +8859,13 @@ class PlaylistWindow(QMainWindow):
             # 追加すると、空の bplist やランク譜面一覧全体を書き出してしまうので、追加させない。
             QMessageBox.information(
                 self,
-                "Add to Batch",
-                "Playlists opened in Open mode can't be added to Batch.\n"
-                "Use Export to save this playlist directly.",
+                _ADD_TO_BATCH_TITLE(),
+                ui_text(
+                    "Playlists opened in Open mode can't be added to Batch.\n"
+                    "Use Export to save this playlist directly.",
+                    "「プレイリストを開く」で開いたプレイリストは Batch に追加できません。\n"
+                    "「出力」でこのプレイリストを直接保存してください。",
+                ),
             )
             return
         else:
@@ -7761,6 +8881,23 @@ class PlaylistWindow(QMainWindow):
         filename_base = ""
         name = "_".join(p for p in [src_label, display_style] if p)
         sort_mode = self._current_sort_mode()
+        memo_sorted = sort_mode.startswith("memo_")
+        if memo_sorted or self._memo_search_edit.text().strip():
+            ans = QMessageBox.question(
+                self, _ADD_TO_BATCH_TITLE(),
+                ui_text(
+                    "The memo filter and memo sort order are not included in Batch.\n"
+                    "Add the other conditions without them?",
+                    "メモの絞り込みとメモの並び順は Batch に含まれません。\n"
+                    "それ以外の条件だけで追加しますか？",
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        if memo_sorted:
+            sort_mode = "date_desc" if self._is_maps_tab() else "status_desc"
 
         cfg = _BatchConfig(
             label=name,
@@ -7816,7 +8953,7 @@ class PlaylistWindow(QMainWindow):
             if it.checkState() == Qt.CheckState.Checked:
                 checked.append(it.data(Qt.ItemDataRole.UserRole))
         if not checked:
-            QMessageBox.information(self, "Add Presets", "No presets checked.")
+            QMessageBox.information(self, _ADD_TO_BATCH_TITLE(), _NO_PRESETS_TEXT())
             return
 
         added = 0
@@ -7882,7 +9019,7 @@ class PlaylistWindow(QMainWindow):
             added += 1
 
         if added == 0:
-            QMessageBox.information(self, "Add Presets", "All selected presets are already in the queue.")
+            QMessageBox.information(self, _ADD_TO_BATCH_TITLE(), ui_text("All selected presets are already in the queue.", "選んだプリセットはすべてキューに入っています。"))
             return
         self._batch_save_configs()
         self._batch_refresh_queue()
@@ -7915,7 +9052,7 @@ class PlaylistWindow(QMainWindow):
             self._batch_progress_dlg = None
         self._btn_batch_export_all.setEnabled(True)
         self._btn_quick_export.setEnabled(True)
-        QMessageBox.critical(self, "Export Error", msg)
+        QMessageBox.critical(self, ui_text("Export Error", "出力エラー"), msg)
 
     def _quick_export_presets(self) -> None:
         """チェックされたプリセットをキューに追加せず直接エクスポートする。"""
@@ -7925,10 +9062,10 @@ class PlaylistWindow(QMainWindow):
             if it.checkState() == Qt.CheckState.Checked:
                 checked.append(it.data(Qt.ItemDataRole.UserRole))
         if not checked:
-            QMessageBox.information(self, "Quick Export", "No presets checked.")
+            QMessageBox.information(self, ui_text("Quick Export", "クイック出力"), _NO_PRESETS_TEXT())
             return
 
-        folder = QFileDialog.getExistingDirectory(self, "Select output folder", self._export_dir)
+        folder = QFileDialog.getExistingDirectory(self, ui_text("Select output folder", "出力先のフォルダを選択"), self._export_dir)
         if not folder:
             return
         self._save_export_dir(folder)
@@ -7969,8 +9106,8 @@ class PlaylistWindow(QMainWindow):
         steam_id = self._steam_id
         sigs = self._export_sigs
 
-        dlg = QProgressDialog("Starting...", "Cancel", 0, len(configs), self)
-        dlg.setWindowTitle("Quick Export")
+        dlg = QProgressDialog(ui_text("Starting...", "開始しています..."), ui_text("Cancel", "キャンセル"), 0, len(configs), self)
+        dlg.setWindowTitle(ui_text("Quick Export", "クイック出力"))
         dlg.setMinimumWidth(420)
         dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
         dlg.setAutoClose(False)
@@ -7993,11 +9130,13 @@ class PlaylistWindow(QMainWindow):
         """バッチ設定リストの最新データをロードして一括エクスポートする（非同期）。"""
         configs = [c for c in self._batch_configs if c.enabled]
         if not configs:
-            QMessageBox.information(self, "Export All",
-                "No items checked in batch queue." if self._batch_configs else "Batch queue is empty.")
+            QMessageBox.information(
+                self, ui_text("Export All", "すべて出力"),
+                ui_text("No items checked in batch queue.", "Batch のキューにチェックした項目がありません。")
+                if self._batch_configs else ui_text("Batch queue is empty.", "Batch のキューが空です。"))
             return
 
-        folder = QFileDialog.getExistingDirectory(self, "Select output folder", self._export_dir)
+        folder = QFileDialog.getExistingDirectory(self, ui_text("Select output folder", "出力先のフォルダを選択"), self._export_dir)
         if not folder:
             return
         self._save_export_dir(folder)
@@ -8006,8 +9145,8 @@ class PlaylistWindow(QMainWindow):
         steam_id = self._steam_id
         sigs = self._export_sigs
 
-        dlg = QProgressDialog("Starting...", "Cancel", 0, len(configs), self)
-        dlg.setWindowTitle("Batch Export")
+        dlg = QProgressDialog(ui_text("Starting...", "開始しています..."), ui_text("Cancel", "キャンセル"), 0, len(configs), self)
+        dlg.setWindowTitle(ui_text("Batch Export", "Batch 出力"))
         dlg.setMinimumWidth(420)
         dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
         dlg.setAutoClose(False)
@@ -8049,7 +9188,7 @@ class PlaylistWindow(QMainWindow):
             return
         bplist_files = sorted(f.name for f in Path(folder).glob("*.bplist"))
         if not bplist_files:
-            QMessageBox.information(self, "Preview", "No .bplist files found in the selected folder.")
+            QMessageBox.information(self, ui_text("Preview", "プレビュー"), ui_text("No .bplist files found in the selected folder.", "選んだフォルダに .bplist ファイルがありません。"))
             return
         self._show_bplist_covers_dialog(f"Cover Preview — {Path(folder).name}", folder, bplist_files, [])
 
@@ -8066,6 +9205,18 @@ class PlaylistWindow(QMainWindow):
         if event.type() == QEvent.Type.KeyPress and self.isActiveWindow():
             focus = QApplication.focusWidget()
             key = event.key()
+            if key == Qt.Key.Key_M:
+                if (
+                    event.modifiers() == Qt.KeyboardModifier.NoModifier
+                    and not event.isAutoRepeat()
+                    and QApplication.activeWindow() is self
+                    and QApplication.activeModalWidget() is None
+                    and QApplication.activePopupWidget() is None
+                    and not isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QAbstractSpinBox))
+                    and self._open_selected_memo()
+                ):
+                    return True
+                return super().eventFilter(obj, event)
             # Maps 一覧表示中は Enter でダウンロード、Delete で削除する。
             # 一覧テーブルは NoFocus なのでフォーカス位置では判定できず、
             # 代わりに「入力系ウィジェットにフォーカスが無いこと」を条件にする。
@@ -8090,6 +9241,21 @@ class PlaylistWindow(QMainWindow):
             if self._handle_navigation_key(key):
                 return True
         return super().eventFilter(obj, event)
+
+    def _open_selected_memo(self) -> bool:
+        """表示中の一覧で選択した譜面のメモを開く。"""
+        table = self._table
+        if not table.isVisible():
+            return False
+        rows = table.selectionModel().selectedRows()
+        row = rows[0].row() if len(rows) == 1 else table.currentRow()
+        if not any(index.row() == row for index in rows) or table.isRowHidden(row):
+            return False
+        item = table.item(row, _COL_SONG)
+        entry = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(entry, MapEntry):
+            return False
+        return self._edit_memo(entry, show_unavailable=False)
 
     def _handle_navigation_key(self, key) -> bool:
         """行移動系キーを処理し、扱ったら True を返す。"""
@@ -8158,6 +9324,7 @@ class PlaylistWindow(QMainWindow):
 
         installed_keys: set[str] = set()
         installed_dirs: Dict[str, Path] = {}
+        all_dirs: Dict[str, List[Path]] = {}
         if custom_levels_dir.is_dir():
             try:
                 for child in custom_levels_dir.iterdir():
@@ -8168,13 +9335,18 @@ class PlaylistWindow(QMainWindow):
                         beatsaver_key = match.group(1).lower()
                         installed_keys.add(beatsaver_key)
                         installed_dirs[beatsaver_key] = child
+                        all_dirs.setdefault(beatsaver_key, []).append(child)
             except Exception:
                 installed_keys = set()
                 installed_dirs = {}
+                all_dirs = {}
+            # 更新の有無を見るための SongCore のハッシュ一覧（CustomLevels の2つ上が Beat Saber フォルダ）
+            self._installed_hash_cache.load_songcore(custom_levels_dir.parent.parent)
 
         self._installed_beatsaber_dir = cache_key
         self._installed_level_keys = installed_keys
         self._installed_level_dirs = installed_dirs
+        self._installed_level_all_dirs = all_dirs
 
     def _is_beatsaver_entry_installed(self, entry: MapEntry) -> bool:
         """BeatSaver entry がローカル Beat Saber に導入済みか判定する。"""
@@ -8185,6 +9357,103 @@ class PlaylistWindow(QMainWindow):
         if not self._installed_beatsaber_dir:
             return False
         return beatsaver_key in self._installed_level_keys
+
+    def _is_beatsaver_entry_outdated(self, entry: MapEntry, compute: bool = False) -> bool:
+        """入っている版が BeatSaver の最新（entry.song_hash）と違うか。
+
+        compute=False（一覧の表示）では、ハッシュの計算が要るフォルダは別スレッドに回し、
+        分かるまでは「更新あり」にしない。計算が終わると該当の行を描き直す。
+        """
+        if entry.source != "beatsaver" or not self._is_beatsaver_entry_installed(entry):
+            return False
+        beatsaver_key = str(entry.beatsaver_key or "").strip().lower()
+        dirs = self._installed_level_all_dirs.get(beatsaver_key)
+        if not dirs:
+            single = self._installed_level_dirs.get(beatsaver_key)
+            dirs = [single] if single is not None else []
+        hashes = [self._installed_hash_cache.hash_of(d, compute=compute) for d in dirs]
+        if not compute and any(h is None for h in hashes):
+            self._start_hash_worker_soon()
+        return installed_maps.is_outdated(hashes, entry.song_hash or "")
+
+    def _start_hash_worker_soon(self) -> None:
+        if self._hash_worker is None and not self._hash_worker_timer.isActive():
+            QTimer.singleShot(0, self._start_hash_worker)
+
+    def _start_hash_worker(self) -> None:
+        if self._hash_worker is not None:
+            return
+        dirs = self._installed_hash_cache.take_pending()
+        if not dirs:
+            return
+        cache = self._installed_hash_cache
+
+        def _run() -> None:
+            # 別スレッドで動く（Qt の部品には触らない）
+            for level_dir in dirs:
+                cache.hash_of(level_dir, compute=True)
+            cache.save()
+
+        self._hash_worker_dirs = dirs
+        self._hash_worker = threading.Thread(target=_run, daemon=True)
+        self._hash_worker.start()
+        self._hash_worker_timer.start()
+
+    def _poll_hash_worker(self) -> None:
+        worker = self._hash_worker
+        if worker is None:
+            self._hash_worker_timer.stop()
+            return
+        if worker.is_alive():
+            return
+        self._hash_worker = None
+        self._hash_worker_timer.stop()
+        dirs = self._hash_worker_dirs
+        self._hash_worker_dirs = []
+        keys: set[str] = set()
+        for level_dir in dirs:
+            match = re.match(r"^([0-9A-Za-z]+)", level_dir.name.strip())
+            if match:
+                keys.add(match.group(1).lower())
+        hashes = {
+            (e.song_hash or "").upper()
+            for e in list(self._maps_all_entries) + list(self._all_entries)
+            if e.source == "beatsaver" and str(e.beatsaver_key or "").strip().lower() in keys and e.song_hash
+        }
+        if hashes:
+            self._refresh_rows_for_hashes(hashes)
+            selected = self._selected_entry()
+            if selected is not None and (selected.song_hash or "").upper() in hashes:
+                self._btn_preview_download.setEnabled(self._can_download_beatsaver_entry(selected))
+                self._set_preview_download_outdated(self._is_beatsaver_entry_outdated(selected))
+        # 描き直しの間に新しく見つかった計算待ちがあれば続ける
+        self._start_hash_worker_soon()
+
+    def _oneclick_sort_item(self, entry: MapEntry) -> "_NumItem":
+        """DL 列の並べ替え用の値：未ダウンロード 0・更新あり 0.5・ダウンロード済み 1。"""
+        if self._is_beatsaver_entry_outdated(entry):
+            item = _NumItem("", 0.5)
+            set_tooltip(item, "Update available", "更新あり")
+        elif self._is_beatsaver_entry_installed(entry):
+            item = _NumItem("", 1.0)
+            set_tooltip(item, "Downloaded", "ダウンロード済み")
+        else:
+            item = _NumItem("", 0.0)
+            set_tooltip(item, "Not downloaded", "未ダウンロード")
+        return item
+
+    def _set_preview_download_outdated(self, outdated: bool) -> None:
+        """譜面詳細の DL ボタンを、更新ありのときは更新のアイコンにする。"""
+        button = self._btn_preview_download
+        if bool(button.property("mbss_outdated")) == outdated:
+            return
+        button.setProperty("mbss_outdated", outdated)
+        if outdated:
+            button.setIcon(_update_download_icon())
+            set_tooltip(button, "Update available: overwrite with the latest version", "更新あり：最新版で上書きします")
+        else:
+            button.setIcon(QIcon(str(RESOURCES_DIR / "onclick_download.png")))
+            set_tooltip(button, "OneClickDownload", "OneClickDownload でダウンロード")
 
     def _make_oneclick_button(self, entry: MapEntry) -> QWidget:
         """BeatSaver 行用の OneClickDownload ボタンセルを生成する。"""
@@ -8204,18 +9473,31 @@ class PlaylistWindow(QMainWindow):
         has_download = bool(entry.beatsaver_download_url)
         has_beatsaber_dir = bool(load_beatsaber_dir().strip())
         installed = has_download and self._is_beatsaver_entry_installed(entry)
-        button.setEnabled(has_download and not installed)
+        outdated = installed and self._is_beatsaver_entry_outdated(entry)
+        button.setEnabled(has_download and (not installed or outdated))
+        if outdated:
+            button.setIcon(_update_download_icon())
         if not has_download:
-            button.setToolTip("OneClickDownload unavailable")
+            set_tooltip(button, "OneClickDownload unavailable", "OneClickDownload を利用できません")
+        elif outdated:
+            set_tooltip(
+                button,
+                "Update available (Enter)\nThe map was updated on BeatSaver. Overwrite the installed version with the latest",
+                "更新あり (Enter)\nBeatSaver でマップが更新されています。入っている版を最新版で上書きします",
+            )
         elif installed:
-            button.setToolTip("Already installed in Beat Saber")
+            set_tooltip(button, "Already installed in Beat Saber", "Beat Saber にインストール済みです")
         elif not has_beatsaber_dir:
-            button.setToolTip("OneClickDownload (Beat Saber folder not set; install state not checked)")
+            set_tooltip(
+                button,
+                "OneClickDownload (Enter)\nBeat Saber folder not set; install state not checked",
+                "OneClickDownload でダウンロード (Enter)\nBeat Saber フォルダが未設定のため、インストール状況は未確認です",
+            )
         else:
-            button.setToolTip("OneClickDownload")
+            set_tooltip(button, "OneClickDownload (Enter)", "OneClickDownload でダウンロード (Enter)")
         container = QWidget()
         container.setProperty("mbss_cell_widget", True)
-        container.setStyleSheet("background: transparent;")
+        container.setStyleSheet("QWidget[mbss_cell_widget=true] { background: transparent; }")
         container.setFixedHeight(self._row_height)
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -8240,16 +9522,246 @@ class PlaylistWindow(QMainWindow):
 
         installed = self._can_delete_beatsaver_entry(entry)
         button.setEnabled(installed)
-        button.setToolTip("Delete from Beat Saber" if installed else "Delete unavailable")
+        if installed:
+            set_tooltip(button, "Delete(Del)", "削除(Del)")
+        else:
+            set_tooltip(button, "Delete(Del)\nDelete unavailable", "削除(Del)\n削除できません")
         container = QWidget()
         container.setProperty("mbss_cell_widget", True)
-        container.setStyleSheet("background: transparent;")
+        container.setStyleSheet("QWidget[mbss_cell_widget=true] { background: transparent; }")
         container.setFixedHeight(self._row_height)
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(button, 0, Qt.AlignmentFlag.AlignCenter)
         return container
+
+    # ── MapMemo のメモ ──
+
+    def _refresh_memo_index(self) -> None:
+        """MapMemo フォルダを1回列挙して索引を作り直し、生成済みの鉛筆ボタンへ反映する。"""
+        beatsaber_dir = load_beatsaber_dir().strip()
+        memo_dir = map_memo.memo_dir_for(beatsaber_dir) if beatsaber_dir else None
+        index: Dict[str, List[map_memo.MemoFile]] = {}
+        error = ""
+        if memo_dir is not None:
+            try:
+                index = map_memo.scan_memo_dir(memo_dir)
+            except OSError as exc:
+                error = str(exc)
+        self._memo_dir = memo_dir
+        self._memo_index = index
+        self._memo_index_error = error
+        # 変わっていない曲の本文だけ、読んだものを使い回す
+        self._memo_states = {
+            song_hash: cached for song_hash, cached in self._memo_states.items()
+            if index.get(song_hash) == cached[0]
+        }
+        self._memo_search_texts = {
+            song_hash: found for song_hash, found in self._memo_search_texts.items()
+            if index.get(song_hash) == found[0]
+        }
+        for table in (self._snapshot_table, self._maps_table):
+            for button in table.findChildren(_MemoButton):
+                self._update_memo_button(button)
+
+    def _memo_state_for(self, song_hash: str) -> map_memo.MemoState:
+        """索引の1曲分の本文を読む（読んだものは索引が変わるまで使い回す）。"""
+        if self._memo_index_error:
+            return map_memo.MemoState(
+                map_memo.STATUS_BROKEN,
+                reason=f"The MapMemo folder cannot be read: {self._memo_index_error}",
+                reason_ja=f"MapMemo フォルダを読み込めません。\n{self._memo_index_error}",
+            )
+        files = self._memo_index.get(song_hash)
+        if not files:
+            return map_memo.MemoState(map_memo.STATUS_NONE)
+        cached = self._memo_states.get(song_hash)
+        if cached is not None:
+            return cached[1]
+        state = map_memo.load_files(files)
+        # 使用中などで一時的に読めなかった結果は使い回さない
+        if state.raw or state.status == map_memo.STATUS_DUPLICATE:
+            self._memo_states[song_hash] = (files, state)
+        return state
+
+    def _memo_search_texts_for(self, song_hash: str) -> Tuple[str, ...]:
+        """検索の対象にする本文（重複は全件、破損・メモ無しは空）。索引が変わるまで使い回す。"""
+        files = self._memo_index.get(song_hash)
+        if not files:
+            return ()
+        cached = self._memo_search_texts.get(song_hash)
+        if cached is not None:
+            return cached[1]
+        if len(files) == 1:
+            states = [self._memo_state_for(song_hash)]
+        else:
+            # 重複は検索のためだけに1件ずつ読む（編集はさせない）
+            states = [map_memo.load_files([memo_file]) for memo_file in files]
+        texts = tuple(
+            map_memo.searchable_text(state.text) for state in states if state.status == map_memo.STATUS_OK
+        )
+        # 使用中などで一時的に読めなかった結果は使い回さない
+        if all(state.raw for state in states):
+            self._memo_search_texts[song_hash] = (files, texts)
+        return texts
+
+    def _update_memo_search_notice(self, searching: bool) -> None:
+        """メモを読めないために検索結果が 0 件になるとき、その理由を検索欄に出す。"""
+        reason = None
+        if searching:
+            if self._memo_dir is None:
+                reason = (
+                    "Set the Beat Saber folder to search memos.",
+                    "Beat Saber フォルダが未設定のため、メモを検索できません",
+                )
+            elif self._memo_index_error:
+                reason = (
+                    f"Cannot search memos because the memo folder cannot be read.\n{self._memo_index_error}",
+                    f"メモのフォルダを読めないため、検索できません\n{self._memo_index_error}",
+                )
+            elif not self._memo_index:
+                reason = (f"No memos found.\n{self._memo_dir}", f"メモがありません\n{self._memo_dir}")
+        self._memo_search_warning.setVisible(bool(reason))
+        if reason:
+            english, japanese = map(_plain_tooltip, reason)
+            set_tooltip(self._memo_search_warning, english, japanese)
+            set_tooltip(self._memo_search_edit, english, japanese)
+        else:
+            set_tooltip(self._memo_search_warning, "", "")
+            set_tooltip(self._memo_search_edit, *_MEMO_SEARCH_TOOLTIP)
+
+    def _capture_memo_sort_keys(self, table: QTableWidget) -> None:
+        """表の全行について、今の索引での Memo 列の並べ替えの値を控える。"""
+        keys: Dict[str, Tuple[int, int]] = {}
+        for entry in self._memo_sort_entries.get(table, []):
+            song_hash = map_memo.normalize_hash(entry.song_hash)
+            files = self._memo_index.get(song_hash) if song_hash is not None else None
+            if song_hash is not None and files and song_hash not in keys:
+                keys[song_hash] = map_memo.sort_key(files, self._memo_state_for(song_hash))
+        self._memo_sort_keys[table] = keys
+
+    def _set_memo_sort_values(self, table: QTableWidget, order: Qt.SortOrder) -> None:
+        """Memo 列の各セルへ、_sort_entries での順位を並べ替えの値として入れる（Export と同じ並びになる）。"""
+        is_desc = order == Qt.SortOrder.DescendingOrder
+        ordered = _sort_entries(
+            self._memo_sort_entries.get(table, []),
+            "memo_desc" if is_desc else "memo_asc",
+            memo_keys=self._memo_sort_keys.get(table),
+        )
+        ranks = {id(entry): float(rank) for rank, entry in enumerate(ordered)}
+        # Qt の降順は比較が反転するので、値の符号も反転しておく
+        sign = -1.0 if is_desc else 1.0
+        for row in range(table.rowCount()):
+            song_item = table.item(row, _COL_SONG)
+            memo_item = table.item(row, _COL_MEMO)
+            if song_item is None or not isinstance(memo_item, _NumItem):
+                continue  # 分割描画の途中でまだ無い行は、描画の最後に入れる
+            memo_item._v = sign * ranks.get(id(song_item.data(Qt.ItemDataRole.UserRole)), float(len(ranks)))
+
+    def _sort_for_export(self, entries: List[MapEntry]) -> List[MapEntry]:
+        """画面の並び順で Export する曲順にする。"""
+        return _sort_entries(
+            entries, self._current_sort_mode(), memo_keys=self._memo_sort_keys.get(self._table)
+        )
+
+    def _memo_button_at(self, table: QTableWidget, row: int) -> Optional[_MemoButton]:
+        container = table.cellWidget(row, _COL_MEMO)
+        return container.findChild(_MemoButton) if container is not None else None
+
+    def _make_memo_button(self, entry: MapEntry) -> QWidget:
+        """メモを作成・更新する鉛筆ボタンセルを生成する。"""
+        button = _MemoButton(entry)
+        icon_edge = max(18, min(self._row_height - 6, 30))
+        button.setIconSize(QSize(icon_edge, icon_edge))
+        button.setFixedWidth(34)
+        button.setFixedHeight(max(22, self._row_height))
+        button.setFlat(True)
+        button.setAccessibleName("Memo")
+        button.setStyleSheet(
+            "QPushButton { padding: 0px; border: none; background: transparent; }"
+            "QPushButton:disabled { border: none; background: transparent; }"
+        )
+        button.clicked.connect(lambda _checked=False, current_entry=entry: self._edit_memo(current_entry))
+        self._update_memo_button(button)
+        container = QWidget()
+        container.setProperty("mbss_cell_widget", True)
+        container.setStyleSheet("QWidget[mbss_cell_widget=true] { background: transparent; }")
+        container.setFixedHeight(self._row_height)
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(button, 0, Qt.AlignmentFlag.AlignCenter)
+        return container
+
+    def _update_memo_button(self, button: _MemoButton) -> None:
+        """メモの有無・編集できるかを鉛筆ボタンの見た目とツールチップへ反映する。"""
+        song_hash = map_memo.normalize_hash(button.entry.song_hash)
+        has_memo = False
+        enabled = False
+        if song_hash is None:
+            tooltip = ("Memo unavailable (no valid map hash)", "メモを編集できません（マップのハッシュが無効です）")
+        elif self._memo_dir is None:
+            tooltip = ("Memo unavailable (Beat Saber folder not set)", "メモを編集できません（Beat Saber フォルダが未設定です）")
+        else:
+            enabled = True
+            state = self._memo_state_for(song_hash)
+            if not state.editable:
+                # ファイルはあるので「ある」の表示にし、押したら編集できない理由を出す
+                has_memo = bool(self._memo_index.get(song_hash))
+                tooltip = (state.reason, state.reason_ja)
+            elif map_memo.is_blank(state.text):
+                tooltip = ("Add memo", "メモを追加")
+            else:
+                has_memo = True
+                tooltip = (state.text, state.text)
+        view = (has_memo, enabled, tooltip, is_dark())
+        if button.view == view:
+            return
+        button.view = view
+        button.setEnabled(enabled)
+        button.setIcon(_memo_icon(has_memo, is_dark()))
+        english, japanese = tooltip
+        set_tooltip(
+            button,
+            _plain_tooltip("Memo(m)") + _plain_tooltip(english),
+            _plain_tooltip("メモ(m)") + _plain_tooltip(japanese),
+        )
+
+    def _edit_memo(self, entry: MapEntry, *, show_unavailable: bool = True) -> bool:
+        """最新のメモを確認し、編集ダイアログを開けたかを返す。"""
+        self._refresh_memo_index()
+        song_hash = map_memo.normalize_hash(entry.song_hash)
+        if song_hash is None or self._memo_dir is None:
+            return False
+        info = map_memo.SongInfo(
+            song_hash=song_hash,
+            song_name=entry.song_name,
+            song_author=entry.song_author,
+            level_author=entry.mapper,
+            bsr_code=entry.beatsaver_key,
+        )
+        state = map_memo.load_memo(self._memo_dir, song_hash)
+        if not state.editable:
+            if show_unavailable:
+                _memo_message(self, QMessageBox.Icon.Warning, state.reason)
+            return False
+        dialog = _MemoEditDialog(self._memo_dir, info, state, self)
+        if not dialog.can_edit_safely():
+            dialog.deleteLater()
+            if show_unavailable:
+                _memo_message(
+                    self, QMessageBox.Icon.Warning,
+                    "This memo contains characters that cannot be edited here without losing them.",
+                )
+            return False
+        dialog.exec()
+        dialog.deleteLater()
+        # 同じハッシュの行は両方のタブにあるので、生成済みのボタンをまとめて更新する
+        self._memo_states.pop(song_hash, None)
+        self._memo_search_texts.pop(song_hash, None)
+        self._refresh_memo_index()
+        return True
 
     def _thumbnail_edge_size(self) -> int:
         """現在の行高に合わせたカバーサムネイルの一辺サイズを返す。"""
@@ -8266,7 +9778,7 @@ class PlaylistWindow(QMainWindow):
         """カバー画像列に入れるセルウィジェットを生成する。"""
         container = QWidget()
         container.setProperty("mbss_cell_widget", True)
-        container.setStyleSheet("background: transparent;")
+        container.setStyleSheet("QWidget[mbss_cell_widget=true] { background: transparent; }")
         container.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -8328,48 +9840,68 @@ class PlaylistWindow(QMainWindow):
             if (entry.song_hash or "").upper() in song_hashes and str(entry.mapper or "").strip()
         }
         for table in (self._snapshot_table, self._maps_table):
-            for row in range(table.rowCount()):
-                item = table.item(row, _COL_SONG)
-                if item is None:
-                    continue
-                entry = item.data(Qt.ItemDataRole.UserRole)
-                if not isinstance(entry, MapEntry):
-                    continue
-                if (entry.song_hash or "").upper() not in song_hashes and str(entry.mapper or "").strip() not in changed_mappers:
-                    continue
-                if not table.isColumnHidden(_COL_COVER):
-                    table.setCellWidget(row, _COL_COVER, self._make_cover_cell_widget(entry))
-                if not table.isColumnHidden(_COL_ONECLICK):
-                    oneclick_sort_val = 1.0 if self._is_beatsaver_entry_installed(entry) else 0.0
-                    oneclick_item = _NumItem("", oneclick_sort_val)
-                    oneclick_item.setToolTip("Downloaded" if oneclick_sort_val > 0 else "Not downloaded")
-                    table.setItem(row, _COL_ONECLICK, oneclick_item)
-                    table.setCellWidget(row, _COL_ONECLICK, self._make_oneclick_button(entry))
-                if not table.isColumnHidden(_COL_DELETE):
-                    delete_sort_val = 1.0 if self._can_delete_beatsaver_entry(entry) else 0.0
-                    delete_item = _NumItem("", delete_sort_val)
-                    delete_item.setToolTip("Installed" if delete_sort_val > 0 else "Not installed")
-                    table.setItem(row, _COL_DELETE, delete_item)
-                    table.setCellWidget(row, _COL_DELETE, self._make_delete_button(entry))
-                table.setItem(row, _COL_SS_PLAYED, _played_at_item(entry.ss_played_at_ts))
-                table.setItem(row, _COL_BL_PLAYED, _played_at_item(entry.bl_played_at_ts))
-                table.setItem(row, _COL_ACC_PLAYED, _played_at_item(entry.acc_played_at_ts))
-                table.setItem(row, _COL_RL_PLAYED, _played_at_item(entry.rl_played_at_ts))
-                has_bl_stats_source = bool(entry.bl_leaderboard_id or entry.beatleader_page_url)
-                bl_plays_item = _NumItem(
-                    str(entry.beatleader_replays_watched) if has_bl_stats_source else "-",
-                    float(entry.beatleader_replays_watched if has_bl_stats_source else -1.0),
-                )
-                bl_plays_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                table.setItem(row, _COL_BL_WATCHED, bl_plays_item)
-                mapper_played_value = _bl_mapper_played_count_value(entry, mapper_counts)
-                mapper_played_item = _NumItem(
-                    str(mapper_played_value) if mapper_played_value >= 0 else "-",
-                    float(mapper_played_value),
-                )
-                mapper_played_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                table.setItem(row, _COL_BL_MAPPER_PLAYED, mapper_played_item)
-                table.setItem(row, _COL_BL_MAPS_PLAYED, _played_status_item(_bl_effective_played_at_ts(entry), _bl_has_played_score(entry)))
+            # 並べ替え中の列（DL・Del・プレイ日時など）の値を入れ替えると、Qt がその場で行を並べ替え、
+            # 同じ行番号に入れるはずのボタンが別の譜面の行に入っていた。更新の間は並べ替えを止める。
+            sorting = table.isSortingEnabled()
+            table.setSortingEnabled(False)
+            try:
+                self._refresh_rows_in_table(table, song_hashes, changed_mappers, mapper_counts)
+            finally:
+                table.setSortingEnabled(sorting)
+
+    def _refresh_rows_in_table(
+        self,
+        table: QTableWidget,
+        song_hashes: set[str],
+        changed_mappers: set[str],
+        mapper_counts: Dict[str, int],
+    ) -> None:
+        """_refresh_rows_for_hashes の1つの表の分（並べ替えを止めてから呼ぶ）。"""
+        for row in range(table.rowCount()):
+            item = table.item(row, _COL_SONG)
+            if item is None:
+                continue
+            entry = item.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(entry, MapEntry):
+                continue
+            if (entry.song_hash or "").upper() not in song_hashes and str(entry.mapper or "").strip() not in changed_mappers:
+                continue
+            if not table.isColumnHidden(_COL_COVER):
+                table.setCellWidget(row, _COL_COVER, self._make_cover_cell_widget(entry))
+            memo_button = self._memo_button_at(table, row)
+            if memo_button is not None:
+                self._update_memo_button(memo_button)
+            if not table.isColumnHidden(_COL_ONECLICK):
+                table.setItem(row, _COL_ONECLICK, self._oneclick_sort_item(entry))
+                table.setCellWidget(row, _COL_ONECLICK, self._make_oneclick_button(entry))
+            if not table.isColumnHidden(_COL_DELETE):
+                delete_sort_val = 1.0 if self._can_delete_beatsaver_entry(entry) else 0.0
+                delete_item = _NumItem("", delete_sort_val)
+                if delete_sort_val > 0:
+                    set_tooltip(delete_item, "Installed", "インストール済み")
+                else:
+                    set_tooltip(delete_item, "Not installed", "未インストール")
+                table.setItem(row, _COL_DELETE, delete_item)
+                table.setCellWidget(row, _COL_DELETE, self._make_delete_button(entry))
+            table.setItem(row, _COL_SS_PLAYED, _played_at_item(entry.ss_played_at_ts))
+            table.setItem(row, _COL_BL_PLAYED, _played_at_item(entry.bl_played_at_ts))
+            table.setItem(row, _COL_ACC_PLAYED, _played_at_item(entry.acc_played_at_ts))
+            table.setItem(row, _COL_RL_PLAYED, _played_at_item(entry.rl_played_at_ts))
+            has_bl_stats_source = bool(entry.bl_leaderboard_id or entry.beatleader_page_url)
+            bl_plays_item = _NumItem(
+                str(entry.beatleader_replays_watched) if has_bl_stats_source else "-",
+                float(entry.beatleader_replays_watched if has_bl_stats_source else -1.0),
+            )
+            bl_plays_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            table.setItem(row, _COL_BL_WATCHED, bl_plays_item)
+            mapper_played_value = _bl_mapper_played_count_value(entry, mapper_counts)
+            mapper_played_item = _NumItem(
+                str(mapper_played_value) if mapper_played_value >= 0 else "-",
+                float(mapper_played_value),
+            )
+            mapper_played_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            table.setItem(row, _COL_BL_MAPPER_PLAYED, mapper_played_item)
+            table.setItem(row, _COL_BL_MAPS_PLAYED, _played_status_item(_bl_effective_played_at_ts(entry), _bl_has_played_score(entry)))
 
     def _hydrate_visible_row_widgets(self, table: Optional[QTableWidget] = None) -> None:
         """画面内に見えている行の重いセルウィジェットだけ遅延生成する。"""
@@ -8400,6 +9932,8 @@ class PlaylistWindow(QMainWindow):
                 continue
             if show_cover and target_table.cellWidget(row, _COL_COVER) is None:
                 target_table.setCellWidget(row, _COL_COVER, self._make_cover_cell_widget(entry))
+            if target_table.cellWidget(row, _COL_MEMO) is None:
+                target_table.setCellWidget(row, _COL_MEMO, self._make_memo_button(entry))
             if show_oneclick and target_table.cellWidget(row, _COL_ONECLICK) is None:
                 target_table.setCellWidget(row, _COL_ONECLICK, self._make_oneclick_button(entry))
             if show_delete and target_table.cellWidget(row, _COL_DELETE) is None:
@@ -8425,6 +9959,11 @@ class PlaylistWindow(QMainWindow):
         """フィルタ条件に従ってテーブルを更新する。"""
         text = self._search_edit.text().strip().lower()
         keywords = text.split() if text else []
+        memo_keywords = map_memo.search_keywords(self._memo_search_edit.text())
+        memo_hits: Dict[str, bool] = {}
+        if memo_keywords:
+            self._refresh_memo_index()
+        self._update_memo_search_notice(bool(memo_keywords))
         star_min = self._star_min.value()
         star_max = self._star_max.value()
         show_cleared = self._cb_sts_cleared.isChecked()
@@ -8499,6 +10038,17 @@ class PlaylistWindow(QMainWindow):
             # カテゴリフィルタ (AccSaber RL)
             if cat_filter is not None and e.acc_category not in cat_filter:
                 continue
+            # メモの本文（読み込みがあるので最後に調べる）
+            if memo_keywords:
+                song_hash = map_memo.normalize_hash(e.song_hash)
+                if song_hash is None:
+                    continue
+                if song_hash not in memo_hits:
+                    memo_hits[song_hash] = map_memo.matches_keywords(
+                        self._memo_search_texts_for(song_hash), memo_keywords
+                    )
+                if not memo_hits[song_hash]:
+                    continue
             result.append(e)
 
         if highest_diff_only:
@@ -8506,19 +10056,39 @@ class PlaylistWindow(QMainWindow):
 
         self._filtered = result
         self._sync_active_table_state()
-        self._count_label.setText(f"{len(result):,} maps")
-        self._refresh_table(result)
+        set_text(self._count_label, f"{len(result):,} maps", f"{len(result):,} マップ")
+        self._refresh_table(result, refresh_memo_index=not memo_keywords)
 
     # ──────────────────────────────────────────────────────────────────────────
     # テーブル更新
     # ──────────────────────────────────────────────────────────────────────────
 
+    def _on_ui_language_changed(self) -> None:
+        """set_text で登録できない表示（日数の単位・タブ名・譜面未選択の見出し）を言語に合わせ直す。"""
+        self._bs_days.setSuffix(ui_text(" days", " 日"))
+        self._source_tabs.setTabText(self._source_tab_snapshot_idx, ui_text(*term("snapshot")))
+        self._source_tabs.setTabText(self._source_tab_maps_idx, ui_text(*term("maps")))
+        if getattr(self, "_preview_title_is_placeholder", False):
+            self._preview_title_full_text = ui_text("No map selected", "マップが選択されていません")
+            self._update_preview_title_label()
+
+    def _show_last_load_text(self, text: str) -> None:
+        """保存・保持している英語の「Last Loaded/Searched: 日時」を言語の設定に合わせて表示する。"""
+        japanese = text
+        for english_prefix, japanese_prefix in (("Last Loaded:", "最終読み込み:"), ("Last Searched:", "最終検索:")):
+            if text.startswith(english_prefix):
+                japanese = japanese_prefix + text[len(english_prefix):]
+                break
+        set_text(self._last_load_label, text, japanese)
+
     def _update_selection_status(self) -> None:
         """選択行数表示と Download Selected ボタン有効状態を更新する。"""
         selected_entries = self._selected_entries()
         selected_rows = len(selected_entries)
-        self._selection_status_label.setText(
-            f"{selected_rows} row{'s' if selected_rows != 1 else ''} selected"
+        set_text(
+            self._selection_status_label,
+            f"{selected_rows} row{'s' if selected_rows != 1 else ''} selected",
+            f"{selected_rows} 行を選択中",
         )
         self._btn_download_selected.setEnabled(any(self._can_download_beatsaver_entry(entry) for entry in selected_entries))
 
@@ -8552,14 +10122,16 @@ class PlaylistWindow(QMainWindow):
             song_item.setData(Qt.ItemDataRole.UserRole + 101, marker_color)
         song_item.setData(Qt.ItemDataRole.UserRole, e)
         table.setItem(row, _COL_SONG, song_item)
+        # 並べ替えの値は、Memo 列で並べるときに _set_memo_sort_values() が入れる
+        table.setItem(row, _COL_MEMO, _NumItem(""))
 
-        oneclick_sort_val = 1.0 if self._is_beatsaver_entry_installed(e) else 0.0
-        oneclick_item = _NumItem("", oneclick_sort_val)
-        oneclick_item.setToolTip("Downloaded" if oneclick_sort_val > 0 else "Not downloaded")
-        table.setItem(row, _COL_ONECLICK, oneclick_item)
+        table.setItem(row, _COL_ONECLICK, self._oneclick_sort_item(e))
         delete_sort_val = 1.0 if self._can_delete_beatsaver_entry(e) else 0.0
         delete_item = _NumItem("", delete_sort_val)
-        delete_item.setToolTip("Installed" if delete_sort_val > 0 else "Not installed")
+        if delete_sort_val > 0:
+            set_tooltip(delete_item, "Installed", "インストール済み")
+        else:
+            set_tooltip(delete_item, "Not installed", "未インストール")
         table.setItem(row, _COL_DELETE, delete_item)
         has_bl_stats_source = bool(e.bl_leaderboard_id or e.beatleader_page_url)
         table.setItem(
@@ -8697,6 +10269,9 @@ class PlaylistWindow(QMainWindow):
         if render_token != self._table_render_token:
             return
         self._table_render_active = False
+        header = table.horizontalHeader()
+        if header.sortIndicatorSection() == _COL_MEMO:
+            self._set_memo_sort_values(table, header.sortIndicatorOrder())
         table.setSortingEnabled(True)
         self._hydrate_visible_row_widgets(table)
         pending_target = self._pending_restore_entry
@@ -8760,9 +10335,14 @@ class PlaylistWindow(QMainWindow):
             return
         self._finish_table_render(table, render_token)
 
-    def _refresh_table(self, entries: List[MapEntry]) -> None:
+    def _refresh_table(self, entries: List[MapEntry], refresh_memo_index: bool = True) -> None:
         """現在の entries から一覧テーブル全体を再構築する。"""
         table = self._table
+        if refresh_memo_index:
+            self._refresh_memo_index()
+        self._memo_sort_entries[table] = entries
+        if table.horizontalHeader().sortIndicatorSection() == _COL_MEMO:
+            self._capture_memo_sort_keys(table)
         self._table_render_token += 1
         render_token = self._table_render_token
         self._table_render_active = True
@@ -8839,10 +10419,10 @@ class PlaylistWindow(QMainWindow):
     def _export_all_by_pp(self, tag: str = "all") -> None:
         """全マップを ★ → Player PP 降順で 1 つの bplist に出力する。"""
         target = list(self._filtered)
-        sorted_entries = _sort_entries(target, self._current_sort_mode())
+        sorted_entries = self._sort_for_export(target)
 
         if not sorted_entries:
-            QMessageBox.information(self, "Export", "No maps found.")
+            QMessageBox.information(self, ui_text("Export", "出力"), ui_text("No maps found.", "マップがありません。"))
             return
 
         title = f"Maps ({tag})"
@@ -8879,10 +10459,10 @@ class PlaylistWindow(QMainWindow):
         title_template: {star} を含むプレイリストタイトルテンプレート
         """
         if not entries:
-            QMessageBox.information(self, "Export", "No maps found.")
+            QMessageBox.information(self, ui_text("Export", "出力"), ui_text("No maps found.", "マップがありません。"))
             return
 
-        folder = QFileDialog.getExistingDirectory(self, "Select output folder", self._export_dir)
+        folder = QFileDialog.getExistingDirectory(self, ui_text("Select output folder", "出力先のフォルダを選択"), self._export_dir)
         if not folder:
             return
         self._save_export_dir(folder)
@@ -8893,7 +10473,7 @@ class PlaylistWindow(QMainWindow):
         _sort_dir = _sort_dir_from_mode(self._current_sort_mode())
 
         for star_int in sorted(groups.keys()):
-            group_entries = _sort_entries(groups[star_int], self._current_sort_mode())
+            group_entries = self._sort_for_export(groups[star_int])
             title = title_template.format(star=star_int)
             filename = f"{star_int:02d}star_{filename_suffix}.bplist"
             out_path = Path(folder) / filename
@@ -8926,10 +10506,10 @@ class PlaylistWindow(QMainWindow):
     def _export_per_period_all(self, tag: str = "all", *, period: str) -> None:
         """現在の一覧を週別または月別に分割して複数 bplist へ書き出す。"""
         if not self._filtered:
-            QMessageBox.information(self, "Export", "No maps found.")
+            QMessageBox.information(self, ui_text("Export", "出力"), ui_text("No maps found.", "マップがありません。"))
             return
 
-        folder = QFileDialog.getExistingDirectory(self, "Select output folder", self._export_dir)
+        folder = QFileDialog.getExistingDirectory(self, ui_text("Select output folder", "出力先のフォルダを選択"), self._export_dir)
         if not folder:
             return
         self._save_export_dir(folder)
@@ -8944,7 +10524,7 @@ class PlaylistWindow(QMainWindow):
 
         for start in _sort_period_group_keys(list(groups.keys())):
             try:
-                grouped_entries = _sort_entries(groups[start], self._current_sort_mode())
+                grouped_entries = self._sort_for_export(groups[start])
                 if start is None:
                     filename = f"unknown-date_{tag}.bplist"
                     title = f"Unknown Date ({tag})"
@@ -8977,10 +10557,10 @@ class PlaylistWindow(QMainWindow):
     def _export_by_category(self, entries: List[MapEntry], tag: str = "all") -> None:
         """acc_category ごとに別ファイルで出力する (AccSaber / AccSaber Reloaded 用)。"""
         if not entries:
-            QMessageBox.information(self, "Export", "No maps found.")
+            QMessageBox.information(self, ui_text("Export", "出力"), ui_text("No maps found.", "マップがありません。"))
             return
 
-        folder = QFileDialog.getExistingDirectory(self, "Select output folder", self._export_dir)
+        folder = QFileDialog.getExistingDirectory(self, ui_text("Select output folder", "出力先のフォルダを選択"), self._export_dir)
         if not folder:
             return
         self._save_export_dir(folder)
@@ -8997,7 +10577,7 @@ class PlaylistWindow(QMainWindow):
 
         for cat in sorted(groups.keys()):
             try:
-                cat_entries = _sort_entries(groups[cat], self._current_sort_mode())
+                cat_entries = self._sort_for_export(groups[cat])
                 fname = folder_path / f"{cat}_{tag}.bplist"
                 image = _make_playlist_cover(cat, "", _sort_dir)
                 bplist = _make_bplist(f"{cat.capitalize()} ({tag})", cat_entries, image)

@@ -12,6 +12,12 @@ from pathlib import Path
 import pytest
 
 import mybeatsaberstats.updater as up
+from mybeatsaberstats import tooltips
+
+
+@pytest.fixture
+def japanese_ui(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tooltips, "_language", "ja")
 
 
 def _make_release_zip(path: Path) -> Path:
@@ -50,12 +56,12 @@ def test_release_folder_has_no_marker(tmp_path: Path) -> None:
     up.ensure_update_allowed(tmp_path)  # 例外にならない
 
 
-def test_source_run_is_refused() -> None:
+def test_source_run_is_refused(japanese_ui) -> None:
     with pytest.raises(RuntimeError, match="ソースから起動"):
         up.ensure_update_allowed(None)
 
 
-def test_apply_update_refuses_source_run_before_download(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_apply_update_refuses_source_run_before_download(monkeypatch: pytest.MonkeyPatch, japanese_ui) -> None:
     monkeypatch.delattr(sys, "frozen", raising=False)
 
     def _no_download(*_a, **_k):
@@ -70,7 +76,7 @@ def test_apply_update_refuses_source_run_before_download(monkeypatch: pytest.Mon
         up.apply_update(info)
 
 
-def test_apply_update_refuses_frozen_exe_in_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_apply_update_refuses_frozen_exe_in_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, japanese_ui) -> None:
     install = _make_install_dir(tmp_path)
     (install / ".git").mkdir()
     monkeypatch.setattr(sys, "frozen", True, raising=False)
@@ -103,7 +109,7 @@ def test_apply_update_in_release_folder_goes_to_staging(tmp_path: Path, monkeypa
     assert staged == [install]
 
 
-def test_staged_apply_keeps_repo_files(tmp_path: Path) -> None:
+def test_staged_apply_keeps_repo_files(tmp_path: Path, japanese_ui) -> None:
     install = _make_install_dir(tmp_path)
     (install / ".git" / "objects").mkdir(parents=True)
     (install / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")

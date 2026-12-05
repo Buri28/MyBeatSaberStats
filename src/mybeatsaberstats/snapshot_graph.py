@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .tooltips import GRAPH_TITLE, make_label, set_text, set_tooltip, set_window_title, term
 from .snapshot import Snapshot, BASE_DIR
 from .fileio import atomic_write_text
 
@@ -34,20 +35,70 @@ class _MetricDef:
     is_int: bool = False
 
 
-def _get_ss_star_metric_value(snap: Snapshot, key: str) -> Optional[float]:
-    """ScoreSaber 側 Stats の★別統計をグラフ用に取り出す。
+# ★別統計のグラフ項目。(key の種類, 表示名, 整数か)。
+# Stats 画面の★別の表の列（Maps 以外）と同じ並び。Maps はランク譜面の数でプレイヤーの記録ではないので入れない。
+_STAR_METRIC_KINDS: List[Tuple[str, str, bool]] = [
+    ("clear_count", "Clear Count", True),
+    ("clear_rate", "Clear Rate (%)", False),
+    ("fc_count", "FC Count", True),
+    ("fc_rate", "FC Rate (%)", False),
+    ("avg_acc", "Avg ACC", False),
+    ("nf_count", "NF Count", True),
+    ("ss_count", "SS Count", True),
+    ("na_count", "NA Count", True),
+    ("pp", "PP", False),
+    ("spp", "SPP", False),
+]
+# BeatLeader だけが持つ★別の項目（ScoreSaber 側は常に None）
+_STAR_METRIC_KINDS_BL_ONLY: List[Tuple[str, str, bool]] = [
+    ("avg_acc_left", "Avg ACC Left", False),
+    ("avg_acc_right", "Avg ACC Right", False),
+]
 
-    key 形式: "star_ss_{star}_clear_count" / "star_ss_{star}_clear_rate" / "star_ss_{star}_avg_acc"
-    - clear_count: その★帯のクリア数
-    - clear_rate: 0.0-1.0 を 0-100(%) に変換して返す
-    - avg_acc: average_acc (0.0-100.0)
-    """
 
-    if not snap.star_stats:
+def _star_stat_value(s, kind: str) -> Optional[float]:
+    """StarClearStat から種類 kind の値を取り出す。未集計（None）は None を返し、グラフの点にしない。"""
+
+    if kind == "clear_rate":
+        value = s.clear_rate
+        return None if value is None else float(value) * 100.0  # 0-1 → 0-100(%)
+    if kind == "fc_rate":
+        # Stats 画面の FC Rate と同じく、クリア数に対する FC 数の割合
+        if s.fc_count is None or not s.clear_count:
+            return None
+        return float(s.fc_count) / float(s.clear_count) * 100.0
+    attr = {
+        "clear_count": "clear_count",
+        "fc_count": "fc_count",
+        "avg_acc": "average_acc",
+        "nf_count": "nf_count",
+        "ss_count": "ss_count",
+        "na_count": "na_count",
+        "pp": "pp_contribution",
+        "spp": "pp_solo",
+        "avg_acc_left": "avg_acc_left",
+        "avg_acc_right": "avg_acc_right",
+    }.get(kind)
+    if attr is None:
+        return None
+    value = getattr(s, attr, None)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _get_star_metric_value(snap: Snapshot, key: str, service: str) -> Optional[float]:
+    """key 形式 "star_{ss|bl}_{star}_{kind}" の★別統計をグラフ用に取り出す。"""
+
+    stats = snap.star_stats if service == "ss" else snap.beatleader_star_stats
+    if not stats:
         return None
 
     parts = key.split("_")
-    if len(parts) < 4 or parts[0] != "star" or parts[1] != "ss":
+    if len(parts) < 4 or parts[0] != "star" or parts[1] != service:
         return None
 
     try:
@@ -56,76 +107,44 @@ def _get_ss_star_metric_value(snap: Snapshot, key: str) -> Optional[float]:
         return None
 
     kind = "_".join(parts[3:])
-    attr: Optional[str]
-    multiplier = 1.0
-    if kind == "clear_count":
-        attr = "clear_count"
-    elif kind == "clear_rate":
-        attr = "clear_rate"
-        multiplier = 100.0  # % 表示用に 0-1 → 0-100
-    elif kind == "avg_acc":
-        attr = "average_acc"
-    else:
-        return None
-
-    for s in snap.star_stats:
-        if s.star != star:
-            continue
-        value = getattr(s, attr, None)
-        if value is None:
-            return None
-        try:
-            return float(value) * multiplier
-        except (TypeError, ValueError):
-            return None
-
+    for s in stats:
+        if s.star == star:
+            return _star_stat_value(s, kind)
     return None
+
+
+def _get_ss_star_metric_value(snap: Snapshot, key: str) -> Optional[float]:
+    """ScoreSaber 側 Stats の★別統計をグラフ用に取り出す（key: "star_ss_{star}_{kind}"）。"""
+
+    return _get_star_metric_value(snap, key, "ss")
 
 
 def _get_bl_star_metric_value(snap: Snapshot, key: str) -> Optional[float]:
-    """BeatLeader 側 Stats の★別統計をグラフ用に取り出す。
+    """BeatLeader 側 Stats の★別統計をグラフ用に取り出す（key: "star_bl_{star}_{kind}"）。"""
 
-    key 形式: "star_bl_{star}_clear_count" / "star_bl_{star}_clear_rate" / "star_bl_{star}_avg_acc"
-    内容は ScoreSaber 側と同様。
-    """
+    return _get_star_metric_value(snap, key, "bl")
 
-    if not snap.beatleader_star_stats:
+
+def _get_metric_value(snap: Snapshot, key: str) -> Optional[float]:
+    """グラフの1点の値。値が無い・数値でないときは None。"""
+
+    if key.startswith("star_ss_"):
+        return _get_ss_star_metric_value(snap, key)
+    if key.startswith("star_bl_"):
+        return _get_bl_star_metric_value(snap, key)
+    if key == "steam_playtime_hours":
+        # 保存値は分。グラフは時間で出す
+        minutes = getattr(snap, "steam_playtime_minutes", None)
+        if type(minutes) is not int or minutes < 0:
+            return None
+        return minutes / 60.0
+    value = getattr(snap, key, None)
+    if value is None or isinstance(value, bool):
         return None
-
-    parts = key.split("_")
-    if len(parts) < 4 or parts[0] != "star" or parts[1] != "bl":
-        return None
-
     try:
-        star = int(parts[2])
-    except ValueError:
+        return float(value)
+    except (TypeError, ValueError):
         return None
-
-    kind = "_".join(parts[3:])
-    attr: Optional[str]
-    multiplier = 1.0
-    if kind == "clear_count":
-        attr = "clear_count"
-    elif kind == "clear_rate":
-        attr = "clear_rate"
-        multiplier = 100.0
-    elif kind == "avg_acc":
-        attr = "average_acc"
-    else:
-        return None
-
-    for s in snap.beatleader_star_stats:
-        if s.star != star:
-            continue
-        value = getattr(s, attr, None)
-        if value is None:
-            return None
-        try:
-            return float(value) * multiplier
-        except (TypeError, ValueError):
-            return None
-
-    return None
 
 
 def _parse_snapshot_datetime(snap: Snapshot) -> datetime:
@@ -395,7 +414,7 @@ class SnapshotGraphDialog(QDialog):
 
     def __init__(self, parent: Optional[QWidget], snapshots: List[Snapshot]) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Snapshot Graph")
+        set_window_title(self, *GRAPH_TITLE)
         # 全体は大きめに取り、グラフ自体はコンパクトにする
         self.resize(1240, 700)
 
@@ -407,31 +426,38 @@ class SnapshotGraphDialog(QDialog):
         # 上部: 期間(from/to) と グラフ追加ボタン
         control_row = QHBoxLayout()
 
-        control_row.addWidget(QLabel("From:"))
+        control_row.addWidget(make_label("From:", "開始:"))
         self.from_date = QDateEdit(self)
         self.from_date.setCalendarPopup(True)
         self.from_date.setMinimumWidth(110)
         control_row.addWidget(self.from_date)
 
-        control_row.addWidget(QLabel("To:"))
+        control_row.addWidget(make_label("To:", "終了:"))
         self.to_date = QDateEdit(self)
         self.to_date.setCalendarPopup(True)
         self.to_date.setMinimumWidth(110)
         control_row.addWidget(self.to_date)
 
         # To の右に「Latest」ボタンを配置し、押下で To を今日に設定する
-        self.to_latest_btn = QPushButton("Latest", self)
-        self.to_latest_btn.setToolTip("Set To date to today")
+        self.to_latest_btn = QPushButton(self)
+        set_text(self.to_latest_btn, *term("latest"))
+        set_tooltip(self.to_latest_btn, "Set To date to today", "終了日を今日の日付にします")
         self.to_latest_btn.clicked.connect(self._on_to_latest_clicked)
         control_row.addWidget(self.to_latest_btn)
 
         # 右端側に Default Layout / Add Graph ボタンを寄せる
         control_row.addStretch(1)
-        default_layout_btn = QPushButton("Default Layout", self)
-        default_layout_btn.setToolTip("3×3 のグラフが収まるようにウィンドウサイズを調整する")
+        default_layout_btn = QPushButton(self)
+        set_text(default_layout_btn, "Default Layout", "既定のレイアウト")
+        set_tooltip(
+            default_layout_btn,
+            "Resize the window to fit the 3×3 graph grid",
+            "3×3 のグラフが収まるようにウィンドウサイズを調整する",
+        )
         default_layout_btn.clicked.connect(self._on_default_layout)
         control_row.addWidget(default_layout_btn)
-        add_btn = QPushButton("Add Graph")
+        add_btn = QPushButton()
+        set_text(add_btn, "Add Graph", "グラフを追加")
         add_btn.clicked.connect(self._add_graph)
         control_row.addWidget(add_btn)
 
@@ -454,7 +480,8 @@ class SnapshotGraphDialog(QDialog):
         # 下部: 閉じるボタン
         button_row = QHBoxLayout()
         button_row.addStretch(1)
-        close_btn = QPushButton("Close")
+        close_btn = QPushButton()
+        set_text(close_btn, "Close", "閉じる")
         close_btn.clicked.connect(self.accept)
         button_row.addWidget(close_btn)
         layout.addLayout(button_row)
@@ -568,6 +595,7 @@ class SnapshotGraphDialog(QDialog):
     def _build_metric_defs(self) -> List[_MetricDef]:
         """グラフ表示の対象とする Snapshot の数値項目定義。"""
 
+        # *_total_maps と milestones_total はランク譜面・マイルストーンの総数で、プレイヤーの記録ではないので入れない。
         metrics: List[_MetricDef] = [
             _MetricDef("scoresaber_pp", "ScoreSaber PP", is_int=False),
             _MetricDef("scoresaber_rank_global", "ScoreSaber Global Rank", is_int=True),
@@ -576,7 +604,12 @@ class SnapshotGraphDialog(QDialog):
             _MetricDef("scoresaber_total_play_count", "ScoreSaber Total Play Count", is_int=True),
             _MetricDef("scoresaber_ranked_play_count", "ScoreSaber Ranked Play Count", is_int=True),
             _MetricDef("beatleader_pp", "BeatLeader PP", is_int=False),
+            _MetricDef("beatleader_pass_pp", "BeatLeader Pass PP", is_int=False),
+            _MetricDef("beatleader_acc_pp", "BeatLeader Acc PP", is_int=False),
+            _MetricDef("beatleader_tech_pp", "BeatLeader Tech PP", is_int=False),
             _MetricDef("beatleader_prestige", "BeatLeader Prestige", is_int=True),
+            _MetricDef("beatleader_level", "BeatLeader Level", is_int=True),
+            _MetricDef("beatleader_experience", "BeatLeader Experience", is_int=True),
             _MetricDef("beatleader_rank_global", "BeatLeader Global Rank", is_int=True),
             _MetricDef("beatleader_rank_country", "BeatLeader Country Rank", is_int=True),
             _MetricDef("beatleader_average_ranked_acc", "BeatLeader Avg Ranked ACC", is_int=False),
@@ -598,17 +631,24 @@ class SnapshotGraphDialog(QDialog):
             _MetricDef("accsaber_reloaded_true_ranked_plays", "AccSaber True Play Count", is_int=True),
             _MetricDef("accsaber_reloaded_standard_ranked_plays", "AccSaber Standard Play Count", is_int=True),
             _MetricDef("accsaber_reloaded_tech_ranked_plays", "AccSaber Tech Play Count", is_int=True),
+            _MetricDef("accsaber_reloaded_overall_avg_acc", "AccSaber Overall Avg ACC", is_int=False),
+            _MetricDef("accsaber_reloaded_true_avg_acc", "AccSaber True Avg ACC", is_int=False),
+            _MetricDef("accsaber_reloaded_standard_avg_acc", "AccSaber Standard Avg ACC", is_int=False),
+            _MetricDef("accsaber_reloaded_tech_avg_acc", "AccSaber Tech Avg ACC", is_int=False),
             _MetricDef("accsaber_reloaded_xp", "AccSaber XP", is_int=False),
             _MetricDef("accsaber_reloaded_xp_level", "AccSaber LV", is_int=True),
             _MetricDef("accsaber_reloaded_xp_rank", "AccSaber XP Rank", is_int=True),
+            _MetricDef("accsaber_reloaded_xp_rank_country", "AccSaber XP Country Rank", is_int=True),
             _MetricDef("accsaber_reloaded_milestones_completed", "AccSaber Milestones", is_int=True),
             _MetricDef("accsaber_reloaded_overall_skill_level", "AccSaber Overall Skill Level", is_int=False),
             _MetricDef("accsaber_reloaded_true_skill_level", "AccSaber True Skill Level", is_int=False),
             _MetricDef("accsaber_reloaded_standard_skill_level", "AccSaber Standard Skill Level", is_int=False),
             _MetricDef("accsaber_reloaded_tech_skill_level", "AccSaber Tech Skill Level", is_int=False),
+            # Steam の累計プレイ時間（保存値は分、グラフは時間）
+            _MetricDef("steam_playtime_hours", "Steam Playtime (h)", is_int=False),
         ]
 
-        # Stats(ScoreSaber 側) の★別クリア数/クリア率/Avg ACC
+        # Stats(ScoreSaber 側) の★別統計（_STAR_METRIC_KINDS の項目）
         star_values_ss: List[int] = []
         seen_stars_ss = set()
         for snap in self._snapshots:
@@ -619,30 +659,10 @@ class SnapshotGraphDialog(QDialog):
 
         star_values_ss.sort()
         for star in star_values_ss:
-            prefix = f"SS★{star}"
-            metrics.append(
-                _MetricDef(
-                    f"star_ss_{star}_clear_count",
-                    f"{prefix} Clear Count",
-                    is_int=True,
-                )
-            )
-            metrics.append(
-                _MetricDef(
-                    f"star_ss_{star}_clear_rate",
-                    f"{prefix} Clear Rate (%)",
-                    is_int=False,
-                )
-            )
-            metrics.append(
-                _MetricDef(
-                    f"star_ss_{star}_avg_acc",
-                    f"{prefix} Avg ACC",
-                    is_int=False,
-                )
-            )
+            for kind, kind_label, is_int in _STAR_METRIC_KINDS:
+                metrics.append(_MetricDef(f"star_ss_{star}_{kind}", f"SS★{star} {kind_label}", is_int=is_int))
 
-        # Stats(BeatLeader 側) の★別クリア数/クリア率/Avg ACC
+        # Stats(BeatLeader 側) の★別統計（_STAR_METRIC_KINDS ＋ 左右の Avg ACC）
         star_values_bl: List[int] = []
         seen_stars_bl = set()
         for snap in self._snapshots:
@@ -653,28 +673,8 @@ class SnapshotGraphDialog(QDialog):
 
         star_values_bl.sort()
         for star in star_values_bl:
-            prefix = f"BL★{star}"
-            metrics.append(
-                _MetricDef(
-                    f"star_bl_{star}_clear_count",
-                    f"{prefix} Clear Count",
-                    is_int=True,
-                )
-            )
-            metrics.append(
-                _MetricDef(
-                    f"star_bl_{star}_clear_rate",
-                    f"{prefix} Clear Rate (%)",
-                    is_int=False,
-                )
-            )
-            metrics.append(
-                _MetricDef(
-                    f"star_bl_{star}_avg_acc",
-                    f"{prefix} Avg ACC",
-                    is_int=False,
-                )
-            )
+            for kind, kind_label, is_int in _STAR_METRIC_KINDS + _STAR_METRIC_KINDS_BL_ONLY:
+                metrics.append(_MetricDef(f"star_bl_{star}_{kind}", f"BL★{star} {kind_label}", is_int=is_int))
 
         return metrics
 
@@ -871,14 +871,16 @@ class _GraphItemWidget(QWidget):
 
         # 上: Metric 選択と反転ボタン、削除ボタン
         top_row = QHBoxLayout()
-        top_row.addWidget(QLabel("Metric:"))
+        top_row.addWidget(make_label("Metric:", "指標:"))
         self.metric_combo = QComboBox(self)
+        # ★別の項目が★ごとに10〜12個あり一覧が長いので、一度に見える行を増やす
+        self.metric_combo.setMaxVisibleItems(24)
         for m in self._metric_defs:
             self.metric_combo.addItem(m.label, userData=m.key)
         top_row.addWidget(self.metric_combo, 1)
 
         self._invert_btn = QPushButton("↕", self)
-        self._invert_btn.setToolTip("Flip Y axis")
+        set_tooltip(self._invert_btn, "Flip Y axis", "Y 軸を反転")
         self._invert_btn.setCheckable(True)
         self._invert_btn.setFixedWidth(30)
         self._invert_btn.toggled.connect(self._on_invert_toggled)
@@ -886,12 +888,13 @@ class _GraphItemWidget(QWidget):
 
         # 色選択ボタン（ボタン自体を現在の色で塗り、押下でカラーダイアログを開く）
         self._color_btn = QPushButton(self)
-        self._color_btn.setToolTip("Change line color")
+        set_tooltip(self._color_btn, "Change line color", "線の色を変更")
         self._color_btn.setFixedWidth(30)
         self._color_btn.clicked.connect(self._on_color_clicked)
         top_row.addWidget(self._color_btn)
 
-        remove_btn = QPushButton("Remove")
+        remove_btn = QPushButton()
+        set_text(remove_btn, "Remove", "削除")
         remove_btn.clicked.connect(self._on_remove_clicked)
         top_row.addWidget(remove_btn)
 
@@ -981,17 +984,8 @@ class _GraphItemWidget(QWidget):
             if not (d_from_py <= d <= d_to_py):
                 continue
 
-            if key.startswith("star_ss_"):
-                value = _get_ss_star_metric_value(snap, key)
-            elif key.startswith("star_bl_"):
-                value = _get_bl_star_metric_value(snap, key)
-            else:
-                value = getattr(snap, key, None)
-            if value is None:
-                continue
-            try:
-                v = float(value)
-            except (TypeError, ValueError):
+            v = _get_metric_value(snap, key)
+            if v is None:
                 continue
 
             # 同じ日付が複数ある場合は、後に来た（より新しい）値で上書きする

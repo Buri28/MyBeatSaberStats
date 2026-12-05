@@ -1,0 +1,736 @@
+"""Playlist / Maps 画面の Memo 列の確認（設定・画面の保存値・メモはすべてテスト用。通信もしない）。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+from PySide6.QtCore import QRect, Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QMessageBox, QPlainTextEdit, QStyleOptionHeader
+
+from mybeatsaberstats import playlist_view as pv
+from mybeatsaberstats.playlist import map_memo as mm
+from mybeatsaberstats.tooltips import apply_tooltip_language
+
+
+def h(i: int) -> str:
+    return f"{i:040X}"
+
+
+def entry(i: int, diff: str = "ExpertPlus", song_hash: str | None = None) -> pv.MapEntry:
+    return pv.MapEntry(
+        song_name=f"Song {i:03}", song_author="Artist", mapper="Mapper",
+        song_hash=h(i) if song_hash is None else song_hash,
+        difficulty=diff, mode="Standard", stars=5.0, max_pp=0, player_pp=0, cleared=False, nf_clear=False,
+        player_acc=0, player_rank=0, leaderboard_id=str(i), source="scoresaber",
+    )
+
+
+@pytest.fixture
+def win(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    bs = tmp_path / "bs"
+    (bs / "UserData" / "MapMemo").mkdir(parents=True)
+    monkeypatch.setattr(pv, "load_beatsaber_dir", lambda: str(bs))
+    monkeypatch.setattr(pv, "has_saved_playlist_window_state", lambda: False)
+    monkeypatch.setattr(pv, "load_playlist_window_payload", lambda: {})
+    monkeypatch.setattr(pv, "save_playlist_window_payload", lambda payload: None)
+    monkeypatch.setattr(pv, "load_playlist_batch_configs", lambda: [])
+    for name in ("_queue_beatsaver_cache_entries", "_start_preview_load", "_update_preview_from_selection"):
+        if hasattr(pv.PlaylistWindow, name):
+            monkeypatch.setattr(pv.PlaylistWindow, name, lambda self, *a, **k: None)
+    w = pv.PlaylistWindow()
+    w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    w.memo_dir = bs / "UserData" / "MapMemo"
+    w.bs = bs
+    w.show()
+    QTest.qWait(50)
+    yield w
+    w.close()
+    w.deleteLater()
+    app.processEvents()
+
+
+def put(win, i, memo, **extra):
+    path = win.memo_dir / f"{h(i)}(x).json"
+    path.write_text(json.dumps({"memo": memo, **extra}), encoding="utf-8")
+    return path
+
+
+def fill(win, entries, maps=False):
+    win._source_tabs.setCurrentIndex(win._source_tab_maps_idx if maps else 0)
+    win._all_entries = list(entries)
+    win._filtered = list(entries)
+    win._sync_active_table_state()
+    win._refresh_table(win._filtered)
+    QTest.qWait(100)
+
+
+def button(table, row):
+    container = table.cellWidget(row, pv._COL_MEMO)
+    return container.findChild(pv._MemoButton) if container else None
+
+
+def rows_of(table, song_hash):
+    return [r for r in range(table.rowCount())
+            if table.item(r, pv._COL_SONG).data(Qt.ItemDataRole.UserRole).song_hash == song_hash]
+
+
+def test_columns_are_consistent():
+    cols = {k: v for k, v in vars(pv).items() if k.startswith("_COL_") and isinstance(v, int) and k != "_COL_COUNT"}
+    assert sorted(cols.values()) == list(range(pv._COL_COUNT)) and len(pv._COL_LABELS) == pv._COL_COUNT
+    assert pv._COL_MEMO == pv._COL_SONG + 1 and pv._COL_LABELS[pv._COL_MEMO] == "Memo"
+    for widths in (pv.PlaylistWindow._DEFAULT_SNAPSHOT_COLUMN_WIDTHS, pv.PlaylistWindow._DEFAULT_MAPS_COLUMN_WIDTHS):
+        assert len(widths) == pv._COL_COUNT
+
+
+def test_old_widths_are_kept(win):
+    old = list(range(50, 92))
+    assert len(old) == 42
+    for table in (win._snapshot_table, win._maps_table):
+        for col in range(pv._COL_COUNT):
+            table.setColumnHidden(col, False)
+        win._apply_column_widths(table, old)
+        new = win._column_widths(table)
+        assert new[:3] == old[:3] and new[3] == pv._BUTTON_COLUMN_WIDTH and new[4:42] == old[3:41]
+        win._apply_column_widths(table, [33] * 43)
+        assert win._column_widths(table)[:42] == [33] * 42
+        win._apply_column_widths(table, [77] * 41)  # 列数の違う保存値は使わない
+        assert win._column_widths(table)[:42] == [33] * 42
+
+
+def test_memo_width_matches_dl(win):
+    button_cols = (pv._COL_MEMO, pv._COL_ONECLICK, pv._COL_DELETE)
+    for table in (win._snapshot_table, win._maps_table):
+        for col in button_cols:
+            table.setColumnHidden(col, False)
+        assert {table.columnWidth(c) for c in button_cols} == {46}
+        table.setColumnWidth(pv._COL_MEMO, 60)
+    win._on_default_layout()
+    for table in (win._snapshot_table, win._maps_table):
+        assert {table.columnWidth(c) for c in button_cols} == {46}
+    fresh = win._create_playlist_table()
+    assert {fresh.columnWidth(c) for c in button_cols} == {46}
+    fresh.deleteLater()
+
+
+def test_sort_arrow_avoids_memo_text(win):
+    header = win._snapshot_table.horizontalHeader()
+    style = pv._SwapSortArrowStyle()
+    text = header.fontMetrics().horizontalAdvance("Memo")
+    for width, moved in ((text + 12, 7), (text + 26, 0)):
+        win._snapshot_table.setColumnWidth(pv._COL_MEMO, width)
+        # 通常の描画と、ドラッグ中の像（原点が 0）。実画面で測った矢印の位置は、列の右端から 20px・幅 12
+        for left in (header.sectionViewportPosition(pv._COL_MEMO), 0):
+            option = QStyleOptionHeader()
+            option.section = pv._COL_MEMO
+            option.rect = QRect(left + width - 20, 5, 12, 11)
+            assert style._arrow_rect(option, header) == option.rect.translated(moved, 0)
+            option.section = pv._COL_ONECLICK
+            assert style._arrow_rect(option, header) == option.rect
+
+
+def saved_widths(memo):
+    widths = list(range(50, 50 + pv._COL_COUNT))
+    widths[pv._COL_COVER] = 34
+    widths[pv._COL_MEMO] = memo
+    return widths
+
+
+@pytest.mark.parametrize("snapshot, maps, rev, expected", [
+    (60, 60, False, (46, 46)),  # 以前の既定幅のまま
+    (72, 60, False, (72, 46)),  # 片方だけユーザーが変えた
+    (60, 60, True, (60, 60)),   # 移した後にユーザーが 60 にした
+])
+def test_saved_memo_width(win, monkeypatch, snapshot, maps, rev, expected):
+    payload = {"snapshot_column_widths": saved_widths(snapshot), "maps_column_widths": saved_widths(maps)}
+    if rev:
+        payload["column_widths_rev"] = pv._COLUMN_WIDTHS_REV
+    stored = {}
+    monkeypatch.setattr(pv, "load_playlist_window_payload", lambda: json.loads(json.dumps(payload)))
+    monkeypatch.setattr(pv, "save_playlist_window_payload", stored.update)
+    tables = (win._snapshot_table, win._maps_table)
+    for table in tables:
+        for col in range(pv._COL_COUNT):
+            table.setColumnHidden(col, False)
+    win._load_window_state()
+    for table, memo in zip(tables, expected):
+        # 最後の列は余った幅まで伸びるので比べない
+        assert win._column_widths(table)[:-1] == saved_widths(memo)[:-1]
+    win._save_window_state()
+    assert stored["column_widths_rev"] == pv._COLUMN_WIDTHS_REV
+    assert (stored["snapshot_column_widths"][pv._COL_MEMO], stored["maps_column_widths"][pv._COL_MEMO]) == expected
+
+
+def test_button_states(win):
+    put(win, 1, "<b>bold</b> & line1\nline2")
+    put(win, 2, "", autoCreateEmptyMemo=True)
+    put(win, 4, "a"); (win.memo_dir / f"{h(4).lower()}(y).json").write_text("{}")
+    (win.memo_dir / f"{h(5)}(x).json").write_text("{broken")
+    fill(win, [entry(1), entry(2), entry(3), entry(4), entry(5), entry(6, song_hash="bad")])
+    t = win._snapshot_table
+    views = {}
+    for r in range(t.rowCount()):
+        b = button(t, r)
+        views[b.entry.song_name] = (b.view[0], b.isEnabled(), b.toolTip())
+    assert not t.isColumnHidden(pv._COL_MEMO)
+    has, on, tip = views["Song 001"]
+    assert has and on and "&lt;b&gt;bold&lt;/b&gt; &amp; line1\nline2" in tip
+    assert views["Song 002"][:2] == (False, True) and views["Song 003"][:2] == (False, True)
+    assert views["Song 004"][:2] == (True, True) and "2 memo files" in views["Song 004"][2]
+    assert views["Song 005"][:2] == (True, True) and "not a valid memo" in views["Song 005"][2]
+    assert views["Song 006"][:2] == (False, False) and "hash" in views["Song 006"][2]
+
+
+def test_folder_unset_then_set(win, monkeypatch):
+    monkeypatch.setattr(pv, "load_beatsaber_dir", lambda: "")
+    fill(win, [entry(1)])
+    b = button(win._snapshot_table, 0)
+    assert not b.isEnabled() and "folder not set" in b.toolTip()
+    put(win, 1, "x")
+    monkeypatch.setattr(pv, "load_beatsaber_dir", lambda: str(win.bs))
+    win._refresh_memo_index()
+    assert b.isEnabled() and b.view[0]
+
+
+def drive(win, action):
+    """モーダルのダイアログが開いたら action(dialog) を呼ぶ。"""
+    def run():
+        action(QApplication.activeModalWidget())
+    QTimer.singleShot(50, run)
+
+
+def save(dialog):
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+
+
+def test_create_update_delete_refreshes_both_tabs(win):
+    shared = [entry(1, "ExpertPlus"), entry(1, "Expert"), entry(2)]
+    fill(win, shared, maps=True)
+    fill(win, shared)
+    tables = (win._snapshot_table, win._maps_table)
+
+    def states():
+        return {button(t, r).view[0] for t in tables for r in rows_of(t, h(1))}
+
+    def type_and_save(text):
+        def act(dlg):
+            dlg.findChild(QPlainTextEdit).setPlainText(text)
+            save(dlg)
+        drive(win, act)
+        button(win._snapshot_table, rows_of(win._snapshot_table, h(1))[0]).click()
+        QTest.qWait(30)
+
+    assert states() == {False}
+    type_and_save("hello <x>")
+    path = win.memo_dir / f"{h(1)}(Song 001 - Mapper).json"
+    assert json.loads(path.read_text("utf-8-sig"))["memo"] == "hello ⟨x⟩" and states() == {True}
+    type_and_save("second")
+    assert json.loads(path.read_text("utf-8-sig"))["memo"] == "second"
+    type_and_save(" \n ")
+    assert not path.exists() and states() == {False}
+
+
+def test_conflict_no_keeps_input_then_yes(win):
+    path = put(win, 1, "old", extra=1)
+    dialog = pv._MemoEditDialog(win.memo_dir, mm.SongInfo(h(1), "s"), mm.load_memo(win.memo_dir, h(1)), win)
+    editor = dialog.findChild(QPlainTextEdit)
+    editor.setPlainText("mine")
+    put(win, 1, "game", extra=2)
+    drive(win, lambda box: (box.textFormat() == Qt.TextFormat.PlainText) and
+          box.button(QMessageBox.StandardButton.No).click())
+    dialog._save()
+    assert dialog.result() == 0 and editor.toPlainText() == "mine" and json.loads(path.read_text())["memo"] == "game"
+    drive(win, lambda box: box.button(QMessageBox.StandardButton.Yes).click())
+    dialog._save()
+    assert dialog.result() == 1 and json.loads(path.read_text())["memo"] == "mine"
+    assert json.loads(path.read_text())["extra"] == 2
+
+
+def test_write_failure_keeps_dialog(win, monkeypatch):
+    dialog = pv._MemoEditDialog(win.memo_dir, mm.SongInfo(h(1), "s"), mm.MemoState(mm.STATUS_NONE), win)
+    editor = dialog.findChild(QPlainTextEdit)
+    editor.setPlainText("mine")
+    real = mm._publish_file
+    monkeypatch.setattr(mm, "_publish_file", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    texts = []
+    drive(win, lambda box: (texts.append(box.text()), box.accept()))
+    dialog._save()
+    assert "disk full" in texts[0] and dialog.result() == 0 and editor.toPlainText() == "mine"
+    assert list(win.memo_dir.iterdir()) == []
+    monkeypatch.setattr(mm, "_publish_file", real)
+    dialog._save()
+    assert dialog.result() == 1 and len(list(win.memo_dir.iterdir())) == 1
+
+
+def test_warning_over_five_lines(win):
+    dialog = pv._MemoEditDialog(win.memo_dir, mm.SongInfo(h(1), "s"), mm.MemoState(mm.STATUS_NONE), win)
+    editor = dialog.findChild(QPlainTextEdit)
+    editor.setPlainText("1\n2\n3\n4\n5")
+    assert dialog._warning.isHidden()
+    editor.setPlainText("1\n2\n3\n4\n5\n6")
+    assert not dialog._warning.isHidden() and "6 lines" in dialog._warning.text()
+    dialog._save()
+    assert mm.load_memo(win.memo_dir, h(1)).text == "1\n2\n3\n4\n5\n6"
+
+
+def test_editor_special_characters_round_trip(win):
+    text = "a b\r\nc<br>d"
+    put(win, 1, text)
+    state = mm.load_memo(win.memo_dir, h(1))
+    dialog = pv._MemoEditDialog(win.memo_dir, mm.SongInfo(h(1), "s"), state, win)
+    editor = dialog.findChild(QPlainTextEdit)
+    editor.insertPlainText("<z>")  # カーソルは末尾
+    dialog._save()
+    assert mm.load_memo(win.memo_dir, h(1)).text == "a b\nc<br>d⟨z⟩"
+
+
+def test_lazy_read_sort_and_scroll(win, monkeypatch):
+    for i in range(400):
+        put(win, i, f"m{i}")
+    reads = []
+    real = mm.load_files
+    monkeypatch.setattr(mm, "load_files", lambda fs: reads.append(1) or real(fs))
+    scans = []
+    real_scan = mm.scan_memo_dir
+    monkeypatch.setattr(mm, "scan_memo_dir", lambda p: scans.append(1) or real_scan(p))
+    fill(win, [entry(i) for i in range(400)])
+    QTest.qWait(200)
+    assert len(reads) < 120 and len(scans) < 5
+    t = win._snapshot_table
+
+    def visible_ok():
+        top, bottom = t.rowAt(0), t.rowAt(t.viewport().height() - 1)
+        bottom = t.rowCount() - 1 if bottom < 0 else bottom
+        for r in range(top, bottom + 1):
+            b = button(t, r)
+            assert b is not None and b.entry is t.item(r, pv._COL_SONG).data(Qt.ItemDataRole.UserRole)
+            assert b.toolTip().find(f">m{int(b.entry.song_hash, 16)}<") > 0
+
+    visible_ok()
+    for order in (Qt.SortOrder.DescendingOrder, Qt.SortOrder.AscendingOrder):
+        t.horizontalHeader().setSortIndicator(pv._COL_SONG, order)
+        QTest.qWait(50)
+        visible_ok()
+    t.verticalScrollBar().setValue(t.verticalScrollBar().maximum() // 2)
+    QTest.qWait(50)
+    visible_ok()
+    for act in (win._on_row_height_up, win._on_row_height_dn):
+        act()
+        QTest.qWait(200)
+        visible_ok()
+
+
+def click_memo(table):
+    hdr = table.horizontalHeader()
+    pos = pv.QPointF(hdr.sectionViewportPosition(pv._COL_MEMO) + 15, hdr.height() / 2).toPoint()
+    QTest.mouseClick(hdr.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+    QTest.qWait(30)
+
+
+def ids(table):
+    return [int(table.item(r, pv._COL_SONG).text()[5:]) for r in range(table.rowCount())]
+
+
+def export_ids(win):
+    return [int(e.song_name[5:]) for e in win._sort_for_export(win._filtered)]
+
+
+def put_sorted_set(win):
+    """1〜3 は日時あり（新しい順に 2, 3, 1）、4 重複、5 破損、6 空白、7 メモ無し、8 ハッシュ不正。"""
+    put(win, 1, "a", updatedAt="2026-01-01T08:00:00+09:00")
+    put(win, 2, "b", updatedAt="2026-01-01T00:00:00.0000002Z")
+    put(win, 3, "c", updatedAt="2026-01-01T00:00:00.0000001Z")
+    put(win, 4, "d")
+    (win.memo_dir / f"{h(4)}(y).json").write_text('{"memo": "dd"}')
+    (win.memo_dir / f"{h(5)}(x).json").write_text("{broken")
+    put(win, 6, " \n ")
+    return [entry(i) for i in (7, 5, 3, 1, 6, 4, 2)] + [entry(8, song_hash="bad")]
+
+
+DESC = [2, 3, 1, 4, 5, 6, 7, 8]
+ASC = [1, 3, 2, 4, 5, 6, 7, 8]
+
+
+@pytest.mark.parametrize("maps", [False, True])
+def test_memo_header_sorts(win, maps):
+    fill(win, put_sorted_set(win), maps=maps)
+    t = win._maps_table if maps else win._snapshot_table
+    hdr = t.horizontalHeader()
+    for first in (Qt.SortOrder.DescendingOrder, Qt.SortOrder.AscendingOrder):
+        hdr.setSortIndicator(pv._COL_SONG, first)
+        for _ in range(2):
+            click_memo(t)
+            assert ids(t) == export_ids(win) == DESC and win._current_tab_sort_mode() == "memo_desc"
+            assert hdr.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder and win._sort_label.text() == "Memo ↓"
+            click_memo(t)
+            assert ids(t) == export_ids(win) == ASC and win._current_tab_sort_mode() == "memo_asc"
+            assert hdr.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder and win._sort_label.text() == "Memo ↑"
+    assert pv._sort_dir_from_mode("memo_desc") == "desc" and pv._sort_dir_from_mode("memo_asc") == "asc"
+
+
+def test_memo_sort_uses_mtime_when_no_date(win):
+    for i, sec, extra in ((1, 1767225600, {}), (2, 1767225602, {"updatedAt": "?"})):
+        mm.os.utime(put(win, i, "x", **extra), (sec, sec))
+    put(win, 3, "x", updatedAt="2026-01-01T00:00:01Z")
+    fill(win, [entry(i) for i in (1, 2, 3)])
+    click_memo(win._snapshot_table)
+    assert ids(win._snapshot_table) == [2, 3, 1]
+
+
+def test_memo_sort_click_while_rendering(win):
+    for i in range(300):
+        put(win, i, "x", updatedAt=f"2026-01-01T{i // 60:02}:{i % 60:02}:00Z")
+    win._all_entries = [entry(i) for i in range(400)]
+    win._filtered = list(win._all_entries)
+    win._sync_active_table_state()
+    win._refresh_table(win._filtered)
+    assert win._table_render_active
+    click_memo(win._snapshot_table)
+    QTest.qWait(300)
+    assert ids(win._snapshot_table) == list(range(299, -1, -1)) + list(range(300, 400))
+
+
+def test_same_map_difficulties_match_export(win):
+    put(win, 1, "x", updatedAt="2026-01-01T00:00:00Z")
+    put(win, 2, "x", updatedAt="2026-01-02T00:00:00Z")
+    fill(win, [entry(i, diff) for i in (1, 2, 3) for diff in ("Easy", "ExpertPlus", "Hard")])
+    t = win._snapshot_table
+    for before in (None, pv._COL_DIFF):  # 直前の並びによらず、Export と同じ順
+        if before is not None:
+            t.horizontalHeader().setSortIndicator(before, Qt.SortOrder.AscendingOrder)
+        for _ in range(2):
+            click_memo(t)
+            shown = [t.item(r, pv._COL_SONG).data(Qt.ItemDataRole.UserRole) for r in range(9)]
+            assert all(a is b for a, b in zip(shown, win._sort_for_export(win._filtered)))
+
+
+def edit(win, table, i, text):
+    def act(dlg):
+        dlg.findChild(QPlainTextEdit).setPlainText(text)
+        save(dlg)
+    drive(win, act)
+    button(table, rows_of(table, h(i))[0]).click()
+    QTest.qWait(30)
+
+
+def test_rows_stay_after_edit_until_next_sort(win):
+    fill(win, put_sorted_set(win))
+    t = win._snapshot_table
+    click_memo(t)
+    edit(win, t, 1, "newest")
+    edit(win, t, 3, "")
+    win._refresh_memo_index()
+    QTest.qWait(50)
+    assert ids(t) == export_ids(win) == DESC  # Export も画面の並びのまま
+    click_memo(t)
+    assert ids(t) == export_ids(win) == [2, 1, 4, 5, 3, 6, 7, 8]
+    edit(win, t, 7, "brand new")
+    assert ids(t) == export_ids(win) == [2, 1, 4, 5, 3, 6, 7, 8]
+    win._apply_filter()
+    QTest.qWait(50)
+    assert ids(t) == export_ids(win) == [2, 1, 7, 4, 5, 3, 6, 8]
+
+
+def test_sort_mode_round_trip_per_tab(win, monkeypatch):
+    saved = {}
+    monkeypatch.setattr(pv, "save_playlist_window_payload", lambda payload: saved.update(payload))
+    es = put_sorted_set(win)
+    fill(win, es, maps=True)
+    click_memo(win._maps_table)
+    click_memo(win._maps_table)
+    fill(win, es)
+    click_memo(win._snapshot_table)
+    win._save_window_state()
+    assert saved["snapshot_state"]["sort_mode"] == "memo_desc" and saved["maps_state"]["sort_mode"] == "memo_asc"
+    assert len(saved["snapshot_column_widths"]) == len(saved["maps_column_widths"]) == pv._COL_COUNT
+    state = json.loads(json.dumps(saved))
+    monkeypatch.setattr(pv.PlaylistWindow, "_start_snapshot_service_refresh", lambda self: None)
+    monkeypatch.setattr(pv, "_refresh_entries_from_cached_player_scores", lambda *a: set())
+    monkeypatch.setattr(pv, "_enrich_entries_with_beatsaver_cache", lambda entries: entries)
+    monkeypatch.setattr(pv, "_apply_beatsaver_meta", lambda *a: None)
+    w = pv.PlaylistWindow()
+    w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    w.show()
+    w._restored_snapshot_state = state["snapshot_state"]
+    w._restore_saved_snapshot_state()
+    QTest.qWait(100)
+    assert ids(w._snapshot_table) == DESC and w._sort_label.text() == "Memo ↓"
+    assert w._current_sort_mode() == "memo_desc"
+    state["maps_state"]["bs_min_rating"] = 0
+    for e in state["maps_state"]["entries"]:
+        e["player_pp"] = 90.0
+    w.select_source_tab("maps")
+    w._restored_maps_state = state["maps_state"]
+    w._restore_saved_maps_state()
+    QTest.qWait(100)
+    assert ids(w._maps_table) == ASC and w._sort_label.text() == "Memo ↑" and w._current_sort_mode() == "memo_asc"
+    w.select_source_tab("snapshot")
+    QTest.qWait(50)
+    assert ids(w._snapshot_table) == DESC and w._sort_label.text() == "Memo ↓"
+    w.close()
+    w.deleteLater()
+
+
+def type_memo(win, text):
+    win._memo_search_edit.setText(text)
+    QTest.qWait(50)
+    return sorted(ids(win._table))
+
+
+@pytest.mark.parametrize("maps", [False, True])
+def test_memo_search(win, maps):
+    put(win, 1, "<color=red>Hard</color> Jump ⟨x⟩")
+    put(win, 2, "jump only")
+    put(win, 3, "hard")
+    (win.memo_dir / f"{h(3)}(y).json").write_text('{"memo": "jump"}')
+    put(win, 4, "zzz")
+    (win.memo_dir / f"{h(4)}(y).json").write_text('{"memo": "jump hard"}')
+    (win.memo_dir / f"{h(5)}(x).json").write_text('{"memo": "hard jump"')
+    put(win, 6, "  ")
+    fill(win, [entry(i) for i in range(1, 8)] + [entry(8, song_hash="bad")], maps=maps)
+    win._rb_bs.setChecked(maps)
+    for e in win._all_entries:
+        e.player_pp = 90.0  # Maps の Rating の下限を通す
+    assert type_memo(win, "JUMP") == [1, 2, 3, 4]
+    assert type_memo(win, " hard  Jump ") == [1, 4]
+    assert type_memo(win, "color") == [] and type_memo(win, "red") == [] and type_memo(win, "⟨X⟩") == [1]
+    assert not win._memo_search_warning.isVisible()
+    win._memo_search_edit.setText("jump")
+    win._search_edit.setText("song 002")
+    QTest.qWait(50)
+    assert ids(win._table) == [2] and win._count_label.text() == "1 maps"
+    win._search_edit.clear()
+    win._cb_sts_unplayed.setChecked(False)
+    assert type_memo(win, "jump ") == []
+    win._on_reset_filters_clicked()
+    QTest.qWait(50)
+    assert win._memo_search_edit.text() == "" and sorted(ids(win._table)) == list(range(1, 9))
+
+
+def test_memo_search_then_highest_diff_only(win):
+    put(win, 1, "x")
+    fill(win, [entry(1, "Expert"), entry(1, "ExpertPlus"), entry(2)])
+    win._cb_top_diff_only.setChecked(True)
+    assert type_memo(win, "x") == [1] and win._filtered[0].difficulty == "ExpertPlus"
+
+
+def test_search_reads_each_file_once(win, monkeypatch):
+    for i in range(60):
+        put(win, i, f"memo {i}")
+    (win.memo_dir / f"{h(1)}(y).json").write_text('{"memo": "memo dup"}')
+    (win.memo_dir / f"{h(2)}(x).json").write_text("{broken")
+    reads = []
+    real = mm.Path.read_bytes
+
+    def read_bytes(path):
+        if path.parent == win.memo_dir:
+            reads.append(path.name)
+        return real(path)
+    monkeypatch.setattr(mm.Path, "read_bytes", read_bytes)
+    win._all_entries = [entry(i) for i in range(60)]
+    type_memo(win, "   ")
+    # 空のときに読むのは、見えている行の鉛筆の分だけ
+    assert len(reads) < 60 and not win._memo_search_texts
+    type_memo(win, "memo")
+    assert len(reads) == len(set(reads)) == 61
+    for query in ("memo 1", "memo 12", "me", "dup"):
+        type_memo(win, query)
+    assert len(reads) == 61
+    put(win, 7, "changed text longer")
+    assert type_memo(win, "changed") == [7] and len(reads) == 62
+    win._memo_search_edit.clear()
+    QTest.qWait(50)
+    click_memo(win._snapshot_table)
+    assert len(reads) == 62  # 並べ替えも読んだものを使う
+
+
+def test_rows_stay_after_edit_while_searching(win):
+    for i in (1, 2, 3):
+        put(win, i, "jump")
+    fill(win, [entry(i) for i in (1, 2, 3)])
+    assert type_memo(win, "jump") == [1, 2, 3]
+    t = win._snapshot_table
+    edit(win, t, 1, "other")
+    edit(win, t, 2, "")
+    win._refresh_memo_index()
+    QTest.qWait(50)
+    assert sorted(ids(t)) == [1, 2, 3] and len(win._filtered) == 3
+    assert not button(t, rows_of(t, h(2))[0]).view[0]
+    win._apply_filter()
+    QTest.qWait(50)
+    assert ids(t) == [3]
+    assert type_memo(win, "other") == [1]
+
+
+def test_search_notice_when_memos_cannot_be_read(win, monkeypatch):
+    put(win, 1, "x")
+    fill(win, [entry(1)])
+    box, warning = win._memo_search_edit, win._memo_search_warning
+    monkeypatch.setattr(pv, "load_beatsaber_dir", lambda: "")
+    assert type_memo(win, "x") == [] and warning.isVisible()
+    assert "Set the Beat Saber folder" in box.toolTip() == warning.toolTip()
+    monkeypatch.setattr(pv, "load_beatsaber_dir", lambda: str(win.bs))
+    with monkeypatch.context() as m:
+        m.setattr(mm, "scan_memo_dir", lambda p: (_ for _ in ()).throw(PermissionError("denied")))
+        assert type_memo(win, "x ") == [] and warning.isVisible() and "denied" in box.toolTip()
+    monkeypatch.setattr(pv, "load_beatsaber_dir", lambda: str(win.bs / "none"))
+    assert type_memo(win, "x") == [] and warning.isVisible() and "No memos found" in box.toolTip()
+    monkeypatch.setattr(pv, "load_beatsaber_dir", lambda: str(win.bs))
+    assert type_memo(win, "x ") == [1] and not warning.isVisible() and box.toolTip() == pv._MEMO_SEARCH_TOOLTIP[0]
+    monkeypatch.setattr(pv, "load_beatsaber_dir", lambda: "")
+    assert type_memo(win, "") == [1] and not warning.isVisible()
+
+
+def test_tooltip_language_updates_existing_rows(win, monkeypatch):
+    put(win, 1, "<b>日本語 & English</b>")
+    put(win, 2, "duplicate")
+    second_memo = win.memo_dir / f"{h(2)}(second & original).json"
+    second_memo.write_text("{}", encoding="utf-8")
+    first, second = entry(1), entry(2)
+    first.beatsaver_key = "abc"
+    first.beatsaver_download_url = "https://example.invalid/abc.zip"
+    second.beatsaver_key = "def"
+    monkeypatch.setattr(win, "_is_beatsaver_entry_installed", lambda e: e is second)
+    monkeypatch.setattr(win, "_can_delete_beatsaver_entry", lambda e: e is second)
+    fill(win, [first, second])
+    table = win._snapshot_table
+    table.setColumnHidden(pv._COL_ONECLICK, False)
+    table.setColumnHidden(pv._COL_DELETE, False)
+    win._hydrate_visible_row_widgets(table)
+    first_row = rows_of(table, h(1))[0]
+    second_row = rows_of(table, h(2))[0]
+    memo = button(table, first_row)
+    duplicate = button(table, second_row)
+    download = table.cellWidget(first_row, pv._COL_ONECLICK).findChild(pv.QPushButton)
+    delete = table.cellWidget(second_row, pv._COL_DELETE).findChild(pv.QPushButton)
+    assert "Memo(m)" in memo.toolTip() and "2 memo files" in duplicate.toolTip()
+    assert "OneClickDownload (Enter)" in download.toolTip()
+    assert delete.toolTip() == "Delete(Del)"
+    try:
+        apply_tooltip_language("ja")
+        assert "メモ(m)" in memo.toolTip() and "&lt;b&gt;日本語 &amp; English&lt;/b&gt;" in memo.toolTip()
+        assert "2 件" in duplicate.toolTip() and "(second &amp; original).json" in duplicate.toolTip()
+        assert "ダウンロード (Enter)" in download.toolTip()
+        assert delete.toolTip() == "削除(Del)"
+        assert table.item(first_row, pv._COL_ONECLICK).toolTip() == "未ダウンロード"
+        assert table.item(second_row, pv._COL_DELETE).toolTip() == "インストール済み"
+    finally:
+        apply_tooltip_language("en")
+    assert "Memo(m)" in memo.toolTip()
+
+
+def songs_of(path):
+    return [int(s["songName"][5:]) for s in json.loads(path.read_text("utf-8"))["songs"]]
+
+
+def test_export_order_and_file_name(win, monkeypatch, tmp_path):
+    es = put_sorted_set(win)
+    for i, e in enumerate(es):
+        e.source_date_ts = 1767225600 if i % 2 else 1760000000
+        e.acc_category = "true" if i % 2 else "tech"
+        e.stars = 5.0 + i % 2
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(pv.QFileDialog, "getExistingDirectory", lambda *a, **k: str(out))
+    monkeypatch.setattr(
+        pv.QFileDialog, "getSaveFileName", lambda parent, caption, path, *a: (str(out / pv.Path(path).name), ""))
+    monkeypatch.setattr(pv.PlaylistWindow, "_save_export_dir", lambda self, folder: None)
+    monkeypatch.setattr(pv.PlaylistWindow, "_show_bplist_covers_dialog", lambda self, *a: None)
+    fill(win, es)
+    for expected, mode in ((DESC, "memo_desc"), (ASC, "memo_asc")):
+        click_memo(win._snapshot_table)
+        assert win._make_export_tag().endswith(mode)
+        win._export_all_by_pp("single")
+        (single,) = out.glob("*.bplist")
+        assert songs_of(single) == expected
+        single.unlink()
+        for run in (
+            lambda: win._export_per_star_all("t"),
+            lambda: win._export_by_category(list(win._filtered), "t"),
+            lambda: win._export_per_period_all("t", period="week"),
+            lambda: win._export_per_period_all("t", period="month"),
+        ):
+            run()
+            made = list(out.glob("*.bplist"))
+            assert len(made) == 2
+            for path in made:
+                got = songs_of(path)
+                assert len(got) == 4 and got == [i for i in expected if i in got]
+                path.unlink()
+    type_memo(win, 'a/:*?"<>|')
+    assert "memo_a_" in win._make_export_tag()
+    win._search_edit.setText("so ng")
+    type_memo(win, "two words" + "x" * 40)
+    tag = win._make_export_tag()
+    assert "q_so-ng" in tag and "memo_" + ("two-words" + "x" * 40)[:20] + "_" in tag
+    win._search_edit.clear()
+    type_memo(win, "b")
+    win._export_all_by_pp(win._make_export_tag())
+    (single,) = out.glob("*.bplist")
+    assert songs_of(single) == [2] and "memo_b_memo_asc" in single.name
+
+
+@pytest.mark.parametrize("memo_sort", [False, True])
+@pytest.mark.parametrize("search", [False, True])
+@pytest.mark.parametrize("maps", [False, True])
+def test_add_to_batch(win, monkeypatch, maps, search, memo_sort):
+    monkeypatch.setattr(pv.PlaylistWindow, "_batch_save_configs", lambda self: None)
+    asked = []
+    answer = [QMessageBox.StandardButton.No]
+    monkeypatch.setattr(pv.QMessageBox, "question", lambda *a: asked.append(a) or answer[0])
+    put(win, 1, "x")
+    (win._rb_bs if maps else win._rb_ss).setChecked(True)
+    fill(win, [entry(1), entry(2)], maps=maps)
+    t = win._maps_table if maps else win._snapshot_table
+    t.horizontalHeader().setSortIndicator(pv._COL_SONG, Qt.SortOrder.AscendingOrder)
+    win._on_header_clicked(pv._COL_SONG)
+    if memo_sort:
+        click_memo(t)
+    win._memo_search_edit.setText("x" if search else "  ")
+    win._search_edit.setText("song")
+    need = search or memo_sort
+    win._add_to_batch()
+    assert len(asked) == int(need) and len(win._batch_configs) == (0 if need else 1)
+    if need:
+        assert asked[0][1] == "Add to Batch" and asked[0][4] == QMessageBox.StandardButton.No
+        answer[0] = QMessageBox.StandardButton.Yes
+        win._add_to_batch()
+    (cfg,) = win._batch_configs
+    assert cfg.source == ("bs" if maps else "ss") and cfg.song_filter == "song"
+    assert cfg.sort_mode == (("date_desc" if maps else "status_desc") if memo_sort else "song_asc")
+    assert win._memo_search_edit.text() == ("x" if search else "  ")  # 画面の条件はそのまま
+    assert win._current_sort_mode() == ("memo_desc" if memo_sort else "song_asc")
+
+
+def test_batch_load_clears_memo_filter(win, monkeypatch):
+    monkeypatch.setattr(pv.PlaylistWindow, "_load_data", lambda self, **k: None)
+    fill(win, [entry(1)])
+    win._batch_configs = [pv._BatchConfig(label="x", filename_base="", source="ss", song_filter="abc", sort_mode="song_desc")]
+    win._batch_refresh_queue()
+    win._batch_queue_list.item(0).setSelected(True)
+    win._memo_search_edit.setText("memo")
+    win._batch_restore_selected()
+    assert win._memo_search_edit.text() == "" and win._search_edit.text() == "abc"
+
+
+def test_metadata_refresh_path(win):
+    e = entry(1)
+    fill(win, [e])
+    put(win, 1, "x")
+    win._refresh_memo_index()
+    win._refresh_rows_for_hashes({h(1)})
+    b = button(win._snapshot_table, 0)
+    assert b.entry is e and b.view[0]
+
+
+def test_unsafe_characters_are_not_edited(win):
+    path = win.memo_dir / f"{h(1)}(x).json"
+    path.write_text('{"memo": "a\\ud800z"}', encoding="utf-8")
+    fill(win, [entry(1)])
+    shown = []
+    drive(win, lambda box: (shown.append(box.text()), box.accept()))
+    button(win._snapshot_table, 0).click()
+    assert "without losing" in shown[0]
+    state = mm.MemoState(mm.STATUS_OK, text="😀\u00a0\r\n日本")
+    assert pv._MemoEditDialog(win.memo_dir, mm.SongInfo(h(1)), state, win).can_edit_safely()

@@ -39,6 +39,71 @@ def isolate_ui(stack, tmp_path):
     stack.enter_context(patch.object(pa.PlayerWindow, '_start_title_icon_download', lambda *a: None))
 
 
+def test_compare_steam_playtime(app, tmp_path):
+    older = snapshot(taken_at='2026-11-18T11:00:00Z')
+    zero = replace(older, taken_at='2026-11-18T12:00:00Z', steam_playtime_minutes=0)
+    later = replace(older, taken_at='2026-11-18T13:00:00Z', steam_playtime_minutes=125)
+    other = replace(later, steam_id='76561197960265729', steam_playtime_minutes=240)
+    for name, snap in (('older', older), ('zero', zero), ('later', later), ('other', other)):
+        path = snap.save(tmp_path / f'snapshots/{name}.json')
+        if snap is older:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            del data['steam_playtime_minutes']
+            path.write_text(json.dumps(data), encoding='utf-8')
+
+    from mybeatsaberstats.tooltips import apply_tooltip_language
+    apply_tooltip_language('ja')
+    with ExitStack() as stack:
+        stack.callback(apply_tooltip_language, 'en')
+        isolate_ui(stack, tmp_path)
+        dialog = sv.SnapshotCompareDialog(initial_steam_id=older.steam_id)
+        try:
+            def cells(a, b, name='Steam プレイ時間'):
+                dialog.combo_a.setCurrentIndex(a)
+                dialog.combo_b.setCurrentIndex(b)
+                row = next(r for r in range(dialog.table.rowCount())
+                           if dialog.table.item(r, 1).text() == name)
+                return [dialog.table.item(row, col).text() for col in (2, 3, 4)]
+
+            assert cells(1, 0) == ['0時間 0分', '2時間 5分', '+2時間 5分']
+            assert cells(0, 1) == ['2時間 5分', '0時間 0分', '−2時間 5分']
+            assert cells(0, 0) == ['2時間 5分', '2時間 5分', '+0時間 0分']
+            assert cells(2, 0) == ['—', '2時間 5分', '—']
+            dialog.combo_player_b.setCurrentIndex(dialog.combo_player_b.findData(other.steam_id))
+            assert cells(0, 0) == ['2時間 5分', '4時間 0分', '—']
+            # 英語の設定では行の名前・値も英語（比較画面は開いている間は言語を変えられない）
+            apply_tooltip_language('en')
+            dialog.combo_player_b.setCurrentIndex(dialog.combo_player_b.findData(older.steam_id))
+            assert cells(1, 0, 'Steam playtime') == ['0h 0m', '2h 5m', '+2h 5m']
+        finally:
+            dialog.close()
+
+
+def test_top_steam_playtime(app, tmp_path):
+    from mybeatsaberstats import tooltips
+    older = snapshot(taken_at='2026-11-18T11:00:00Z')
+    later = replace(older, taken_at='2026-11-18T13:00:00Z', steam_playtime_minutes=7385)
+    older.save(tmp_path / 'snapshots/older.json')
+    later.save(tmp_path / 'snapshots/later.json')
+    with ExitStack() as stack:
+        isolate_ui(stack, tmp_path)
+        w = pa.PlayerWindow()
+        try:
+            label = w._steam_playtime_label
+            tooltips.apply_tooltip_language('en')
+            w.snapshot_combo.setCurrentIndex(w.snapshot_combo.findData(older.taken_at))
+            assert label.text() == 'Steam playtime: -'
+            w.snapshot_combo.setCurrentIndex(w.snapshot_combo.findData(later.taken_at))
+            assert label.text() == 'Steam playtime: 123h 5m'
+            tooltips.apply_tooltip_language('ja')
+            assert label.text() == 'Steam プレイ時間: 123時間 5分'
+            w.snapshot_combo.setCurrentIndex(w.snapshot_combo.findData(older.taken_at))
+            assert label.text() == 'Steam プレイ時間: -'
+        finally:
+            tooltips.apply_tooltip_language('en')
+            w.close()
+
+
 def test_saved_response_collector_reload_top(app, tmp_path):
     """Actual parser -> collector -> JSON -> reload -> top panel, no network."""
     # Minimal subset of the saved 2026-11-18 player API response from #334.

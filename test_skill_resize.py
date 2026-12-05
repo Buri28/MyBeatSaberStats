@@ -69,8 +69,10 @@ def test_resize_roundtrip_and_splitter_only(app, tmp_path, dark):
             assert results[1] == results[4]
             assert results[1]['table']['rows'][0] > results[2]['table']['rows'][0]
             # Change only the available table area, leaving dialog dimensions alone.
+            # 1540x887 では左が読める高さ（18）の下限にあり縮まないため、余裕のある高さで比べる。
+            d.resize(1540, 1200); QTest.qWait(300)
             size = d.size()
-            d._v_splitter.widget(0).setFixedHeight(300)
+            d._v_splitter.widget(0).setFixedHeight(450)
             QTest.qWait(80)
             short = measurements(d)
             d._v_splitter.widget(0).setFixedHeight(53)

@@ -2,6 +2,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem
 
+from .tooltips import set_tooltip
 from .numfmt import fmt, trunc
 from .theme import (table_stylesheet, diff_positive_bg, diff_negative_bg,
                     diff_neutral_bg, diff_text_color, label_cell_color, label_cell_text_color)
@@ -68,8 +69,13 @@ class PlayerPPPanel(QTableWidget):
             item = QTableWidgetItem("—" if value is None else fmt(value, 2, comma=True))
             if value is not None:
                 item.setData(Qt.ItemDataRole.UserRole, value)
-            item.setToolTip(f"BeatLeader 全体の加重 {label}。バーの長さは公式 Skill Triangle の基準値"
-                            f"（{limit:,}）に対する割合（取れる PP の上限ではありません）")
+            set_tooltip(
+                item,
+                f"Weighted BeatLeader {label} across all maps. The bar shows the ratio to the official "
+                f"Skill Triangle reference ({limit:,}), which is a display scale.",
+                f"BeatLeader 全体の加重 {label}。バーの長さは公式 Skill Triangle の基準値"
+                f"（{limit:,}）に対する割合（取れる PP の上限ではありません）",
+            )
             self.setItem(row, 1, item)
 
 
@@ -90,7 +96,11 @@ class PlayerPPTable(QTableWidget):
                             + self.frameWidth() * 2)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setToolTip("BeatLeader 全体 PP 内訳（プレイヤー全体の加重合計・★別集計とは別）")
+        set_tooltip(
+            self,
+            "BeatLeader PP breakdown across all maps (weighted player totals, separate from totals by star rating)",
+            "BeatLeader 全体 PP 内訳（プレイヤー全体の加重合計・★別集計とは別）",
+        )
         self.set_snapshots(None)
 
     def set_snapshots(self, a, b=None):

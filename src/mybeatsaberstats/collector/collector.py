@@ -16,6 +16,7 @@ from collections import defaultdict
 import requests
 
 from ..snapshot import BASE_DIR, SNAPSHOT_DIR, StarClearStat, Snapshot
+from ..steam_playtime import read_steam_playtime
 from ..scoresaber import ScoreSaberPlayer
 from .scoresaber import _collect_star_stats_from_scoresaber
 from .scoresaber import collect_scoresaber_star_stats_from_cache as _ss_star_stats_from_cache
@@ -1851,6 +1852,7 @@ def _create_snapshot_for_steam_id(
     snapshot = Snapshot(
         taken_at=now.isoformat() + "Z",
         steam_id=steam_id,
+        steam_playtime_minutes=read_steam_playtime(steam_id),
         scoresaber_id=scoresaber_id,
         scoresaber_name=scoresaber_name,
         scoresaber_country=scoresaber_country,

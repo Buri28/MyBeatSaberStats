@@ -37,6 +37,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,8 +50,11 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 from urllib.parse import urlparse, quote
 
+from .tooltips import make_label, set_placeholder, set_text, set_tooltip, set_window_title, ui_text
+
 import requests
-from PySide6.QtCore import QObject, QThread, Signal, Qt
+from PySide6.QtCore import QObject, QThread, Signal, Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -118,9 +122,41 @@ def _format_release_published_at_local(published_at: str) -> str:
 #  バージョン比較ユーティリティ
 # ------------------------------------------------------------------ #
 
-def _parse_version(v: str) -> tuple[int, ...]:
-    """'v1.0.10' または '1.0.10' を (1, 0, 10) に変換する。"""
-    return tuple(int(x) for x in v.lstrip("v").split("."))
+# プレリリースの接尾辞と並び順（数が大きいほど新しい）。接尾辞の無い正式版が一番新しい。
+_PRERELEASE_RANK = {
+    "alpha": 0, "a": 0,
+    "beta": 1, "b": 1, "β": 1,
+    "pre": 2, "preview": 2, "rc": 2, "c": 2,
+}
+_FINAL_RANK = 3
+_VERSION_RE = re.compile(
+    r"^(\d+(?:\.\d+)*)"                       # 1.0.0
+    r"(?:[-_.]?([a-zA-Zβ]+)[-_.]?(\d*))?$"     # -beta / b1 / -rc.2 / β
+)
+
+
+def _parse_version(v: str) -> tuple:
+    """版の文字列を比較用のキーに変換する。
+
+    'v1.0.10' / '1.0.10' → ((1, 0, 10), 3, 0)。
+    '1.0.0-beta' / '1.0.0b1' / '1.0.0 β' のようなプレリリースは同じ番号の正式版より古い。
+    末尾の 0 は無視する（'1.0' と '1.0.0' は同じ）。解釈できない文字列は ValueError。
+    """
+    s = str(v).strip().lstrip("vV").strip()
+    s = re.sub(r"\s+", "", s)
+    m = _VERSION_RE.match(s)
+    if not m:
+        raise ValueError(f"invalid version: {v!r}")
+    nums = [int(x) for x in m.group(1).split(".")]
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    tag = m.group(2)
+    if tag is None:
+        return (tuple(nums), _FINAL_RANK, 0)
+    rank = _PRERELEASE_RANK.get(tag.lower())
+    if rank is None:
+        raise ValueError(f"unknown pre-release tag: {v!r}")
+    return (tuple(nums), rank, int(m.group(3) or 0))
 
 
 def _version_gt(a: str, b: str) -> bool:
@@ -154,16 +190,26 @@ def ensure_update_allowed(install_dir: Path | None) -> None:
     if install_dir is None:
         # ソースから起動している（run.bat）。更新は src を GitHub の版で上書きし、手元の修正が消える
         raise RuntimeError(
-            "ソースから起動しているため、アップデートできません。\n"
-            "ソースの更新は git で行ってください。"
+            ui_text(
+                "Updates are unavailable when running from source.\n"
+                "Use git to update the source.",
+                "ソースから起動しているため、アップデートできません。\n"
+                "ソースの更新は git で行ってください。",
+            )
         )
     marker = find_dev_checkout_marker(install_dir)
     if marker is not None:
         raise RuntimeError(
-            "開発用のフォルダ（git のリポジトリ）のため、アップデートできません。\n"
-            "更新すると、配布物に無い .git やソースのファイルが消えます。\n"
-            f"フォルダ: {Path(install_dir).resolve()}\n"
-            f"見つけたもの: {marker.name}"
+            ui_text(
+                "Updates are unavailable in a development checkout.\n"
+                "Updating could remove .git and source files absent from the distribution.\n"
+                f"Folder: {Path(install_dir).resolve()}\n"
+                f"Found: {marker.name}",
+                "開発用のフォルダ（git のリポジトリ）のため、アップデートできません。\n"
+                "更新すると、配布物に無い .git やソースのファイルが消えます。\n"
+                f"フォルダ: {Path(install_dir).resolve()}\n"
+                f"見つけたもの: {marker.name}",
+            )
         )
 
 
@@ -269,6 +315,7 @@ class UpdateInfo(NamedTuple):
     release_notes:    str          # GitHub Release の body
     files:            list[str]    # "src/mybeatsaberstats/xxx.py" 形式
     release_zip_url:  str | None   # frozen 配布物の zip アセット URL
+    release_page_url: str | None = None  # GitHub Release の html_url
 
 
 class ReleaseTagInfo(NamedTuple):
@@ -307,12 +354,12 @@ def _fetch_latest_release() -> dict:
 def _fetch_release_by_tag(tag: str) -> dict:
     normalized_tag = str(tag).strip()
     if not normalized_tag:
-        raise RuntimeError("target tag が空です。")
+        raise RuntimeError(ui_text("The target tag is empty.", "target tag が空です。"))
     if not normalized_tag.lower().startswith("v"):
         normalized_tag = f"v{normalized_tag}"
     resp = requests.get(f"{_API_BASE}/releases/tags/{normalized_tag}", timeout=10)
     if resp.status_code == 404:
-        raise RuntimeError(f"指定タグのリリースが見つかりません: {normalized_tag}")
+        raise RuntimeError(ui_text(f"No release found for tag: {normalized_tag}", f"指定タグのリリースが見つかりません: {normalized_tag}"))
     resp.raise_for_status()
     return resp.json()
 
@@ -364,6 +411,7 @@ def _build_update_info_from_release(
         release_notes=notes,
         files=files,
         release_zip_url=release_zip_url,
+        release_page_url=str(release.get("html_url") or "").strip() or None,
     )
 
 
@@ -411,8 +459,12 @@ def _verify_release_bytes(source: str, content: bytes) -> None:
     actual = hashlib.sha256(content).hexdigest().lower()
     if actual != expected:
         raise RuntimeError(
-            "ダウンロードした更新パッケージが壊れているか、別のものに置き換わっています。"
-            f"（sha256 不一致: expected={expected} actual={actual}）"
+            ui_text(
+                "The downloaded update package is corrupted or has been replaced. "
+                f"(SHA-256 mismatch: expected={expected} actual={actual})",
+                "ダウンロードした更新パッケージが壊れているか、別のものに置き換わっています。"
+                f"（sha256 不一致: expected={expected} actual={actual}）",
+            )
         )
 
 
@@ -479,7 +531,7 @@ def apply_update(
             dest = res / rel_path
 
         if progress:
-            progress(f"ダウンロード中: {repo_path}", i + 1, total)
+            progress(ui_text(f"Downloading: {repo_path}", f"ダウンロード中: {repo_path}"), i + 1, total)
 
         raw_url = f"{raw_base}/{quote(repo_path, safe='/')}"
         content = _read_update_source_bytes(raw_url, timeout=30)
@@ -499,7 +551,7 @@ def apply_update(
 
     if needs_internal_sync:
         if progress:
-            progress("配布物の _internal を同期中...", len(files), total)
+            progress(ui_text("Syncing _internal files...", "配布物の _internal を同期中..."), len(files), total)
         _sync_internal_files_from_release_zip(
             str(info.release_zip_url),
             managed_roots,
@@ -526,21 +578,24 @@ def _stage_external_update(
 ) -> None:
     """release zip を一時領域へ保存し、終了後適用する外部ヘルパーを起動する。"""
     if not info.release_zip_url:
-        raise RuntimeError("release zip が見つからないため外部アップデートを開始できません。")
+        raise RuntimeError(ui_text(
+            "The external updater could not start because the release ZIP was not found.",
+            "release zip が見つからないため外部アップデートを開始できません。",
+        ))
 
     total = 3
     stage_dir = Path(tempfile.mkdtemp(prefix="mybeatsaberstats-update-"))
     zip_path = stage_dir / "release.zip"
 
     if progress:
-        progress("更新パッケージをダウンロード中...", 1, total)
+        progress(ui_text("Downloading the update package...", "更新パッケージをダウンロード中..."), 1, total)
     zip_path.write_bytes(_read_update_source_bytes(info.release_zip_url, timeout=120))
 
     install_dir = Path(sys.executable).resolve().parent
     updater_exe = _find_external_updater_executable(install_dir)
 
     if progress:
-        progress("外部更新ヘルパーを準備中...", 2, total)
+        progress(ui_text("Preparing the external updater...", "外部更新ヘルパーを準備中..."), 2, total)
     if updater_exe is not None:
         launcher_exe = _copy_external_updater_executable(updater_exe)
         _launch_external_updater_executable(
@@ -570,7 +625,10 @@ def _stage_external_update(
         )
 
     if progress:
-        progress("外部更新ヘルパーを起動しました。アプリ終了後に更新します...", 3, total)
+        progress(ui_text(
+            "The external updater will apply the update after the app closes...",
+            "外部更新ヘルパーを起動しました。アプリ終了後に更新します...",
+        ), 3, total)
 
 
 def _find_external_updater_executable(install_dir: Path) -> Path | None:
@@ -784,7 +842,7 @@ def _extract_release_root(zip_path: Path, extract_dir: Path) -> Path:
         return directories[0]
     if directories:
         return extract_dir
-    raise RuntimeError("展開したリリースフォルダが見つかりません。")
+    raise RuntimeError(ui_text("The extracted release folder was not found.", "展開したリリースフォルダが見つかりません。"))
 
 
 def _mirror_directory(source_dir: Path, dest_dir: Path, *, preserve_updater: bool = False) -> None:
@@ -1017,7 +1075,10 @@ def _sync_internal_files_from_release_zip(
 
         if progress:
             progress(
+            ui_text(
+                f"Synced _internal files ({synced} updated, {deleted} deleted)",
                 f"配布物の _internal を同期しました ({synced} 件更新, {deleted} 件削除)",
+            ),
                 total,
                 total,
             )
@@ -1121,7 +1182,7 @@ class _TagListThread(QThread):
 class ReleaseTagPickerDialog(QDialog):
     def __init__(self, current_tag: str, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Tag指定アップデート")
+        set_window_title(self, "Update by tag", "Tag指定アップデート")
         self.setMinimumWidth(560)
         self.setMinimumHeight(420)
         self.setWindowFlags(
@@ -1134,14 +1195,14 @@ class ReleaseTagPickerDialog(QDialog):
         self._thread: _TagListThread | None = None
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("GitHub Releases から tag を選択してください。"))
+        layout.addWidget(make_label("Select a tag from GitHub Releases.", "GitHub Releases から tag を選択してください。"))
 
         self._filter_edit = QLineEdit("", self)
-        self._filter_edit.setPlaceholderText("tag を絞り込み、または直接入力")
+        set_placeholder(self._filter_edit, "Filter tags or enter one directly", "tag を絞り込み、または直接入力")
         self._filter_edit.textChanged.connect(self._apply_filter)
         layout.addWidget(self._filter_edit)
 
-        self._status_label = QLabel("候補を取得中...")
+        self._status_label = make_label("Loading tags...", "候補を取得中...")
         layout.addWidget(self._status_label)
 
         self._list = QListWidget(self)
@@ -1150,12 +1211,16 @@ class ReleaseTagPickerDialog(QDialog):
         layout.addWidget(self._list, 1)
 
         btn_row = QHBoxLayout()
-        self._refresh_btn = QPushButton("再読込")
-        self._select_btn = QPushButton("選択")
-        self._cancel_btn = QPushButton("キャンセル")
+        self._refresh_btn = QPushButton()
+        self._select_btn = QPushButton()
+        self._cancel_btn = QPushButton()
+        set_text(self._refresh_btn, "Refresh", "再読込")
+        set_text(self._select_btn, "Select", "選択")
+        set_text(self._cancel_btn, "Cancel", "キャンセル")
         self._refresh_btn.clicked.connect(self._load_tags)
         self._select_btn.clicked.connect(self._accept_selection)
         self._cancel_btn.clicked.connect(self.reject)
+        self._select_btn.setDefault(True)
         btn_row.addWidget(self._refresh_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(self._cancel_btn)
@@ -1170,9 +1235,13 @@ class ReleaseTagPickerDialog(QDialog):
     def _load_tags(self) -> None:
         if self._thread is not None and self._thread.isRunning():
             return
+        if self.focusWidget() in (self._refresh_btn, self._select_btn):
+            # 押したボタンを無効にするとフォーカスが「キャンセル」へ移り、Enter で閉じてしまう。
+            # 入力欄へ戻し、Enter は「選択」（既定のボタン）にする。
+            self._filter_edit.setFocus(Qt.FocusReason.OtherFocusReason)
         self._refresh_btn.setEnabled(False)
         self._select_btn.setEnabled(False)
-        self._status_label.setText("候補を取得中...")
+        set_text(self._status_label, "Loading tags...", "候補を取得中...")
         self._list.clear()
         self._thread = _TagListThread(limit=30)
         self._thread.finished.connect(self._on_tags_loaded)
@@ -1184,7 +1253,7 @@ class ReleaseTagPickerDialog(QDialog):
         self._releases = releases
         self._refresh_btn.setEnabled(True)
         self._select_btn.setEnabled(True)
-        self._status_label.setText(f"{len(releases)} 件の release を取得しました")
+        set_text(self._status_label, f"Loaded {len(releases)} releases", f"{len(releases)} 件の release を取得しました")
         self._apply_filter()
         self._select_initial_release()
 
@@ -1207,13 +1276,26 @@ class ReleaseTagPickerDialog(QDialog):
         self._thread = None
         self._refresh_btn.setEnabled(True)
         self._select_btn.setEnabled(True)
-        self._status_label.setText("候補の取得に失敗しました")
-        QMessageBox.warning(self, "Tag指定アップデート", f"tag 候補の取得に失敗しました:\n{msg}")
+        set_text(self._status_label, "Could not load tags", "候補の取得に失敗しました")
+        self._show_tag_message(
+            QMessageBox.Icon.Warning,
+            f"Could not load tags:\n{msg}",
+            f"tag 候補の取得に失敗しました:\n{msg}",
+        )
+
+    def _show_tag_message(self, icon: QMessageBox.Icon, english: str, japanese: str) -> None:
+        message = QMessageBox(icon, self.windowTitle(), "", QMessageBox.StandardButton.Ok, self)
+        message.setTextFormat(Qt.TextFormat.PlainText)
+        set_text(message, english, japanese)
+        set_text(message.button(QMessageBox.StandardButton.Ok), "OK", "OK")
+        message.exec()
 
     def _apply_filter(self) -> None:
         filter_text = self._filter_edit.text().strip().lower()
+        exact_tag = filter_text if filter_text.startswith("v") else f"v{filter_text}"
         self._list.clear()
         first_item: QListWidgetItem | None = None
+        exact_item: QListWidgetItem | None = None
         for release in self._releases:
             haystack = "\n".join((release.tag_name, release.title, release.published_at)).lower()
             if filter_text and filter_text not in haystack:
@@ -1231,12 +1313,17 @@ class ReleaseTagPickerDialog(QDialog):
             self._list.addItem(item)
             if first_item is None:
                 first_item = item
-        if first_item is not None:
+            if filter_text and exact_item is None and release.tag_name.lower() == exact_tag:
+                exact_item = item
+        # 入力と同じ tag があれば、部分一致の先頭（v0.9.1 に対する v0.9.10 など）より優先する
+        if exact_item is not None:
+            self._list.setCurrentItem(exact_item)
+        elif first_item is not None:
             self._list.setCurrentItem(first_item)
         if self._list.count() == 0:
-            self._status_label.setText("一致する tag がありません。直接入力もできます")
+            set_text(self._status_label, "No matching tags. You can enter a tag directly.", "一致する tag がありません。直接入力もできます")
         elif self._releases:
-            self._status_label.setText(f"{self._list.count()} 件を表示中")
+            set_text(self._status_label, f"Showing {self._list.count()} tags", f"{self._list.count()} 件を表示中")
 
     def _sync_current_item_to_edit(self, current: QListWidgetItem | None, _previous: QListWidgetItem | None) -> None:
         if current is None:
@@ -1254,7 +1341,11 @@ class ReleaseTagPickerDialog(QDialog):
         if not self._selected_tag:
             self._selected_tag = self._filter_edit.text().strip() or None
         if not self._selected_tag:
-            QMessageBox.information(self, "Tag指定アップデート", "tag を選択するか入力してください。")
+            self._show_tag_message(
+                QMessageBox.Icon.Information,
+                "Select or enter a tag.",
+                "tag を選択するか入力してください。",
+            )
             return
         self.accept()
 
@@ -1295,22 +1386,27 @@ class UpdateDialog(QDialog):
         self._tag_check_thread: _CheckThread | None = None
         self._tag_request_in_flight = False
 
-        cur = info.current_version or "不明"
+        current_en = f"v{info.current_version}" if info.current_version else "Unknown"
+        current_ja = f"v{info.current_version}" if info.current_version else "不明"
+        latest = f"v{info.latest_version}"
         if info.has_update:
-            self.setWindowTitle(f"アップデート v{cur} → v{info.latest_version}")
-            _header_text = (
-                f"<b>新しいバージョンが利用可能です</b><br>"
-                f"現在のバージョン: <b>v{cur}</b> &nbsp;→&nbsp; "
-                f"最新バージョン: <b>v{info.latest_version}</b>"
+            set_window_title(self, f"Update {current_en} → {latest}", f"アップデート {current_ja} → {latest}")
+            header = make_label(
+                "<b>A new version is available</b><br>"
+                f"Current version: <b>{current_en}</b> &nbsp;→&nbsp; Latest version: <b>{latest}</b>",
+                "<b>新しいバージョンが利用可能です</b><br>"
+                f"現在のバージョン: <b>{current_ja}</b> &nbsp;→&nbsp; 最新バージョン: <b>{latest}</b>",
             )
-            _update_btn_text = "今すぐアップデート"
+            update_text = ("Update now", "今すぐアップデート")
         else:
-            self.setWindowTitle(f"リソースを再取得 (v{info.latest_version})")
-            _header_text = (
-                f"<b>現在のバージョンは最新です (v{cur})</b><br>"
-                f"リソースファイルのみ再取得します。"
+            set_window_title(self, f"Re-download resources ({latest})", f"リソースを再取得 ({latest})")
+            header = make_label(
+                f"<b>You have the latest version ({current_en})</b><br>"
+                "Only resource files will be downloaded again.",
+                f"<b>現在のバージョンは最新です ({current_ja})</b><br>"
+                "リソースファイルのみ再取得します。",
             )
-            _update_btn_text = "リソースを再取得"
+            update_text = ("Re-download resources", "リソースを再取得")
         self.setMinimumWidth(500)
         self.setWindowFlags(
             self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint
@@ -1319,11 +1415,28 @@ class UpdateDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # バージョン表示
-        layout.addWidget(QLabel(_header_text))
+        layout.addWidget(header)
 
         # リリースノート
-        if info.release_notes.strip():
-            layout.addWidget(QLabel("リリースノート:"))
+        has_notes = bool(info.release_notes.strip())
+        release_url = QUrl(info.release_page_url or "")
+        has_release_page = (
+            release_url.isValid()
+            and release_url.scheme() in ("https", "http")
+            and bool(release_url.host())
+        )
+        if has_notes or has_release_page:
+            release_row = QHBoxLayout()
+            if has_notes:
+                release_row.addWidget(make_label("Release notes:", "リリースノート:"))
+            if has_release_page:
+                release_page_btn = QPushButton()
+                set_text(release_page_btn, "Open release page", "リリースページを開く")
+                release_page_btn.clicked.connect(lambda: QDesktopServices.openUrl(release_url))
+                release_row.addWidget(release_page_btn)
+            release_row.addStretch()
+            layout.addLayout(release_row)
+        if has_notes:
             notes = QTextEdit()
             notes.setReadOnly(True)
             notes.setMaximumHeight(150)
@@ -1338,20 +1451,26 @@ class UpdateDialog(QDialog):
         layout.addWidget(self._progress_label)
         layout.addWidget(self._progress_bar)
 
-        self._developer_toggle_btn = QPushButton("開発者モード...")
+        self._developer_toggle_btn = QPushButton()
+        set_text(self._developer_toggle_btn, "Developer mode...", "開発者モード...")
         self._developer_toggle_btn.clicked.connect(self._toggle_developer_options)
+        self._developer_toggle_btn.setDefault(True)
         layout.addWidget(self._developer_toggle_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._developer_toggle_btn.setFocus()
 
         self._developer_options = QWidget(self)
         developer_layout = QVBoxLayout(self._developer_options)
         developer_layout.setContentsMargins(12, 8, 12, 8)
         developer_layout.setSpacing(6)
-        warning_label = QLabel(
+        warning_label = make_label(
+            "Use this option only in an emergency.\n"
+            "If checked, the current Updater will be kept.",
             "非常用オプションです。通常は使用しません。\n"
             "チェックすると Updater 自体は更新せず、現在の Updater を維持します。"
         )
         warning_label.setWordWrap(True)
-        self._preserve_updater_checkbox = QCheckBox("非常用: Updater を更新しない")
+        self._preserve_updater_checkbox = QCheckBox()
+        set_text(self._preserve_updater_checkbox, "Emergency: Keep the current Updater", "非常用: Updater を更新しない")
         developer_layout.addWidget(warning_label)
         developer_layout.addWidget(self._preserve_updater_checkbox)
         self._developer_options.hide()
@@ -1359,9 +1478,12 @@ class UpdateDialog(QDialog):
 
         # ボタン
         btn_row = QHBoxLayout()
-        self._tag_btn = QPushButton("Tag指定...")
-        self._update_btn = QPushButton(_update_btn_text)
-        self._skip_btn   = QPushButton("スキップ")
+        self._tag_btn = QPushButton()
+        self._update_btn = QPushButton()
+        self._skip_btn = QPushButton()
+        set_text(self._tag_btn, "Select tag...", "Tag指定...")
+        set_text(self._update_btn, *update_text)
+        set_text(self._skip_btn, "Skip", "スキップ")
         self._tag_btn.clicked.connect(self._select_tag_for_test)
         self._update_btn.clicked.connect(self._start_update)
         self._skip_btn.clicked.connect(self.reject)
@@ -1375,15 +1497,23 @@ class UpdateDialog(QDialog):
         self._set_action_buttons_enabled(False)
 
         if self._preserve_updater_checkbox.isChecked():
-            if QMessageBox.warning(
-                self,
-                "開発者モード",
-                "非常用オプションが有効です。\n"
-                "Updater 自体は更新されません。通常は使用しません。\n"
-                "このまま続行しますか？",
+            confirmation = QMessageBox(
+                QMessageBox.Icon.Warning,
+                ui_text("Developer mode", "開発者モード"),
+                ui_text(
+                    "The emergency option is enabled.\n"
+                    "The current Updater will be kept.\n"
+                    "Do you want to continue?",
+                    "非常用オプションが有効です。\n"
+                    "Updater 自体は更新されません。通常は使用しません。\n"
+                    "このまま続行しますか？",
+                ),
                 QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel,
-            ) != QMessageBox.StandardButton.Ok:
+                self,
+            )
+            set_text(confirmation.button(QMessageBox.StandardButton.Cancel), "Cancel", "キャンセル")
+            confirmation.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            if confirmation.exec() != QMessageBox.StandardButton.Ok:
                 self._set_action_buttons_enabled(True)
                 return
 
@@ -1412,14 +1542,26 @@ class UpdateDialog(QDialog):
     def _toggle_developer_options(self) -> None:
         visible = not self._developer_options.isVisible()
         self._developer_options.setVisible(visible)
-        self._developer_toggle_btn.setText("開発者モードを閉じる" if visible else "開発者モード...")
+        if visible:
+            set_text(self._developer_toggle_btn, "Close developer mode", "開発者モードを閉じる")
+        else:
+            set_text(self._developer_toggle_btn, "Developer mode...", "開発者モード...")
 
     def _set_action_buttons_enabled(self, enabled: bool) -> None:
+        if not enabled:
+            # フォーカスを持つボタンを無効にすると、Qt は次のボタン（リリースページを開く）へ移し、
+            # Enter でブラウザが開いてしまう。無効にする前にダイアログ自身へ移しておく。
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
         self._tag_btn.setEnabled(enabled and not self._tag_request_in_flight)
         self._update_btn.setEnabled(enabled and not self._tag_request_in_flight)
         self._skip_btn.setEnabled(enabled and not self._tag_request_in_flight)
         self._developer_toggle_btn.setEnabled(enabled and not self._tag_request_in_flight)
         self._preserve_updater_checkbox.setEnabled(enabled and not self._tag_request_in_flight)
+        if enabled and not self._tag_request_in_flight:
+            focused = self.focusWidget()
+            if focused is None or focused is self:
+                # 開いた直後と同じく、Enter は開発者モードの開閉にする
+                self._developer_toggle_btn.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _select_tag_for_test(self) -> None:
         if self._tag_check_thread is not None and self._tag_check_thread.isRunning():
@@ -1431,12 +1573,12 @@ class UpdateDialog(QDialog):
 
         normalized = str(picker.selected_tag() or "").strip()
         if not normalized:
-            QMessageBox.information(self, "Tag指定アップデート", "tag を入力してください。")
+            QMessageBox.information(self, picker.windowTitle(), ui_text("Enter a tag.", "tag を入力してください。"))
             return
 
         self._tag_request_in_flight = True
         self._set_action_buttons_enabled(False)
-        self._progress_label.setText(f"tag {normalized} を確認中...")
+        self._progress_label.setText(ui_text(f"Checking tag {normalized}...", f"tag {normalized} を確認中..."))
         self._progress_label.show()
         self._progress_bar.hide()
 
@@ -1470,7 +1612,11 @@ class UpdateDialog(QDialog):
         self._progress_label.hide()
         self._progress_bar.hide()
         self._set_action_buttons_enabled(True)
-        QMessageBox.warning(self, "Tag指定アップデート", f"tag の確認に失敗しました:\n{msg}")
+        QMessageBox.warning(
+            self,
+            ui_text("Update by tag", "Tag指定アップデート"),
+            ui_text(f"Could not check tag:\n{msg}", f"tag の確認に失敗しました:\n{msg}"),
+        )
 
     def _on_progress(self, msg: str, current: int, total: int) -> None:
         self._progress_label.setText(msg)
@@ -1478,21 +1624,29 @@ class UpdateDialog(QDialog):
         self._progress_bar.setValue(current)
 
     def _on_finished(self) -> None:
-        self._progress_label.setText("完了しました！")
+        self._progress_label.setText(ui_text("Done!", "完了しました！"))
         staged_external = _should_stage_external_update(self._info)
         if staged_external:
             QMessageBox.information(
                 self,
-                "アップデート準備完了",
-                f"v{self._info.latest_version} の更新を準備しました。\n"
-                "このあとアプリを終了すると更新を適用し、自動で再起動します。",
+                ui_text("Update ready", "アップデート準備完了"),
+                ui_text(
+                    f"The update to v{self._info.latest_version} is ready.\n"
+                    "When the app closes, the update will be applied and the app will restart.",
+                    f"v{self._info.latest_version} の更新を準備しました。\n"
+                    "このあとアプリを終了すると更新を適用し、自動で再起動します。",
+                ),
             )
         else:
             QMessageBox.information(
                 self,
-                "アップデート完了",
-                f"v{self._info.latest_version} へのアップデートが完了しました。\n"
-                "アプリを再起動すると新しいバージョンが有効になります。",
+                ui_text("Update complete", "アップデート完了"),
+                ui_text(
+                    f"The update to v{self._info.latest_version} is complete.\n"
+                    "Restart the app to use the new version.",
+                    f"v{self._info.latest_version} へのアップデートが完了しました。\n"
+                    "アプリを再起動すると新しいバージョンが有効になります。",
+                ),
             )
         self.accept()
         if staged_external:
@@ -1504,7 +1658,10 @@ class UpdateDialog(QDialog):
         self._set_action_buttons_enabled(True)
         self._progress_bar.hide()
         self._progress_label.hide()
-        QMessageBox.critical(self, "アップデートエラー", f"更新に失敗しました:\n{msg}")
+        QMessageBox.critical(
+            self, ui_text("Update error", "アップデートエラー"),
+            ui_text(f"Update failed:\n{msg}", f"更新に失敗しました:\n{msg}"),
+        )
 
 
 # ------------------------------------------------------------------ #
@@ -1522,6 +1679,7 @@ class StartupUpdateChecker:
 
     def __init__(self, button: QPushButton, parent_widget=None) -> None:
         self._button = button
+        self._button_font_weight = button.font().weight()
         self._parent = parent_widget
         self._thread: threading.Thread | None = None
         self._info: UpdateInfo | None = None
@@ -1544,8 +1702,9 @@ class StartupUpdateChecker:
         self._last_error = None
         self._manual_retry_requested = manual
         self._button.setEnabled(False)
-        self._button.setText("🔄 確認中…")
-        self._button.setToolTip("GitHub Releases を確認しています")
+        self._set_update_emphasis(False)
+        set_text(self._button, "🔄 Checking…", "🔄 確認中…")
+        set_tooltip(self._button, "Checking GitHub Releases", "GitHub Releases を確認しています")
         # テキスト変更後にボタン幅を固定し、以降の文字列変化でレイアウトがズレないようにする
         self._button.setMinimumWidth(self._button.sizeHint().width())
 
@@ -1562,28 +1721,43 @@ class StartupUpdateChecker:
         self._info = info
         self._last_error = None
         self._manual_retry_requested = False
+        self._set_update_emphasis(info.has_update)
         if info.has_update:
-            self._button.setText(f"🆕 v{info.latest_version}")
+            set_text(self._button, f"🆕 v{info.latest_version}", f"🆕 v{info.latest_version}")
             self._button.setEnabled(True)
-            self._button.setToolTip(f"v{info.latest_version} への更新があります")
+            set_tooltip(self._button, f"Update available to v{info.latest_version}",
+                        f"v{info.latest_version} への更新があります")
         else:
-            self._button.setText(f"✅ v{info.latest_version}")
+            set_text(self._button, f"✅ v{info.latest_version}", f"✅ v{info.latest_version}")
             self._button.setEnabled(True)
             if info.files:
-                self._button.setToolTip("最新版です。クリックでリソースを再取得できます")
+                set_tooltip(self._button, "You have the latest version. Click to download resources again.",
+                            "最新版です。クリックでリソースを再取得できます")
             else:
-                self._button.setToolTip("最新版です")
+                set_tooltip(self._button, "You have the latest version", "最新版です")
         self._thread = None
+
+    def _set_update_emphasis(self, available: bool) -> None:
+        font = self._button.font()
+        if available:
+            font.setBold(True)
+        else:
+            font.setWeight(self._button_font_weight)
+        self._button.setFont(font)
 
     def _on_error(self, _msg: str) -> None:
         self._info = None
         self._last_error = _msg
-        self._button.setText("⚠ Retry Update")
+        self._set_update_emphasis(False)
+        set_text(self._button, "⚠ Retry Update", "⚠ 更新を再確認")
         self._button.setEnabled(True)
-        self._button.setToolTip(_msg)
+        set_tooltip(self._button, f"Update check failed:\n{_msg}", f"更新チェックに失敗しました。\n{_msg}")
         self._thread = None
         if self._manual_retry_requested:
-            QMessageBox.warning(self._parent, "Update", f"更新チェックに失敗しました:\n{_msg}")
+            QMessageBox.warning(
+                self._parent, ui_text("Update", "アップデート"),
+                ui_text(f"Update check failed:\n{_msg}", f"更新チェックに失敗しました:\n{_msg}"),
+            )
         self._manual_retry_requested = False
 
     def _on_button_clicked(self) -> None:

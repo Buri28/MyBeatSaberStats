@@ -43,9 +43,15 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 
+from .tooltips import (
+    add_language_listener, apply_tooltip_language, localize_button_box, make_label, set_placeholder, set_text,
+    set_tooltip, set_window_title, term, ui_text,
+)
+from .tooltips import COMPARE_TITLE, GRAPH_TITLE, PLAYLIST_WINDOW_TITLE, TERMS
 from .numfmt import fmt
 from .snapshot import Snapshot, SNAPSHOT_DIR, BASE_DIR, RESOURCES_DIR, StarClearStat, resource_path
-from .theme import table_stylesheet, toggle as _toggle_theme, is_dark, label_cell_color, label_cell_text_color, init_theme as _init_theme, button_label as _theme_button_label, current_theme_mode as _current_theme_mode, set_theme_mode as _set_theme_mode
+from .theme import table_stylesheet, toggle as _toggle_theme, is_dark, is_crystal, label_cell_color, label_cell_text_color, init_theme as _init_theme, button_label as _theme_button_label, current_theme_mode as _current_theme_mode, set_theme_mode as _set_theme_mode, next_theme_mode as _next_theme_mode
+from .theme import THEME_ORDER, default_theme_mode, displayed_theme_mode
 from .updater import StartupUpdateChecker, get_current_version
 from .http_client import get_shared_session as _get_shared_session
 from .beatleader import normalize_beatleader_url
@@ -58,11 +64,15 @@ from .accsaber_reloaded import get_title_icon_cache_path as _rl_title_icon_path
 from .accsaber_reloaded import download_title_icon as _rl_download_title_icon
 from .snapshot_view import SnapshotCompareDialog, AccPlayCountBarDelegate, ACC_PLAY_COLORS, ACC_PLAY_COL_CATS
 from .snapshot_graph import SnapshotGraphDialog
+from .snapshot_progress_text import progress_text as _progress_text, warnings_header as _progress_warnings_header
+from . import mtran
 from .settings_store import (
     load_export_all_after_snapshot as _load_export_all_after_snapshot_setting,
     load_mapper_load_new_after_maps as _load_mapper_load_new_after_maps_setting,
     save_export_all_after_snapshot as _save_export_all_after_snapshot_setting,
-    save_mapper_load_new_after_maps as _save_mapper_load_new_after_maps_setting,
+    save_settings,
+    load_tooltip_language,
+    normalize_tooltip_language,
 )
 from .collector.collector import (
     collect_beatleader_star_stats,
@@ -255,8 +265,16 @@ def _load_mapper_load_new_after_maps() -> bool:
     return _load_mapper_load_new_after_maps_setting()
 
 
-def _save_mapper_load_new_after_maps(enabled: bool) -> None:
-    _save_mapper_load_new_after_maps_setting(enabled)
+_TAKE_SNAPSHOT_TITLE = ("Take Snapshot", "スナップショットの取得")
+_RL_UNPLAYED_TITLE = ("AccSaber Unplayed", "AccSaber 未プレイ")
+
+
+def _playlist_dir_empty_text() -> str:
+    return ui_text("Playlist export folder is empty.", "プレイリストの出力フォルダが空欄です。")
+
+
+def _no_player_text() -> str:
+    return ui_text("No player selected.", "プレイヤーが選ばれていません。")
 
 
 class TakeSnapshotDialog(QDialog):
@@ -264,7 +282,7 @@ class TakeSnapshotDialog(QDialog):
 
     def __init__(self, parent=None, default_steam_id: str = "") -> None:
         super().__init__(parent)
-        self.setWindowTitle("Take Snapshot")
+        set_window_title(self, *_TAKE_SNAPSHOT_TITLE)
         self.setMinimumWidth(420)
         self._saved_state = self._load_state()
 
@@ -273,29 +291,35 @@ class TakeSnapshotDialog(QDialog):
         # SteamID / URL 入力（URL を貼ると自動で SteamID を抽出する）
         form = QFormLayout()
         self._id_edit = QLineEdit(default_steam_id, self)
-        self._id_edit.setPlaceholderText("SteamID or ScoreSaber/BeatLeader/AccSaber/Steam URL")
+        set_placeholder(self._id_edit, "SteamID or ScoreSaber/BeatLeader/AccSaber/Steam URL", "SteamID または ScoreSaber/BeatLeader/AccSaber/Steam の URL")
         self._id_edit.textChanged.connect(self._on_id_text_changed)
         form.addRow("SteamID:", self._id_edit)
         layout.addLayout(form)
 
         # データ取得オプション
-        group = QGroupBox("Fetch Options", self)
+        group = QGroupBox(self)
+        set_text(group, "Fetch Options", "取得するデータ")
         group_layout = QGridLayout(group)
         group_layout.setColumnStretch(0, 0)
         group_layout.setColumnStretch(1, 1)
 
-        self._cb_ss_ranked_maps = QCheckBox("ScoreSaber Ranked Maps", self)
-        self._cb_bl_ranked_maps = QCheckBox("BeatLeader Ranked Maps", self)
-        self._cb_scoresaber     = QCheckBox("ScoreSaber (Player Info / Scores / Stats)", self)
-        self._cb_beatleader     = QCheckBox("BeatLeader (Player Info / Scores / Stats)", self)
-        self._cb_accsaber_rl    = QCheckBox("AccSaber (Rank)", self)
+        self._cb_ss_ranked_maps = QCheckBox(self)
+        self._cb_bl_ranked_maps = QCheckBox(self)
+        self._cb_scoresaber     = QCheckBox(self)
+        self._cb_beatleader     = QCheckBox(self)
+        self._cb_accsaber_rl    = QCheckBox(self)
+        set_text(self._cb_ss_ranked_maps, "ScoreSaber Ranked Maps", "ScoreSaber のランクマップ")
+        set_text(self._cb_bl_ranked_maps, "BeatLeader Ranked Maps", "BeatLeader のランクマップ")
+        set_text(self._cb_scoresaber, "ScoreSaber (Player Info / Scores / Stats)", "ScoreSaber（プレイヤー情報・スコア・統計）")
+        set_text(self._cb_beatleader, "BeatLeader (Player Info / Scores / Stats)", "BeatLeader（プレイヤー情報・スコア・統計）")
+        set_text(self._cb_accsaber_rl, "AccSaber (Rank)", "AccSaber（ランク）")
 
         _cache_dir = BASE_DIR / "cache"
 
         def _fmt_fetched(path: Path) -> str:
             dt = _read_cache_fetched_at(path)
             if dt is None:
-                return "Never fetched"
+                return ui_text("Never fetched", "未取得")
             dt_local = dt.replace(tzinfo=timezone.utc).astimezone()
             return dt_local.strftime("%Y-%m-%d %H:%M")
 
@@ -306,7 +330,7 @@ class TakeSnapshotDialog(QDialog):
             try:
                 data = json.loads((_cache_dir / "accsaber_reloaded_map_counts.json").read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
-                    return "Never fetched"
+                    return ui_text("Never fetched", "未取得")
                 fat = data.get("fetched_at")
                 entry = data.get(category, {})
                 count = entry.get("count") if isinstance(entry, dict) else None
@@ -318,7 +342,7 @@ class TakeSnapshotDialog(QDialog):
                     return f"{date_str} <accsaber_reloaded_map_counts.json>{count_str}"
             except Exception:  # noqa: BLE001
                 pass
-            return "Never fetched"
+            return ui_text("Never fetched", "未取得")
 
         _ss_id, _bl_id = _get_player_ids_from_index(default_steam_id)
 
@@ -355,17 +379,20 @@ class TakeSnapshotDialog(QDialog):
         layout.addWidget(group)
 
         # スコア取得モード（Fetch ALL / Fetch Until は排他）
-        fetch_mode_group = QGroupBox("Score Fetch Mode", self)
+        fetch_mode_group = QGroupBox(self)
+        set_text(fetch_mode_group, "Score Fetch Mode", "スコアの取得範囲")
         fetch_mode_layout = QFormLayout(fetch_mode_group)
 
         # --- ScoreSaber ---
         ss_mode_row = QHBoxLayout()
-        self._cb_ss_fetch_all = QCheckBox("Fetch ALL (full history)", self)
+        self._cb_ss_fetch_all = QCheckBox(self)
+        set_text(self._cb_ss_fetch_all, "Fetch ALL (full history)", "すべて取得（全履歴）")
         self._cb_ss_fetch_all.setChecked(False)
         self._cb_ss_fetch_all.setEnabled(self._cb_scoresaber.isChecked())
         ss_mode_row.addWidget(self._cb_ss_fetch_all)
         ss_mode_row.addSpacing(16)
-        self._cb_ss_until = QCheckBox("Fetch from:", self)
+        self._cb_ss_until = QCheckBox(self)
+        set_text(self._cb_ss_until, "Fetch from:", "取得開始:")
         self._cb_ss_until.setChecked(False)
         self._cb_ss_until.setEnabled(self._cb_scoresaber.isChecked())
         self._dt_ss_until = QDateTimeEdit(QDateTime.currentDateTime(), self)
@@ -379,12 +406,14 @@ class TakeSnapshotDialog(QDialog):
 
         # --- BeatLeader ---
         bl_mode_row = QHBoxLayout()
-        self._cb_bl_fetch_all = QCheckBox("Fetch ALL (full history)", self)
+        self._cb_bl_fetch_all = QCheckBox(self)
+        set_text(self._cb_bl_fetch_all, "Fetch ALL (full history)", "すべて取得（全履歴）")
         self._cb_bl_fetch_all.setChecked(False)
         self._cb_bl_fetch_all.setEnabled(self._cb_beatleader.isChecked())
         bl_mode_row.addWidget(self._cb_bl_fetch_all)
         bl_mode_row.addSpacing(16)
-        self._cb_bl_until = QCheckBox("Fetch from:", self)
+        self._cb_bl_until = QCheckBox(self)
+        set_text(self._cb_bl_until, "Fetch from:", "取得開始:")
         self._cb_bl_until.setChecked(False)
         self._cb_bl_until.setEnabled(self._cb_beatleader.isChecked())
         self._dt_bl_until = QDateTimeEdit(QDateTime.currentDateTime(), self)
@@ -398,22 +427,25 @@ class TakeSnapshotDialog(QDialog):
 
         layout.addWidget(fetch_mode_group)
 
-        playlist_export_group = QGroupBox("Playlist Export", self)
+        playlist_export_group = QGroupBox(self)
+        set_text(playlist_export_group, "Playlist Export", "プレイリストの出力")
         playlist_export_layout = QVBoxLayout(playlist_export_group)
         playlist_export_layout.setContentsMargins(9, 12, 9, 9)
         playlist_export_layout.setSpacing(6)
 
-        self._cb_playlist_export_all = QCheckBox("Export All after snapshot", self)
+        self._cb_playlist_export_all = QCheckBox(self)
+        set_text(self._cb_playlist_export_all, "Export All after snapshot", "スナップショットの後に「すべて出力」を実行")
         playlist_export_layout.addWidget(self._cb_playlist_export_all)
 
         playlist_dir_row = QHBoxLayout()
         playlist_dir_row.setSpacing(8)
-        playlist_dir_row.addWidget(QLabel("Folder:", self))
+        playlist_dir_row.addWidget(make_label("Folder:", "フォルダ:", self))
         self._playlist_export_dir_edit = QLineEdit(_load_playlist_export_dir(), self)
         self._playlist_export_dir_edit.setReadOnly(True)
-        self._playlist_export_dir_edit.setPlaceholderText("Select playlist export folder...")
+        set_placeholder(self._playlist_export_dir_edit, "Select playlist export folder...", "プレイリストの出力フォルダを選択...")
         playlist_dir_row.addWidget(self._playlist_export_dir_edit, 1)
-        self._btn_playlist_export_dir = QPushButton("Change...", self)
+        self._btn_playlist_export_dir = QPushButton(self)
+        set_text(self._btn_playlist_export_dir, "Change...", "変更...")
         self._btn_playlist_export_dir.clicked.connect(self._browse_playlist_export_dir)
         playlist_dir_row.addWidget(self._btn_playlist_export_dir)
         playlist_export_layout.addLayout(playlist_dir_row)
@@ -472,7 +504,8 @@ class TakeSnapshotDialog(QDialog):
 
         button_row = QHBoxLayout()
 
-        self._btn_save = QPushButton("Save", self)
+        self._btn_save = QPushButton(self)
+        set_text(self._btn_save, "Save", "保存")
         self._btn_save.clicked.connect(self._save_current_settings)
         button_row.addWidget(self._btn_save)
 
@@ -482,6 +515,7 @@ class TakeSnapshotDialog(QDialog):
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             self,
         )
+        localize_button_box(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         button_row.addWidget(buttons)
@@ -584,7 +618,7 @@ class TakeSnapshotDialog(QDialog):
     def _persist_snapshot_settings(self) -> bool:
         playlist_export_dir = self._playlist_export_dir_edit.text().strip()
         if self._cb_playlist_export_all.isChecked() and not playlist_export_dir:
-            QMessageBox.warning(self, "Take Snapshot", "Playlist export folder is empty.")
+            QMessageBox.warning(self, ui_text(*_TAKE_SNAPSHOT_TITLE), _playlist_dir_empty_text())
             return False
         self._save_state()
         _save_export_all_after_snapshot(self._cb_playlist_export_all.isChecked())
@@ -599,7 +633,7 @@ class TakeSnapshotDialog(QDialog):
     def _save_current_settings(self) -> None:
         if not self._persist_snapshot_settings():
             return
-        QMessageBox.information(self, "Take Snapshot", "Settings saved.")
+        QMessageBox.information(self, ui_text(*_TAKE_SNAPSHOT_TITLE), ui_text("Settings saved.", "設定を保存しました。"))
 
     def accept(self) -> None:  # type: ignore[override]
         if not self._persist_snapshot_settings():
@@ -647,12 +681,80 @@ class TakeSnapshotDialog(QDialog):
         )
 
 
+_THEME_NAMES = {
+    "light": ("Light", "ライト"),
+    "dark": ("Dark", "ダーク"),
+    "crystal": ("Crystal Light", "クリスタルライト"),
+    "crystal_dark": ("Crystal Dark", "クリスタルダーク"),
+}
+
+
+def _theme_names(mode: str, default_mode: str | None) -> tuple[str, str]:
+    english, japanese = _THEME_NAMES[mode]
+    if mode == default_mode:
+        return f"{english} (Default)", f"{japanese}（既定）"
+    return english, japanese
+
+
+def _theme_button_tooltip() -> tuple[str, str]:
+    english, japanese = _theme_names(_next_theme_mode(), default_theme_mode())
+    return f"Switch to {english}", f"{japanese}に切り替えます"
+
+
+def _version_label_color() -> str:
+    """ヘッダーのバージョン表示の文字色（クリスタルは地の藍に合わせた青）。"""
+    if is_crystal():
+        return "#9fe8ff" if is_dark() else "#2a6c9c"
+    return "#cccccc" if is_dark() else "black"
+
+
 class SettingsDialog(QDialog):
-    def __init__(self, parent=None) -> None:
+    # 画面の文言（英語, 日本語）。Beat Saber・Maps・Mapper List などのゲーム／アプリ内の名前は訳さない。
+    # ほかの画面のボタン名は日本語にしているので、ボタンを指す文言は日本語のボタン名に合わせる。
+    _TEXTS: dict[str, tuple[str, str]] = {
+        "title": ("Settings", "設定"),
+        "folder": ("Folder:", "フォルダ:"),
+        "change": ("Change...", "変更..."),
+        "beatsaber_placeholder": ("Enter or select Beat Saber folder...", "Beat Saber のフォルダを入力または選択..."),
+        "theme": ("Theme", "テーマ"),
+        "mode": ("Mode:", "モード:"),
+        "mode_default_tip": (
+            "Uses Crystal (Dark) when Windows is in dark mode, and Crystal (Light) when Windows is in light mode.",
+            "Windows がダークならクリスタル（ダーク）、ライトならクリスタル（ライト）で表示します。",
+        ),
+        # 読めない言語に切り替えても戻せるよう、日本語のときも Language を併記する
+        "language": ("Language:", "言語 (Language):"),
+        "playlist_export": ("Playlist Export", "プレイリストの出力"),
+        "export_all": ("Export All after snapshot", "スナップショットの後に「すべて出力」を実行"),
+        "mapper_load_new": ("Mapper Load New after Maps load", "マップの読み込み後に Mapper List の「新着を読み込み」を実行"),
+        "playlist_placeholder": ("Select playlist export folder...", "プレイリストの出力フォルダを選択..."),
+        "translation": ("Translation (MTranServer)", "翻訳（MTranServer）"),
+        "from": ("From:", "翻訳元:"),
+        "auto": ("Auto", "自動"),
+        "to": ("To:", "翻訳先:"),
+        "target_default": ("Default (System: {name})", "既定（システム: {name}）"),
+        "server_url": ("Server URL:", "サーバー URL:"),
+        "api_token": ("API Token:", "API トークン:"),
+        "optional": ("Optional", "任意"),
+        "ok": ("OK", "OK"),
+        "cancel": ("Cancel", "キャンセル"),
+        "select_playlist_dir": ("Select playlist export folder", "プレイリストの出力フォルダを選択"),
+        "select_beatsaber_dir": ("Select Beat Saber folder", "Beat Saber のフォルダを選択"),
+        "translation_error_title": ("Translation", "翻訳"),
+        "translation_error": (
+            "Server URL is invalid. Enter a URL like {url}.",
+            "サーバー URL が正しくありません。{url} のような URL を入力してください。",
+        ),
+        "save_error": ("Could not save settings:\n{error}", "設定を保存できませんでした:\n{error}"),
+    }
+
+    def __init__(self, parent=None, owner=None) -> None:
+        """owner は設定を反映する PlayerWindow（省略すると parent）。"""
         super().__init__(parent)
-        self.setWindowTitle("Settings")
         self.setMinimumWidth(480)
-        self._parent_window = parent if isinstance(parent, PlayerWindow) else None
+        owner = owner or parent
+        self._parent_window = owner if isinstance(owner, PlayerWindow) else None
+        self._language = load_tooltip_language()
 
         layout = QVBoxLayout(self)
 
@@ -663,76 +765,176 @@ class SettingsDialog(QDialog):
 
         beatsaber_dir_row = QHBoxLayout()
         beatsaber_dir_row.setSpacing(8)
-        beatsaber_dir_row.addWidget(QLabel("Folder:", self))
+        self._beatsaber_dir_label = QLabel(self)
+        beatsaber_dir_row.addWidget(self._beatsaber_dir_label)
         # 直接入力も可能。検出できた候補はドロップダウンから選択できる。
         self._beatsaber_dir_combo = QComboBox(self)
         self._beatsaber_dir_combo.setEditable(True)
         self._beatsaber_dir_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._beatsaber_dir_edit = QLineEdit(self)
         self._beatsaber_dir_combo.setLineEdit(self._beatsaber_dir_edit)
-        self._beatsaber_dir_edit.setPlaceholderText("Enter or select Beat Saber folder...")
         for candidate in _find_beatsaber_dir_candidates():
             self._beatsaber_dir_combo.addItem(candidate)
         self._beatsaber_dir_edit.setText(_load_beatsaber_dir())
         beatsaber_dir_row.addWidget(self._beatsaber_dir_combo, 1)
-        self._btn_beatsaber_dir = QPushButton("Change...", self)
+        self._btn_beatsaber_dir = QPushButton(self)
         self._btn_beatsaber_dir.clicked.connect(self._browse_beatsaber_dir)
         beatsaber_dir_row.addWidget(self._btn_beatsaber_dir)
         beatsaber_layout.addLayout(beatsaber_dir_row)
         layout.addWidget(beatsaber_group)
 
-        theme_group = QGroupBox("Theme", self)
-        theme_layout = QFormLayout(theme_group)
+        self._theme_group = QGroupBox(self)
+        theme_layout = QFormLayout(self._theme_group)
         self._theme_mode_combo = QComboBox(self)
-        self._theme_mode_combo.addItem("Default (System)", "default")
-        self._theme_mode_combo.addItem("Dark", "dark")
-        self._theme_mode_combo.addItem("Light", "light")
-        current_mode = _current_theme_mode()
-        current_index = max(0, self._theme_mode_combo.findData(current_mode))
-        self._theme_mode_combo.setCurrentIndex(current_index)
-        theme_layout.addRow("Mode:", self._theme_mode_combo)
-        layout.addWidget(theme_group)
+        self._default_theme_mode = default_theme_mode()
+        for mode in THEME_ORDER:
+            self._theme_mode_combo.addItem("", mode)
+        self._theme_mode_combo.setCurrentIndex(THEME_ORDER.index(displayed_theme_mode()))
+        self._theme_mode_combo.currentIndexChanged.connect(lambda _i: self._sync_theme_mode_tooltip())
+        self._theme_mode_label = QLabel(self)
+        theme_layout.addRow(self._theme_mode_label, self._theme_mode_combo)
+        self._tooltip_language_combo = QComboBox(self)
+        self._tooltip_language_combo.addItem("English", "en")
+        self._tooltip_language_combo.addItem("日本語", "ja")
+        self._tooltip_language_combo.setCurrentIndex(
+            self._tooltip_language_combo.findData(self._language)
+        )
+        self._language_label = QLabel(self)
+        theme_layout.addRow(self._language_label, self._tooltip_language_combo)
+        layout.addWidget(self._theme_group)
 
-        playlist_export_group = QGroupBox("Playlist Export", self)
-        playlist_export_layout = QVBoxLayout(playlist_export_group)
+        self._playlist_export_group = QGroupBox(self)
+        playlist_export_layout = QVBoxLayout(self._playlist_export_group)
         playlist_export_layout.setContentsMargins(9, 12, 9, 9)
         playlist_export_layout.setSpacing(6)
 
-        self._cb_playlist_export_all = QCheckBox("Export All after snapshot", self)
+        self._cb_playlist_export_all = QCheckBox(self)
         self._cb_playlist_export_all.setChecked(_load_export_all_after_snapshot())
         playlist_export_layout.addWidget(self._cb_playlist_export_all)
 
-        self._cb_mapper_load_new_after_maps = QCheckBox("Mapper Load New after Maps load", self)
+        self._cb_mapper_load_new_after_maps = QCheckBox(self)
         self._cb_mapper_load_new_after_maps.setChecked(_load_mapper_load_new_after_maps())
-        self._cb_mapper_load_new_after_maps.setToolTip(
-            "Maps を読み込んだあとに Mapper List の Load New を自動で実行します"
+        set_tooltip(
+            self._cb_mapper_load_new_after_maps,
+            "Run Load New in Mapper List after loading Maps",
+            "「マップ」タブで読み込んだあとに Mapper List の「新着を読み込み」を自動で実行します",
         )
         playlist_export_layout.addWidget(self._cb_mapper_load_new_after_maps)
 
         playlist_dir_row = QHBoxLayout()
         playlist_dir_row.setSpacing(8)
-        playlist_dir_row.addWidget(QLabel("Folder:", self))
+        self._playlist_dir_label = QLabel(self)
+        playlist_dir_row.addWidget(self._playlist_dir_label)
         self._playlist_export_dir_edit = QLineEdit(_load_playlist_export_dir(), self)
         self._playlist_export_dir_edit.setReadOnly(True)
-        self._playlist_export_dir_edit.setPlaceholderText("Select playlist export folder...")
         playlist_dir_row.addWidget(self._playlist_export_dir_edit, 1)
-        self._btn_playlist_export_dir = QPushButton("Change...", self)
+        self._btn_playlist_export_dir = QPushButton(self)
         self._btn_playlist_export_dir.clicked.connect(self._browse_playlist_export_dir)
         playlist_dir_row.addWidget(self._btn_playlist_export_dir)
         playlist_export_layout.addLayout(playlist_dir_row)
 
         self._cb_playlist_export_all.toggled.connect(self._update_playlist_export_ui)
-        layout.addWidget(playlist_export_group)
+        layout.addWidget(self._playlist_export_group)
 
-        buttons = QDialogButtonBox(
+        self._translation_group = QGroupBox(self)
+        translation_layout = QFormLayout(self._translation_group)
+        translation_layout.setContentsMargins(9, 18, 9, 9)
+        mtran_settings = mtran.load_mtran_settings()
+        self._mtran_source_combo = QComboBox(self)
+        self._mtran_source_combo.addItem("auto", mtran.SOURCE_AUTO)
+        self._mtran_source_label = QLabel(self)
+        translation_layout.addRow(self._mtran_source_label, self._mtran_source_combo)
+        self._mtran_target_combo = QComboBox(self)
+        self._system_target_name = mtran.LANGUAGES[mtran.system_target()]
+        self._mtran_target_combo.addItem("default", "")
+        for code, name in mtran.LANGUAGES.items():
+            self._mtran_target_combo.addItem(name, code)
+        self._mtran_target_combo.setCurrentIndex(
+            max(0, self._mtran_target_combo.findData(mtran_settings.target_setting)))
+        set_tooltip(
+            self._mtran_target_combo,
+            "Default translates to the Windows display language (English if unsupported)",
+            "既定では Windows の表示言語へ翻訳します（非対応の言語は English）",
+        )
+        self._mtran_target_label = QLabel(self)
+        translation_layout.addRow(self._mtran_target_label, self._mtran_target_combo)
+        self._mtran_url_edit = QLineEdit(mtran_settings.url, self)
+        self._mtran_url_edit.setPlaceholderText(mtran.DEFAULT_URL)
+        self._mtran_url_label = QLabel(self)
+        translation_layout.addRow(self._mtran_url_label, self._mtran_url_edit)
+        self._mtran_token_edit = QLineEdit(mtran_settings.token, self)
+        self._mtran_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        set_tooltip(
+            self._mtran_token_edit,
+            "Enter a token only if one is configured on MTranServer",
+            "MTranServer に API トークンを設定しているときだけ入力します",
+        )
+        self._mtran_token_label = QLabel(self)
+        translation_layout.addRow(self._mtran_token_label, self._mtran_token_edit)
+        layout.addWidget(self._translation_group)
+
+        self._buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             self,
         )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        layout.addWidget(self._buttons)
 
         self._update_playlist_export_ui(self._cb_playlist_export_all.isChecked())
+        self._retranslate()
+        # 言語を選んだ時点でこの画面の表示を切り替える（保存は OK のとき）
+        self._tooltip_language_combo.currentIndexChanged.connect(self._on_language_changed)
+
+    def _tr(self, key: str, **values: str) -> str:
+        english, japanese = self._TEXTS[key]
+        text = japanese if self._language == "ja" else english
+        return text.format(**values) if values else text
+
+    def _sync_theme_mode_tooltip(self) -> None:
+        """既定を選んでいるときだけ、選択欄に既定の説明を出す。"""
+        is_default = self._theme_mode_combo.currentData() == self._default_theme_mode
+        self._theme_mode_combo.setToolTip(self._tr("mode_default_tip") if is_default else "")
+
+    def _on_language_changed(self, _index: int) -> None:
+        self._language = normalize_tooltip_language(self._tooltip_language_combo.currentData())
+        self._retranslate()
+
+    def _retranslate(self) -> None:
+        tr = self._tr
+        self.setWindowTitle(tr("title"))
+        self._beatsaber_dir_label.setText(tr("folder"))
+        self._beatsaber_dir_edit.setPlaceholderText(tr("beatsaber_placeholder"))
+        self._btn_beatsaber_dir.setText(tr("change"))
+        self._theme_group.setTitle(tr("theme"))
+        self._theme_mode_label.setText(tr("mode"))
+        for index, mode in enumerate(THEME_ORDER):
+            names = _theme_names(mode, self._default_theme_mode)
+            self._theme_mode_combo.setItemText(index, names[0 if self._language == "en" else 1])
+            if mode == self._default_theme_mode:
+                self._theme_mode_combo.setItemData(index, tr("mode_default_tip"), Qt.ItemDataRole.ToolTipRole)
+        self._sync_theme_mode_tooltip()
+        self._language_label.setText(tr("language"))
+        self._playlist_export_group.setTitle(tr("playlist_export"))
+        self._cb_playlist_export_all.setText(tr("export_all"))
+        self._cb_mapper_load_new_after_maps.setText(tr("mapper_load_new"))
+        self._playlist_dir_label.setText(tr("folder"))
+        self._playlist_export_dir_edit.setPlaceholderText(tr("playlist_placeholder"))
+        self._btn_playlist_export_dir.setText(tr("change"))
+        self._translation_group.setTitle(tr("translation"))
+        self._mtran_source_label.setText(tr("from"))
+        self._mtran_source_combo.setItemText(0, tr("auto"))
+        self._mtran_target_label.setText(tr("to"))
+        self._mtran_target_combo.setItemText(0, tr("target_default", name=self._system_target_name))
+        self._mtran_url_label.setText(tr("server_url"))
+        self._mtran_token_label.setText(tr("api_token"))
+        self._mtran_token_edit.setPlaceholderText(tr("optional"))
+        self._buttons.button(QDialogButtonBox.StandardButton.Ok).setText(tr("ok"))
+        self._buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr("cancel"))
+        # この画面のツールチップも選択中の言語に合わせる（ほかの画面は OK で切り替える）
+        for target in (self._cb_mapper_load_new_after_maps, self._mtran_target_combo, self._mtran_token_edit):
+            english, japanese = target._tooltip_texts
+            target.setToolTip(japanese if self._language == "ja" else english)
 
     def _update_playlist_export_ui(self, checked: bool) -> None:
         self._playlist_export_dir_edit.setEnabled(checked)
@@ -740,37 +942,70 @@ class SettingsDialog(QDialog):
 
     def _browse_playlist_export_dir(self) -> None:
         initial_dir = self._playlist_export_dir_edit.text().strip() or str(BASE_DIR)
-        folder = QFileDialog.getExistingDirectory(self, "Select playlist export folder", initial_dir)
+        folder = QFileDialog.getExistingDirectory(self, self._tr("select_playlist_dir"), initial_dir)
         if folder:
             self._playlist_export_dir_edit.setText(folder)
 
     def _browse_beatsaber_dir(self) -> None:
         initial_dir = self._beatsaber_dir_edit.text().strip() or str(BASE_DIR)
-        folder = QFileDialog.getExistingDirectory(self, "Select Beat Saber folder", initial_dir)
+        folder = QFileDialog.getExistingDirectory(self, self._tr("select_beatsaber_dir"), initial_dir)
         if folder:
             self._beatsaber_dir_edit.setText(folder)
 
     def accept(self) -> None:  # type: ignore[override]
         beatsaber_dir = self._beatsaber_dir_edit.text().strip()
         # 空欄（未設定のまま）は許容し、入力があるときだけ検証する
-        if beatsaber_dir and not _validate_beatsaber_dir(self, beatsaber_dir):
+        if beatsaber_dir and not _validate_beatsaber_dir(self, beatsaber_dir, self._language):
+            return
+        mtran_url = mtran.normalize_url(self._mtran_url_edit.text())
+        if not mtran_url:
+            QMessageBox.warning(
+                self,
+                self._tr("translation_error_title"),
+                self._tr("translation_error", url=mtran.DEFAULT_URL),
+            )
+            self._mtran_url_edit.setFocus()
             return
 
-        theme_mode = str(self._theme_mode_combo.currentData() or "default")
+        theme_mode = self._theme_mode_combo.currentData()
+        if theme_mode == displayed_theme_mode():
+            theme_mode = _current_theme_mode()
+        elif theme_mode == self._default_theme_mode == default_theme_mode():
+            theme_mode = "default"
         app = QApplication.instance()
-        _set_theme_mode(theme_mode, app if isinstance(app, QApplication) else None)
-
+        was_dark = is_dark()
+        # 一覧を作り直すと選択中の譜面が外れるので、見た目に関わる変更があるときだけ作り直す
+        needs_refresh = (
+            theme_mode != _current_theme_mode()
+            or (beatsaber_dir and beatsaber_dir != _load_beatsaber_dir())
+        )
         playlist_export_dir = self._playlist_export_dir_edit.text().strip()
-        _save_export_all_after_snapshot(self._cb_playlist_export_all.isChecked())
-        _save_mapper_load_new_after_maps(self._cb_mapper_load_new_after_maps.isChecked())
+        updates = {
+            "theme_mode": theme_mode,
+            "tooltip_language": normalize_tooltip_language(self._tooltip_language_combo.currentData()),
+            "export_all_after_snapshot": self._cb_playlist_export_all.isChecked(),
+            "mapper_load_new_after_maps": self._cb_mapper_load_new_after_maps.isChecked(),
+            **mtran.mtran_connection_updates(
+                str(self._mtran_target_combo.currentData() or ""), mtran_url, self._mtran_token_edit.text(),
+            ),
+        }
         if playlist_export_dir:
-            _save_playlist_export_dir(playlist_export_dir)
-
+            updates["playlist_export_dir"] = playlist_export_dir
         if beatsaber_dir:
-            _save_beatsaber_dir(beatsaber_dir)
+            updates["beatsaber_dir"] = beatsaber_dir
+        try:
+            save_settings(updates, raise_on_error=True, remove=("dark_mode",))
+        except (OSError, ValueError, RecursionError) as exc:
+            QMessageBox.warning(self, self._tr("title"), self._tr("save_error", error=str(exc)))
+            return
+
+        apply_tooltip_language(updates["tooltip_language"])
+        _set_theme_mode(theme_mode, app if isinstance(app, QApplication) else None, persist=False)
         if self._parent_window is not None:
+            self._parent_window._apply_accsaber_title_language(updates["tooltip_language"])
             self._parent_window._sync_shared_settings_to_open_windows()
-            self._parent_window._sync_ui_after_theme_change()
+            if needs_refresh or was_dark != is_dark():
+                self._parent_window._sync_ui_after_theme_change()
         super().accept()
 
 
@@ -785,18 +1020,26 @@ def _is_beatsaber_dir(folder: str) -> bool:
         return False
 
 
-def _validate_beatsaber_dir(parent: QWidget, folder: str) -> bool:
+def _validate_beatsaber_dir(parent: QWidget, folder: str, language: str = "en") -> bool:
     """Beat Saber フォルダとして妥当か検証し、NG なら警告を表示して False を返す。"""
+    japanese = language == "ja"
+    title = "Beat Saber フォルダ" if japanese else "Beat Saber Folder"
     if not Path(folder).is_dir():
-        QMessageBox.warning(parent, "Beat Saber Folder", f"Folder does not exist:\n{folder}")
+        message = f"フォルダがありません:\n{folder}" if japanese else f"Folder does not exist:\n{folder}"
+        QMessageBox.warning(parent, title, message)
         return False
     if not _is_beatsaber_dir(folder):
-        QMessageBox.warning(
-            parent,
-            "Beat Saber Folder",
-            f"{BEATSABER_EXE_NAME} was not found in:\n{folder}\n\n"
-            "Please select the Beat Saber installation folder.",
-        )
+        if japanese:
+            message = (
+                f"{BEATSABER_EXE_NAME} が見つかりません:\n{folder}\n\n"
+                "Beat Saber をインストールしたフォルダを選んでください。"
+            )
+        else:
+            message = (
+                f"{BEATSABER_EXE_NAME} was not found in:\n{folder}\n\n"
+                "Please select the Beat Saber installation folder."
+            )
+        QMessageBox.warning(parent, title, message)
         return False
     return True
 
@@ -886,27 +1129,32 @@ def _find_beatsaber_dir_candidates() -> List[str]:
 class BeatSaberFolderDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Beat Saber Folder")
+        set_window_title(self, "Beat Saber Folder", "Beat Saber フォルダ")
         self.setMinimumWidth(480)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Beat Saber folder is not configured. Please select it.", self))
+        layout.addWidget(make_label(
+            "Beat Saber folder is not configured. Please select it.",
+            "Beat Saber のフォルダが設定されていません。選択してください。",
+            self,
+        ))
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        row.addWidget(QLabel("Folder:", self))
+        row.addWidget(make_label("Folder:", "フォルダ:", self))
         # 直接入力も可能。検出できた候補はドロップダウンから選択できる。
         self._dir_combo = QComboBox(self)
         self._dir_combo.setEditable(True)
         self._dir_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._beatsaber_dir_edit = QLineEdit(self)
         self._dir_combo.setLineEdit(self._beatsaber_dir_edit)
-        self._beatsaber_dir_edit.setPlaceholderText("Enter or select Beat Saber folder...")
+        set_placeholder(self._beatsaber_dir_edit, "Enter or select Beat Saber folder...", "Beat Saber のフォルダを入力または選択...")
         for candidate in _find_beatsaber_dir_candidates():
             self._dir_combo.addItem(candidate)
         self._beatsaber_dir_edit.setText(_load_beatsaber_dir())
         row.addWidget(self._dir_combo, 1)
-        self._btn_browse = QPushButton("Change...", self)
+        self._btn_browse = QPushButton(self)
+        set_text(self._btn_browse, "Change...", "変更...")
         self._btn_browse.clicked.connect(self._browse_beatsaber_dir)
         row.addWidget(self._btn_browse)
         layout.addLayout(row)
@@ -915,22 +1163,28 @@ class BeatSaberFolderDialog(QDialog):
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             self,
         )
+        localize_button_box(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
     def _browse_beatsaber_dir(self) -> None:
         initial_dir = self._beatsaber_dir_edit.text().strip() or str(BASE_DIR)
-        folder = QFileDialog.getExistingDirectory(self, "Select Beat Saber folder", initial_dir)
+        folder = QFileDialog.getExistingDirectory(
+            self, ui_text("Select Beat Saber folder", "Beat Saber のフォルダを選択"), initial_dir)
         if folder:
             self._beatsaber_dir_edit.setText(folder)
 
     def accept(self) -> None:  # type: ignore[override]
         beatsaber_dir = self._beatsaber_dir_edit.text().strip()
         if not beatsaber_dir:
-            QMessageBox.warning(self, "Beat Saber Folder", "Beat Saber folder is empty.")
+            QMessageBox.warning(
+                self,
+                ui_text("Beat Saber Folder", "Beat Saber フォルダ"),
+                ui_text("Beat Saber folder is empty.", "Beat Saber のフォルダが空欄です。"),
+            )
             return
-        if not _validate_beatsaber_dir(self, beatsaber_dir):
+        if not _validate_beatsaber_dir(self, beatsaber_dir, ui_text("en", "ja")):
             return
         _save_beatsaber_dir(beatsaber_dir)
         super().accept()
@@ -1308,7 +1562,7 @@ class EventsPanel(QWidget):
         layout.setSpacing(2)
 
         if show_title:
-            _title = QLabel("Events", self)
+            _title = make_label("Events", "イベント", self)
             _title.setStyleSheet("font-weight: bold; font-size: 11px; padding: 0px 2px;")
             _title.setFixedHeight(20)
             layout.addWidget(_title)
@@ -1323,7 +1577,7 @@ class EventsPanel(QWidget):
             svc_icon.setPixmap(QIcon(str(resources_dir / logo_name)).pixmap(16, 16))
             svc_icon.setFixedSize(16, 16)
             ev_icon = RemotePixmapLabel(24, self)
-            text = QLabel("Loading...", self)
+            text = make_label("Loading...", "読み込み中...", self)
             text.setStyleSheet("font-size: 11px;")
             text.setTextFormat(Qt.TextFormat.RichText)
             text.setOpenExternalLinks(True)
@@ -1388,7 +1642,11 @@ class EventsPanel(QWidget):
         # AccSaber
         _, acc_icon, acc_text = self._rows[0]
         if acc_event is None:
-            acc_text.setText('<span style="color:gray;">No event info</span>')
+            set_text(
+                acc_text,
+                '<span style="color:gray;">No event info</span>',
+                '<span style="color:gray;">イベント情報なし</span>',
+            )
         else:
             title = acc_event.get("title") or acc_event.get("slug") or "Event"
             start = self._fmt_iso_date(acc_event.get("startsAt"))
@@ -1399,19 +1657,28 @@ class EventsPanel(QWidget):
                 if _slug else "https://www.accsaber.com/news"
             )
             parts = [f'<a href="{_acc_url}" style="{_link_style}">{title}</a>']
-            status = "LIVE" if acc_event.get("live") or acc_event.get("active") else "Ended"
-            parts.append(f'<span style="{_dim}">{start} 〜 {end} ({status})</span>')
+            parts_ja = list(parts)
+            # LIVE はサイトの表示に合わせて訳さない
+            live = bool(acc_event.get("live") or acc_event.get("active"))
+            parts.append(f'<span style="{_dim}">{start} 〜 {end} ({"LIVE" if live else "Ended"})</span>')
+            parts_ja.append(f'<span style="{_dim}">{start} 〜 {end} ({"LIVE" if live else "終了"})</span>')
             week = acc_event.get("currentWeek")
             total_weeks = acc_event.get("totalWeeks")
             if week is not None and total_weeks:
                 parts.append(f"Week {week}/{total_weeks}")
-            acc_text.setText("<br>".join(parts))
+                parts_ja.append(f"{week}/{total_weeks} 週目")
+            # 言語の切り替えで「読み込み中...」に戻らないよう、登録した文字も置き換える
+            set_text(acc_text, "<br>".join(parts), "<br>".join(parts_ja))
             acc_icon.set_image_url(acc_event.get("iconUrl") or None)
 
         # BeatLeader
         _, bl_icon, bl_text = self._rows[1]
         if bl_event is None:
-            bl_text.setText('<span style="color:gray;">No event info</span>')
+            set_text(
+                bl_text,
+                '<span style="color:gray;">No event info</span>',
+                '<span style="color:gray;">イベント情報なし</span>',
+            )
         else:
             title = bl_event.get("name") or "Event"
             end_ts = bl_event.get("endDate")
@@ -1427,9 +1694,12 @@ class EventsPanel(QWidget):
             ev_id = bl_event.get("id")
             url = f"https://beatleader.com/event/{ev_id}" if ev_id is not None else "https://beatleader.com/events"
             status = f"〜 {end_str} (LIVE)" if ongoing else f"Ended {end_str}"
-            bl_text.setText(
-                f'<a href="{url}" style="{_link_style}">{title}</a><br>'
-                f'<span style="{_dim}">{status}</span>'
+            status_ja = f"〜 {end_str} (LIVE)" if ongoing else f"{end_str} 終了"
+            _bl_link = f'<a href="{url}" style="{_link_style}">{title}</a><br>'
+            set_text(
+                bl_text,
+                f'{_bl_link}<span style="{_dim}">{status}</span>',
+                f'{_bl_link}<span style="{_dim}">{status_ja}</span>',
             )
             bl_icon.set_image_url(bl_event.get("image") or None)
 
@@ -1443,7 +1713,7 @@ class PlayerAvatarWidget(QLabel):
         super().__init__(parent)
         self.setFixedSize(self.SIZE, self.SIZE)
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.setToolTip("Click to toggle SS / BL avatar")
+        set_tooltip(self, "Click to toggle SS / BL avatar", "クリックして SS / BL のアバターを切り替え")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setScaledContents(True)
 
@@ -1561,7 +1831,7 @@ class PlayerWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("My Beat Saber Stats β")
+        self.setWindowTitle("My Beat Saber Stats")
 
         # --- UI 状態保存用変数 ---
         self._row_height: int = 24
@@ -1592,89 +1862,93 @@ class PlayerWindow(QMainWindow):
         _header_control_h = 22
 
         # SteamID 選択コンボボックス
-        _label_width = 55
-        _player_label = QLabel("Player:")
-        _player_label.setFixedWidth(_label_width)
-        top_row.addWidget(_player_label)
+        # 日本語の「スナップショット:」も入るよう、幅は言語に合わせて _fit_header_widths で決める
+        self._player_label = make_label(*term("player", suffix=":"))
+        top_row.addWidget(self._player_label)
         self.player_combo = QComboBox(self)
         self.player_combo.setFixedWidth(250)
         self.player_combo.setFixedHeight(_header_control_h)
         top_row.addWidget(self.player_combo)
 
         # スナップショット取得ボタン
-        self.snapshot_button = QPushButton("📷 Snapshot")
+        self.snapshot_button = QPushButton()
+        # 幅は下の「最新」ボタンと揃え、言語に合わせて _fit_header_widths で決める
+        set_text(self.snapshot_button, *term("snapshot", prefix="📷 "))
         self.snapshot_button.clicked.connect(self._take_snapshot_for_current_player)
         self.snapshot_button.setFixedHeight(_header_control_h)
-        self.snapshot_button.setFixedWidth(86)
-        self.snapshot_button.setToolTip("プレイヤーのスナップショットを取得します")
+        set_tooltip(self.snapshot_button, "Take a player snapshot", "プレイヤーのスナップショットを取得します")
         top_row.addWidget(self.snapshot_button)
         
 
         top_row.addSpacing(12) 
 
         # スナップショット比較 / グラフ表示
-        self.compare_button = QPushButton("🔍 Compare")
+        self.compare_button = QPushButton()
+        set_text(self.compare_button, *term("compare", prefix="🔍 "))
         self.compare_button.clicked.connect(self.open_compare)
         self.compare_button.setFixedHeight(_header_control_h)
-        self.compare_button.setToolTip("プレイヤーのスナップショットを比較します")
+        set_tooltip(self.compare_button, "Compare player snapshots", "プレイヤーのスナップショットを比較します")
         top_row.addWidget(self.compare_button)
 
-        self.graph_button = QPushButton("📈 Graph")
+        self.graph_button = QPushButton()
+        set_text(self.graph_button, *term("graph", prefix="📈 "))
         self.graph_button.clicked.connect(self.open_graph)
         self.graph_button.setFixedHeight(_header_control_h)
-        self.graph_button.setToolTip("プレイヤーのグラフを表示します")
+        set_tooltip(self.graph_button, "Show player graphs", "プレイヤーのグラフを表示します")
         top_row.addWidget(self.graph_button)
 
-        self.playlist_button = QPushButton("📋 Playlist")
+        self.playlist_button = QPushButton()
+        set_text(self.playlist_button, *term("playlist", prefix="📋 "))
         self.playlist_button.clicked.connect(self.open_playlist)
         self.playlist_button.setFixedHeight(_header_control_h)
-        self.playlist_button.setToolTip("プレイヤーのプレイリストを表示します")
+        set_tooltip(self.playlist_button, "Show player playlists", "プレイヤーのプレイリストを表示します")
         top_row.addWidget(self.playlist_button)
 
-        self.maps_button = QPushButton("🗺 Maps")
+        self.maps_button = QPushButton()
+        set_text(self.maps_button, *term("maps", prefix="🗺 "))
         self.maps_button.clicked.connect(self.open_maps)
         self.maps_button.setFixedHeight(_header_control_h)
-        self.maps_button.setToolTip("プレイヤーの未プレイ譜面マップ一覧を表示します")
+        set_tooltip(self.maps_button, "Show the player's unplayed maps", "プレイヤーの未プレイマップの一覧を表示します")
         top_row.addWidget(self.maps_button)
 
-        self.settings_button = QPushButton("⚙ Settings")
-        self.settings_button.clicked.connect(self.open_settings)
+        self.settings_button = QPushButton()
+        set_text(self.settings_button, *term("settings", prefix="⚙ "))
+        self.settings_button.clicked.connect(lambda: self.open_settings())
         self.settings_button.setFixedHeight(_header_control_h)
-        self.settings_button.setToolTip("アプリ設定を開きます")
+        set_tooltip(self.settings_button, "Open app settings", "アプリ設定を開きます")
         top_row.addWidget(self.settings_button)
 
         top_row.addStretch(1)
 
-        _initial_dark = is_dark()
-        self.dark_mode_button = QPushButton(_theme_button_label())
+        self.dark_mode_button = QPushButton()
         self.dark_mode_button.setCheckable(True)
-        self.dark_mode_button.setChecked(_initial_dark)
         self.dark_mode_button.clicked.connect(self._toggle_dark_mode)
         self.dark_mode_button.setFixedWidth(32)
         self.dark_mode_button.setFixedHeight(_header_control_h)
-        if _initial_dark:
-            self.dark_mode_button.setToolTip(f"ライトモードに切り替えます")
-        else:
-            self.dark_mode_button.setToolTip(f"ダークモードに切り替えます")
+        self.dark_mode_button.setIconSize(QSize(16, 16))
+        self._sync_theme_button()
+        add_language_listener(self._sync_theme_button)
         top_row.addWidget(self.dark_mode_button)
 
         self.btn_row_height_up = QPushButton("▲")
         self.btn_row_height_up.setFixedWidth(28)
         self.btn_row_height_up.setFixedHeight(_header_control_h)
-        self.btn_row_height_up.setToolTip("行の高さを増やす")
+        set_tooltip(self.btn_row_height_up, "Increase row height", "行の高さを増やす")
         top_row.addWidget(self.btn_row_height_up)
 
         self.btn_row_height_dn = QPushButton("▼")
         self.btn_row_height_dn.setFixedWidth(28)
         self.btn_row_height_dn.setFixedHeight(_header_control_h)
-        self.btn_row_height_dn.setToolTip("行の高さを減らす")
+        set_tooltip(self.btn_row_height_dn, "Decrease row height", "行の高さを減らす")
         top_row.addWidget(self.btn_row_height_dn)
 
-        self.btn_default_layout = QPushButton("Default Layout")
+        self.btn_default_layout = QPushButton()
+        set_text(self.btn_default_layout, "Default Layout", "既定のレイアウト")
         self.btn_default_layout.setFixedHeight(_header_control_h)
-        self.btn_default_layout.setToolTip("レイアウトをデフォルトにリセットする")
+        set_tooltip(self.btn_default_layout, "Reset the layout to its defaults", "レイアウトをデフォルトにリセットする")
         top_row.addWidget(self.btn_default_layout)
 
+        # 文字は StartupUpdateChecker が確認中・版数に書き換えるので、言語の切り替えの対象にしない
         self.update_button = QPushButton("🔄 Update")
         self.update_button.setFixedHeight(_header_control_h)
         top_row.addWidget(self.update_button)
@@ -1684,22 +1958,32 @@ class PlayerWindow(QMainWindow):
         # --- スナップショット選択行 ---
         snapshot_row = QHBoxLayout()
         snapshot_row.setSpacing(2)
-        _snapshot_label = QLabel("Snapshot:")
-        _snapshot_label.setFixedWidth(_label_width)
-        snapshot_row.addWidget(_snapshot_label)
+        self._snapshot_label = make_label(*term("snapshot", suffix=":"))
+        snapshot_row.addWidget(self._snapshot_label)
         self.snapshot_combo = QComboBox(self)
         self.snapshot_combo.setFixedWidth(250)
         self.snapshot_combo.setFixedHeight(_header_control_h)
         snapshot_row.addWidget(self.snapshot_combo)
         
-        self.snapshot_latest_button = QPushButton("Latest")
-        self.snapshot_latest_button.setFixedWidth(86)
+        self.snapshot_latest_button = QPushButton()
+        set_text(self.snapshot_latest_button, *term("latest"))
         self.snapshot_latest_button.setFixedHeight(_header_control_h)
         self.snapshot_latest_button.clicked.connect(lambda: self.snapshot_combo.setCurrentIndex(0))
-        self.snapshot_latest_button.setToolTip("最新のスナップショットを選択します")
+        set_tooltip(self.snapshot_latest_button, "Select the latest snapshot", "最新のスナップショットを選択します")
         snapshot_row.addWidget(self.snapshot_latest_button)
 
         snapshot_row.addSpacing(12)
+
+        # 選択中のスナップショットを取った時点の Steam プレイ時間（Beat Saber の累計）
+        self._steam_playtime_label = QLabel(self)
+        self._steam_playtime_label.setStyleSheet("padding: 0px 4px;")
+        set_tooltip(
+            self._steam_playtime_label,
+            "Beat Saber playtime recorded by the local Steam client when this snapshot was taken",
+            "このスナップショットを取った時点で、PC の Steam に記録されていた Beat Saber の累計プレイ時間",
+        )
+        self._set_steam_playtime(None)
+        snapshot_row.addWidget(self._steam_playtime_label)
 
         self._header_buttons = [
             self.snapshot_button,
@@ -1717,10 +2001,12 @@ class PlayerWindow(QMainWindow):
         ]
         self._header_combos = [self.player_combo, self.snapshot_combo]
         self._apply_header_control_style()
+        self._fit_header_widths()
+        add_language_listener(self._fit_header_widths)
 
         _ver = get_current_version()
         self._ver_label = QLabel(f"version：v{_ver}" if _ver else "", self)
-        _ver_color = "#cccccc" if is_dark() else "black"
+        _ver_color = _version_label_color()
         self._ver_label.setStyleSheet(f"font-size: 12px; color: {_ver_color}; padding-right: 4px;")
         snapshot_row.addStretch(1)
 
@@ -2043,16 +2329,27 @@ class PlayerWindow(QMainWindow):
         _acc_btn_col.setContentsMargins(0, 0, 0, 0)
         _acc_btn_col.setSpacing(3)
         _btn_qss = "font-size: 11px; padding: 2px 6px;"
-        self._btn_rl_unplayed = QPushButton("💾Unplayed Playlist", self)
-        self._btn_rl_unplayed.setToolTip("BeatLeader 未プレイの AccSaber 譜面を bplist ファイルに出力します。")
+        self._btn_rl_unplayed = QPushButton(self)
+        set_text(self._btn_rl_unplayed, "💾Unplayed Playlist", "💾未プレイのプレイリスト")
+        set_tooltip(
+            self._btn_rl_unplayed,
+            "Export AccSaber maps unplayed on BeatLeader to a bplist file",
+            "BeatLeader 未プレイの AccSaber マップを bplist ファイルに出力します。",
+        )
         self._btn_rl_unplayed.setStyleSheet(_btn_qss)
         self._btn_rl_unplayed.clicked.connect(self._on_export_rl_unplayed)
-        self._btn_rl_campaigns = QPushButton("🏆Campaigns", self)
-        self._btn_rl_campaigns.setToolTip("AccSaber の Campaigns ページを開きます。")
+        self._btn_rl_campaigns = QPushButton(self)
+        set_text(self._btn_rl_campaigns, *term("campaigns", prefix="🏆"))
+        set_tooltip(self._btn_rl_campaigns, "Open the AccSaber Campaigns page", "AccSaber のキャンペーンのページを開きます。")
         self._btn_rl_campaigns.setStyleSheet(_btn_qss)
         self._btn_rl_campaigns.clicked.connect(self._on_open_campaigns)
-        self._btn_rl_ms_progress = QPushButton("📊Milestones", self)
-        self._btn_rl_ms_progress.setToolTip("AccSaber の Milestones ページを開きます。")
+        self._btn_rl_ms_progress = QPushButton(self)
+        set_text(self._btn_rl_ms_progress, *term("milestones", prefix="📊"))
+        set_tooltip(
+            self._btn_rl_ms_progress,
+            "Open the AccSaber Milestones page",
+            "AccSaber のマイルストーンのページを開きます。",
+        )
         self._btn_rl_ms_progress.setStyleSheet(_btn_qss)
         self._btn_rl_ms_progress.clicked.connect(self._on_open_milestones)
         _acc_btn_col.addWidget(self._btn_rl_unplayed)
@@ -2073,7 +2370,7 @@ class PlayerWindow(QMainWindow):
         _events_vbox = QVBoxLayout(_events_container)
         _events_vbox.setContentsMargins(0, 0, 0, 0)
         _events_vbox.setSpacing(2)
-        _events_header = QLabel("Events", self)
+        _events_header = make_label("Events", "イベント", self)
         _events_header.setStyleSheet("font-weight: bold; font-size: 11px; padding: 0px 2px;")
         _events_header.setFixedHeight(20)
         _events_vbox.addWidget(_events_header)          # ヘッダは枠外
@@ -2387,8 +2684,11 @@ class PlayerWindow(QMainWindow):
 
     def _apply_events_frame(self) -> None:
         """Events エリアにテーブルと同系色の枠・背景を付ける（テーマ対応）。"""
-        _border = "#3c3c3c" if is_dark() else "#a8a8a8"
-        _bg = "#121212" if is_dark() else "#ffffff"
+        if is_crystal():
+            _border, _bg = ("#2f6a9e", "#08142a") if is_dark() else ("#8fcbe0", "#fbfeff")
+        else:
+            _border = "#3c3c3c" if is_dark() else "#a8a8a8"
+            _bg = "#121212" if is_dark() else "#ffffff"
         self._events_scroll.setFrameShape(QScrollArea.Shape.StyledPanel)
         self._events_scroll.setStyleSheet(
             f"QScrollArea {{ border: 2px solid {_border}; border-radius: 3px; background-color: {_bg}; }}"
@@ -2490,7 +2790,7 @@ class PlayerWindow(QMainWindow):
 
         steam_id = self._current_player_id()
         if not steam_id:
-            QMessageBox.warning(self, "AccSaber", "No player selected.")
+            QMessageBox.warning(self, "AccSaber", _no_player_text())
             return
 
         _, bl_id = _get_player_ids_from_index(steam_id)
@@ -2501,7 +2801,7 @@ class PlayerWindow(QMainWindow):
         if not _initial_dir.exists() or not _initial_dir.is_dir():
             _initial_dir = Path.home()
         save_dir = QFileDialog.getExistingDirectory(
-            self, "Select output folder", str(_initial_dir),
+            self, ui_text("Select output folder", "出力先のフォルダを選択"), str(_initial_dir),
         )
         if not save_dir:
             return
@@ -2509,8 +2809,9 @@ class PlayerWindow(QMainWindow):
         save_dir_path = Path(save_dir)
 
         save_cancelled = {"value": False}
-        save_progress = QProgressDialog("Loading AccSaber maps...", "Cancel", 0, 5, self)
-        save_progress.setWindowTitle("AccSaber Unplayed")
+        save_progress = QProgressDialog(
+            ui_text("Loading AccSaber maps...", "AccSaber のマップを読み込み中..."), ui_text("Cancel", "キャンセル"), 0, 5, self)
+        save_progress.setWindowTitle(ui_text(*_RL_UNPLAYED_TITLE))
         save_progress.setWindowModality(Qt.WindowModality.WindowModal)
         save_progress.canceled.connect(lambda: save_cancelled.__setitem__("value", True))
         save_progress.show()
@@ -2523,7 +2824,7 @@ class PlayerWindow(QMainWindow):
         saved_files: list[str] = []
 
         try:
-            _set_save_step(0, "Loading AccSaber maps with player scores...")
+            _set_save_step(0, ui_text("Loading AccSaber maps with player scores...", "AccSaber のマップとスコアを読み込み中..."))
 
             def _on_prog(d: int, t: int, label: str) -> None:
                 if save_cancelled["value"]:
@@ -2536,7 +2837,8 @@ class PlayerWindow(QMainWindow):
             for idx, cat in enumerate(("true", "standard", "tech"), start=1):
                 if save_cancelled["value"]:
                     return
-                _set_save_step(idx, f"Building {cat.capitalize()} unplayed list...")
+                _set_save_step(idx, ui_text(
+                    f"Building {cat.capitalize()} unplayed list...", f"{cat.capitalize()} の未プレイ一覧を作成中..."))
                 cfg = _RLBatchConfig(
                     label=f"AccSaber Unplayed - {cat.capitalize()}",
                     filename_base="",
@@ -2560,22 +2862,24 @@ class PlayerWindow(QMainWindow):
                 n_maps = len(filtered)
                 saved_files.append(f"{filename}  ({n_maps} maps)")
 
-            _set_save_step(4, "Done")
+            _set_save_step(4, ui_text("Done", "完了"))
         except RuntimeError:
             return
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "AccSaber Unplayed", f"Failed to save unplayed maps:\n{exc}")
+            QMessageBox.warning(self, ui_text(*_RL_UNPLAYED_TITLE), ui_text(
+                f"Failed to save unplayed maps:\n{exc}", f"未プレイのマップを保存できませんでした:\n{exc}"))
             return
         finally:
             save_progress.close()
 
         if saved_files:
             QMessageBox.information(
-                self, "AccSaber Unplayed",
-                "Saved the following files:\n" + "\n".join(saved_files),
+                self, ui_text(*_RL_UNPLAYED_TITLE),
+                ui_text("Saved the following files:\n", "次のファイルを保存しました:\n") + "\n".join(saved_files),
             )
         else:
-            QMessageBox.information(self, "AccSaber Unplayed", "No unplayed maps found.")
+            QMessageBox.information(
+                self, ui_text(*_RL_UNPLAYED_TITLE), ui_text("No unplayed maps found.", "未プレイのマップはありません。"))
 
     def _take_snapshot_for_current_player(self) -> bool:
         """Snapshot 取得時に任意の SteamID と取得オプションを選択できるダイアログを表示する。
@@ -2593,7 +2897,7 @@ class PlayerWindow(QMainWindow):
 
         steam_id = dlg.steam_id()
         if not steam_id:
-            QMessageBox.warning(self, "Take Snapshot", "SteamID is empty.")
+            QMessageBox.warning(self, ui_text(*_TAKE_SNAPSHOT_TITLE), ui_text("SteamID is empty.", "SteamID が空欄です。"))
             return False
 
         options = dlg.snapshot_options()
@@ -2601,12 +2905,15 @@ class PlayerWindow(QMainWindow):
         playlist_export_dir = dlg.playlist_export_dir()
         if export_playlists:
             if not playlist_export_dir:
-                QMessageBox.warning(self, "Take Snapshot", "Playlist export folder is empty.")
+                QMessageBox.warning(self, ui_text(*_TAKE_SNAPSHOT_TITLE), _playlist_dir_empty_text())
                 return False
             try:
                 Path(playlist_export_dir).mkdir(parents=True, exist_ok=True)
             except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "Take Snapshot", f"Failed to create playlist export folder:\n{playlist_export_dir}\n\n{exc}")
+                QMessageBox.warning(self, ui_text(*_TAKE_SNAPSHOT_TITLE), ui_text(
+                    f"Failed to create playlist export folder:\n{playlist_export_dir}\n\n{exc}",
+                    f"プレイリストの出力フォルダを作成できませんでした:\n{playlist_export_dir}\n\n{exc}",
+                ))
                 return False
             _save_playlist_export_dir(playlist_export_dir)
 
@@ -2616,13 +2923,15 @@ class PlayerWindow(QMainWindow):
         warning_lines: list[str] = []
         current_progress_message = {"value": "Taking snapshot..."}
 
-        dlg = QProgressDialog("Taking snapshot...", "Cancel", 0, 100, self)
-        dlg.setWindowTitle("Take Snapshot")
+        dlg = QProgressDialog(
+            ui_text("Taking snapshot...", "スナップショットを取得中..."), ui_text("Cancel", "キャンセル"), 0, 100, self
+        )
+        dlg.setWindowTitle(ui_text(*_TAKE_SNAPSHOT_TITLE))
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
         dlg.setAutoClose(False)
         dlg.setAutoReset(False)
         dlg.canceled.connect(lambda: cancelled.__setitem__("value", True))
-        status_label = QLabel("Taking snapshot...", dlg)
+        status_label = make_label("Taking snapshot...", "スナップショットを取得中...", dlg)
         status_label.setWordWrap(True)
         status_label.setTextFormat(Qt.TextFormat.RichText)
         dlg.setLabel(status_label)
@@ -2637,11 +2946,34 @@ class PlayerWindow(QMainWindow):
             )
 
         def _render_progress_label(message: str) -> None:
-            body = _escape_html(message)
+            if cancelled["value"]:
+                # Cancel の後は「キャンセル中...」を出したままにする（後から届いた警告や進捗で上書きしない）
+                return
+            # 文は collector などが英語で作る。表示言語が日本語なら、ここで訳して出す（値はそのまま）。
+            body = _escape_html(_progress_text(message))
             if warning_lines:
-                warning_text = "<br>".join(_escape_html(line) for line in warning_lines[-4:])
-                body += f"<br><br><span style='color:#DF8511; font-weight:600;'>Warnings:<br>{warning_text}</span>"
+                warning_text = "<br>".join(_escape_html(_progress_text(line)) for line in warning_lines[-4:])
+                body += (
+                    "<br><br><span style='color:#DF8511; font-weight:600;'>"
+                    f"{_escape_html(_progress_warnings_header())}<br>{warning_text}</span>"
+                )
             status_label.setText(body)
+            _fit_progress_label()
+
+        def _fit_progress_label() -> None:
+            # 文を直接 setText すると QProgressDialog は大きさを合わせないので、折り返した行が
+            # バーに隠れる（日本語にして文が長くなったときも同じ）。足りない高さだけ広げる（縮めはしない）。
+            if status_label.width() <= 0:
+                return
+            needed = status_label.heightForWidth(status_label.width())
+            if needed > status_label.height():
+                height = dlg.height() + needed - status_label.height()
+                screen = dlg.screen()
+                if screen is not None:
+                    # 警告が続いても画面の下にはみ出さないよう、作業領域の 9 割までにする
+                    height = min(height, int(screen.availableGeometry().height() * 0.9))
+                if height > dlg.height():
+                    dlg.resize(dlg.width(), height)
 
         def _on_progress(message: str, fraction: float) -> None:
             # キャンセルされていたら、例外を投げて処理全体を中断する
@@ -2718,10 +3050,17 @@ class PlayerWindow(QMainWindow):
                     # 取得は次のページの区切りで止まる（API の待ちの途中だと数十秒かかることがある）。
                     # 止まるまでの間、押したことが分かるようにする。
                     cancelling_shown = True
-                    status_label.setText("Cancelling... (waiting for the current request to finish)")
+                    set_text(
+                        status_label,
+                        "Cancelling... (waiting for the current request to finish)",
+                        "キャンセル中...（今の通信が終わるのを待っています）",
+                    )
+                    _fit_progress_label()
                     cancel_button = dlg.findChild(QPushButton)
                     if cancel_button is not None:
                         cancel_button.setEnabled(False)
+                    # QProgressDialog は Cancel を押すと自分を隠すので、止まるまでの間はもう一度出す
+                    dlg.show()
                 with worker_lock:
                     pending = list(worker_warnings)
                     worker_warnings.clear()
@@ -2766,7 +3105,10 @@ class PlayerWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             # キャンセルによる中断の場合はエラーダイアログを出さずに静かに抜ける
             if not cancelled["value"]:
-                QMessageBox.warning(self, "Take Snapshot", f"Failed to create snapshot for {steam_id}:\n{exc}")
+                QMessageBox.warning(self, ui_text(*_TAKE_SNAPSHOT_TITLE), ui_text(
+                    f"Failed to create snapshot for {steam_id}:\n{exc}",
+                    f"{steam_id} のスナップショットを取得できませんでした:\n{exc}",
+                ))
             return False
         finally:
             dlg.close()
@@ -2793,36 +3135,46 @@ class PlayerWindow(QMainWindow):
                 playlist_errors,
             )
 
+        _export_name = ui_text("Playlist Export", "プレイリストの出力")
         QMessageBox.information(
             self,
-            "Take Snapshot",
-            f"Snapshot taken at {snapshot.taken_at} for {steam_id}."
+            ui_text(*_TAKE_SNAPSHOT_TITLE),
+            ui_text(
+                f"Snapshot taken at {snapshot.taken_at} for {steam_id}.",
+                f"{steam_id} のスナップショットを取得しました（{snapshot.taken_at}）。",
+            )
             + (
-                f"\n\nPlaylist Export: {len(playlist_saved_files)} file(s) saved to\n{playlist_export_dir}"
+                ui_text(
+                    f"\n\n{_export_name}: {len(playlist_saved_files)} file(s) saved to\n{playlist_export_dir}",
+                    f"\n\n{_export_name}: {len(playlist_saved_files)} 件のファイルを保存しました\n{playlist_export_dir}",
+                )
                 if export_playlists and playlist_export_exception is None and not playlist_export_cancelled
                 else ""
             )
             + (
-                "\n\nPlaylist Export: no enabled batch items." 
+                ui_text(f"\n\n{_export_name}: no enabled batch items.", f"\n\n{_export_name}: 有効な Batch の項目がありません。")
                 if export_playlists and not enabled_playlist_configs
                 else ""
             )
             + (
-                "\n\nPlaylist Export: canceled after snapshot completed."
+                ui_text(
+                    f"\n\n{_export_name}: canceled after snapshot completed.",
+                    f"\n\n{_export_name}: スナップショットの取得後に中止しました。",
+                )
                 if playlist_export_cancelled
                 else ""
             )
             + (
-                f"\n\nPlaylist Export failed:\n{playlist_export_exception}"
+                ui_text(f"\n\n{_export_name} failed:\n", f"\n\n{_export_name}に失敗しました:\n") + str(playlist_export_exception)
                 if playlist_export_exception is not None
                 else ""
             )
             + (
-                "\n\nPlaylist Export warnings:\n" + "\n".join(playlist_errors)
+                ui_text(f"\n\n{_export_name} warnings:\n", f"\n\n{_export_name}の警告:\n") + "\n".join(playlist_errors)
                 if playlist_errors
                 else ""
             )
-            + ("\n\n⚠ " + "\n⚠ ".join(snapshot.warnings) if snapshot.warnings else ""),
+            + ("\n\n⚠ " + "\n⚠ ".join(_progress_text(w) for w in snapshot.warnings) if snapshot.warnings else ""),
         )
         return True
 
@@ -2841,7 +3193,10 @@ class PlayerWindow(QMainWindow):
                 dlg = BeatSaberFolderDialog(self)
                 dlg.exec()
             except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "Beat Saber Folder", f"Failed to open Beat Saber folder dialog:\n{exc}")
+                QMessageBox.warning(self, ui_text("Beat Saber Folder", "Beat Saber フォルダ"), ui_text(
+                    f"Failed to open Beat Saber folder dialog:\n{exc}",
+                    f"Beat Saber フォルダの画面を開けませんでした:\n{exc}",
+                ))
 
         self._prompt_initial_snapshot_if_needed()
 
@@ -2886,14 +3241,20 @@ class PlayerWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
 
+    def _sync_theme_button(self) -> None:
+        button = self.dark_mode_button
+        mode = displayed_theme_mode()
+        button.setText(_theme_button_label())
+        button.setIcon(QIcon(str(resource_path("crystal_dark.svg"))) if mode == "crystal_dark" else QIcon())
+        button.setAccessibleName(ui_text(*_theme_names(mode, default_theme_mode())))
+        button.setChecked(is_dark())
+        set_tooltip(button, *_theme_button_tooltip())
+
     def _sync_ui_after_theme_change(self) -> None:
         """現在のテーマ状態に合わせて Stats 画面側の UI を更新する。"""
-        dark = is_dark()
-        self.dark_mode_button.setText(_theme_button_label())
-        self.dark_mode_button.setChecked(dark)
-        self.dark_mode_button.setToolTip("ライトモードに切り替えます" if dark else "ダークモードに切り替えます")
+        self._sync_theme_button()
         self._apply_header_control_style()
-        _ver_color = "#cccccc" if dark else "black"
+        _ver_color = _version_label_color()
         self._ver_label.setStyleSheet(f"font-size: 12px; color: {_ver_color}; padding-right: 4px;")
         self._top_row.setSpacing(2)
         self._update_view()
@@ -2906,13 +3267,31 @@ class PlayerWindow(QMainWindow):
         pw = getattr(self, "_playlist_window", None)
         if pw is not None:
             pw._export_dir = _load_playlist_export_dir()
+            pw.reload_mtran_settings()
+
+    def _fit_header_widths(self) -> None:
+        """「プレイヤー:」「スナップショット:」の欄と取得ボタンの幅を、表示中の言語の文字に合わせる。
+
+        上下の行で入力欄の左端と「最新」ボタンの位置が揃うよう、ラベル同士・ボタン同士を同じ幅にする。
+        英語のときは従来の幅（ラベル 55px、ボタン 86px）を下回らない。
+        """
+        labels = (self._player_label, self._snapshot_label)
+        label_width = max(55, *(label.fontMetrics().horizontalAdvance(label.text()) + 2 for label in labels))
+        for label in labels:
+            label.setFixedWidth(label_width)
+        buttons = (self.snapshot_button, self.snapshot_latest_button)
+        # 左右の余白（スタイルの padding 8px×2）と枠（1px×2）の分を足す
+        button_width = max(86, *(button.fontMetrics().horizontalAdvance(button.text()) + 18 for button in buttons))
+        for button in buttons:
+            button.setFixedWidth(button_width)
 
     def _apply_header_control_style(self) -> None:
         """ヘッダーのコントロール余白をテーマ非依存で揃える。"""
         button_qss = ""
         combo_qss = ""
         theme_button_qss = ""
-        if not is_dark():
+        # クリスタルは全体の QSS（水晶の面のボタン）をそのまま使う
+        if not is_dark() and not is_crystal():
             button_qss = (
                 "QPushButton {"
                 "margin: 0px; padding: 0px 8px;"
@@ -2949,23 +3328,10 @@ class PlayerWindow(QMainWindow):
         self.dark_mode_button.setStyleSheet(theme_button_qss)
 
     def _toggle_dark_mode(self) -> None:
-        """\u30c0\u30fc\u30af / \u30e9\u30a4\u30c8\u30e2\u30fc\u30c9\u3092\u5207\u308a\u66ff\u3048\u308b\u3002"""
-        dark = _toggle_theme()
-        self.dark_mode_button.setText(_theme_button_label())
-        self.dark_mode_button.setChecked(dark)
-        self.dark_mode_button.setToolTip("ライトモードに切り替えます" if dark else "ダークモードに切り替えます")
-        self._apply_header_control_style()
-        
-        _ver_color = "#cccccc" if dark else "black"
-        self._ver_label.setStyleSheet(f"font-size: 12px; color: {_ver_color}; padding-right: 4px;" )
-        # ダーク時はデフォルト間隔、ライト時は素のネイティブボタンりも間隔を狭める
-        self._top_row.setSpacing(2)
-        # ラベルセルの色はテーブル再描画時に反映されるのでビューを再構築する
-        self._update_view()
-        # プレイリスト画面が開いていれば更新する
-        pw = getattr(self, "_playlist_window", None)
-        if pw is not None:
-            pw.apply_theme()
+        """テーマを順に切り替える（順番は theme.next_theme_mode。既定は Windows に合わせたクリスタル）。"""
+        _toggle_theme()
+        # ボタン・ヘッダー・表・開いているプレイリスト画面を、切り替え後のテーマに合わせる
+        self._sync_ui_after_theme_change()
 
     def reload_snapshots(self) -> None:
         """snapshots フォルダを読み直して、プレイヤー一覧を更新する。"""
@@ -3143,6 +3509,21 @@ class PlayerWindow(QMainWindow):
         self._acc_rl_badge_text.setToolTip(title_name)
         self._acc_rl_badge_text.setVisible(True)
 
+    def _set_steam_playtime(self, minutes: Optional[int]) -> None:
+        if minutes is None:
+            set_text(self._steam_playtime_label, "Steam playtime: -", "Steam プレイ時間: -")
+            return
+        hours, remainder = divmod(minutes, 60)
+        set_text(
+            self._steam_playtime_label,
+            f"Steam playtime: {hours:,}h {remainder}m",
+            f"Steam プレイ時間: {hours:,}時間 {remainder}分",
+        )
+
+    def _apply_accsaber_title_language(self, language: str) -> None:
+        english, japanese = self._acc_rl_title_texts
+        self._acc_rl_title.setText(japanese if language == "ja" else english)
+
     def _update_view(self) -> None:
         # テーマ変更時に全テーブルのスタイルを更新する
         _star_qss = table_stylesheet() + "\nQTableWidget::item { padding: 0px; margin: 0px; }"
@@ -3159,7 +3540,9 @@ class PlayerWindow(QMainWindow):
         self._bl_id_label.setText("")
         self._bl_prestige_text_label.setText("")
         self._bl_prestige_icon_label.set_image_url(None)
+        self._set_steam_playtime(None)
         self._acc_rl_xp_label.setText("")
+        self._acc_rl_title_texts = ("AccSaber", "AccSaber")
         self._acc_rl_title.setText("AccSaber")
         self._acc_rl_badge.clear()
         self._acc_rl_badge.setVisible(False)
@@ -3171,15 +3554,15 @@ class PlayerWindow(QMainWindow):
 
         steam_id = self._current_player_id()
         if not steam_id:
-            self._ss_cache_label.setText("／ SS scores: -")
-            self._bl_cache_label.setText("／ BL scores: -")
+            set_text(self._ss_cache_label, "／ SS scores: -", "／ SS スコア: -")
+            set_text(self._bl_cache_label, "／ BL scores: -", "／ BL スコア: -")
             self._avatar_widget.set_ids(None, None, preferred=self._load_avatar_showing())
             return
 
         snaps = self._snapshots_by_player.get(steam_id) or []
         if not snaps:
-            self._ss_cache_label.setText("／ SS scores: -")
-            self._bl_cache_label.setText("／ BL scores: -")
+            set_text(self._ss_cache_label, "／ SS scores: -", "／ SS スコア: -")
+            set_text(self._bl_cache_label, "／ BL scores: -", "／ BL スコア: -")
             self._avatar_widget.set_ids(None, None, preferred=self._load_avatar_showing())
             return
 
@@ -3191,32 +3574,48 @@ class PlayerWindow(QMainWindow):
             snap = max(snaps, key=lambda s: s.taken_at)
 
         self.bl_pp_table.set_snapshots(snap)
-        from .accsaber_status import status_text
-        self._acc_rl_title.setToolTip("\n".join(getattr(snap, "accsaber_fetch_errors", []) or []))
+        self._set_steam_playtime(snap.steam_playtime_minutes)
+        from .accsaber_status import status_text, tooltip_errors
+        set_tooltip(
+            self._acc_rl_title,
+            "\n".join(tooltip_errors(snap, english=True)),
+            "\n".join(tooltip_errors(snap)),
+        )
         # --- キャッシュ情報ラベル更新 ---
         ss_id = snap.scoresaber_id
         bl_id = snap.beatleader_id or steam_id
         ss_meta = self._read_score_cache_meta(f"scoresaber_player_scores_{ss_id}.json") if ss_id else None
         bl_meta = self._read_score_cache_meta(f"beatleader_player_scores_{bl_id}.json")
         if ss_meta:
-            self._ss_cache_label.setText(f"／ SS scores: {ss_meta[1]:,} maps  (fetched: {ss_meta[0]})")
+            set_text(
+                self._ss_cache_label,
+                f"／ SS scores: {ss_meta[1]:,} maps  (fetched: {ss_meta[0]})",
+                f"／ SS スコア: {ss_meta[1]:,} マップ（取得: {ss_meta[0]}）",
+            )
         else:
-            self._ss_cache_label.setText("／ SS scores: -")
+            set_text(self._ss_cache_label, "／ SS scores: -", "／ SS スコア: -")
         if bl_meta:
-            self._bl_cache_label.setText(f"／ BL scores: {bl_meta[1]:,} maps  (fetched: {bl_meta[0]})")
+            set_text(
+                self._bl_cache_label,
+                f"／ BL scores: {bl_meta[1]:,} maps  (fetched: {bl_meta[0]})",
+                f"／ BL スコア: {bl_meta[1]:,} マップ（取得: {bl_meta[0]}）",
+            )
         else:
-            self._bl_cache_label.setText("／ BL scores: -")
+            set_text(self._bl_cache_label, "／ BL scores: -", "／ BL スコア: -")
 
         # AccSaber ラベルにリンクを設定
         _as_link_color = "#5aaaee" if is_dark() else "#0066cc"
+        title = "AccSaber"
         if bl_id:
-            self._acc_rl_title.setText(
+            title = (
                 f'<a href="https://accsaberreloaded.com/players/{bl_id}" style="color:{_as_link_color}; text-decoration:none; font-weight:bold; font-size:11px;">AccSaber</a>'
             )
-        else:
-            self._acc_rl_title.setText("AccSaber")
 
-        self._acc_rl_title.setText(self._acc_rl_title.text() + " ／ " + status_text(snap))
+        self._acc_rl_title_texts = (
+            f"{title} ／ {status_text(snap, english=True)}",
+            f"{title} ／ {status_text(snap)}",
+        )
+        self._apply_accsaber_title_language(load_tooltip_language())
 
         # プレイヤーアバターを非同期で取得
         _preferred_avatar = self._load_avatar_showing()
@@ -3492,18 +3891,27 @@ class PlayerWindow(QMainWindow):
             _xp_str = _lv_html + _lv_title_html + _xp_html
         _xp_rank_str = _format_acc_rank(snap.accsaber_reloaded_xp_rank, snap.accsaber_reloaded_xp_rank_country, acc_country_code)
         _xp_parts: list[str] = []
+        _xp_tooltip_ja: list[str] = []
         if _xp_str:
             _xp_parts.append(f"{_xp_str}")
+            _xp_tooltip_ja.append(_xp_str)
         if _xp_rank_str is not None:
             _xp_rank_html = f'<span style="font-size:12px;">{_xp_rank_str}</span>'  
             _xp_parts.append(f"XP Rank：{_xp_rank_html}")
+            _xp_tooltip_ja.append(f"XP 順位：{_xp_rank_html}")
         _ms_done = snap.accsaber_reloaded_milestones_completed
         _ms_total = snap.accsaber_reloaded_milestones_total
         if _ms_done is not None and _ms_total:
             _ms_html = f'<span style="font-size:12px;">{_ms_done}/{_ms_total}</span>'
             _xp_parts.append(f"Milestones：{_ms_html}")
+            _xp_tooltip_ja.append(f"マイルストーン：{_ms_html}")
+        # 見出しの XP Rank・Milestones は表の指標名（比較画面の Metric 列と同じ）なので、日本語でも英語のまま
         self._acc_rl_xp_label.setText(" ／ ".join(_xp_parts))
-        self._acc_rl_xp_label.setToolTip(re.sub(r"<[^>]+>", "", " ／ ".join(_xp_parts)))
+        set_tooltip(
+            self._acc_rl_xp_label,
+            re.sub(r"<[^>]+>", "", " ／ ".join(_xp_parts)),
+            re.sub(r"<[^>]+>", "", " ／ ".join(_xp_tooltip_ja)),
+        )
 
         # キャンペーン称号バッジ（AccSaber ラベルの右隣）
         self._update_acc_rl_badge(
@@ -3883,10 +4291,10 @@ class PlayerWindow(QMainWindow):
             self.bl_star_table.setHorizontalHeaderItem(6, header_item)
         if show_lr:
             header_item.setText("Avg LR ACC(%)")
-            header_item.setToolTip("クリックして通常表示に戻す")
+            set_tooltip(header_item, "Click to return to the standard view", "クリックして通常表示に戻す")
         else:
             header_item.setText("Avg ACC(%)🔄")
-            header_item.setToolTip("クリックして左右精度(L/R)表示に切り替え")
+            set_tooltip(header_item, "Click to show left/right accuracy (L/R)", "クリックして左右精度(L/R)表示に切り替え")
 
         _lr_color = QColor("#3388FF") if is_dark() else QColor("#111199")
 
@@ -3944,32 +4352,35 @@ class PlayerWindow(QMainWindow):
             dlg = SnapshotCompareDialog(self, initial_steam_id=steam_id)
             dlg.exec()
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Snapshot Compare", f"Failed to open snapshot comparer:\n{exc}")
+            QMessageBox.warning(self, ui_text(*COMPARE_TITLE), ui_text(
+                f"Failed to open snapshot comparer:\n{exc}", f"スナップショットの比較を開けませんでした:\n{exc}"))
 
     def open_graph(self) -> None:
         """スナップショットの推移グラフダイアログを開く。"""
 
         steam_id = self._current_player_id()
         if not steam_id:
-            QMessageBox.information(self, "Snapshot Graph", "No player selected.")
+            QMessageBox.information(self, ui_text(*GRAPH_TITLE), _no_player_text())
             return
 
         snaps = self._snapshots_by_player.get(steam_id) or []
         if not snaps:
-            QMessageBox.information(self, "Snapshot Graph", "No snapshots for this player.")
+            QMessageBox.information(self, ui_text(*GRAPH_TITLE), ui_text(
+                "No snapshots for this player.", "このプレイヤーのスナップショットはありません。"))
             return
 
         try:
             dlg = SnapshotGraphDialog(self, snaps)
             dlg.exec()
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Snapshot Graph", f"Failed to open snapshot graph:\n{exc}")
+            QMessageBox.warning(self, ui_text(*GRAPH_TITLE), ui_text(
+                f"Failed to open snapshot graph:\n{exc}", f"スナップショットのグラフを開けませんでした:\n{exc}"))
 
     def _show_playlist_open_progress(self, label: str, parent: Optional[QWidget] = None) -> QProgressDialog:
         """Playlist / Maps 画面を表示する前後の待機ダイアログを作成する。"""
         dialog_parent = parent
         progress = QProgressDialog(label, "", 0, 0, dialog_parent)
-        progress.setWindowTitle("Opening Playlist / Maps")
+        progress.setWindowTitle(ui_text("Opening ", "") + ui_text(*PLAYLIST_WINDOW_TITLE) + ui_text("", " を開いています"))
         progress.setWindowModality(Qt.WindowModality.ApplicationModal)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
@@ -3989,7 +4400,8 @@ class PlayerWindow(QMainWindow):
         skip_maps_restore: bool = False,
     ) -> None:
         steam_id = self._current_player_id()
-        progress = self._show_playlist_open_progress("Opening Playlist / Maps...") if show_progress else None
+        progress = self._show_playlist_open_progress(ui_text(
+            f"Opening {PLAYLIST_WINDOW_TITLE[0]}...", f"{PLAYLIST_WINDOW_TITLE[1]} を開いています...")) if show_progress else None
         try:
             if not hasattr(self, "_playlist_window") or self._playlist_window is None:
                 self._playlist_window = PlaylistWindow(
@@ -3997,11 +4409,14 @@ class PlayerWindow(QMainWindow):
                     initial_source_tab=initial_source_tab,
                     parent=None,
                 )
+                self._playlist_window.settings_requested.connect(
+                    lambda: self.open_settings(parent=self._playlist_window))
                 # Maps ボタンから開く場合は保存済み一覧の復元をスキップして即表示する。
                 self._playlist_window._skip_maps_restore = skip_maps_restore
             else:
                 if progress is not None:
-                    progress.setLabelText("Preparing Playlist / Maps...")
+                    progress.setLabelText(ui_text(
+                        f"Preparing {PLAYLIST_WINDOW_TITLE[0]}...", f"{PLAYLIST_WINDOW_TITLE[1]} を準備しています..."))
                     QApplication.processEvents()
                 # プレイヤーが変わっていたら steam_id を更新
                 self._playlist_window._steam_id = steam_id
@@ -4028,12 +4443,13 @@ class PlayerWindow(QMainWindow):
         """
         self._show_playlist_window("maps", skip_maps_restore=True)
 
-    def open_settings(self) -> None:
+    def open_settings(self, *, parent: QWidget | None = None) -> None:
         try:
-            dlg = SettingsDialog(self)
+            dlg = SettingsDialog(parent or self, owner=self)
             dlg.exec()
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Settings", f"Failed to open settings:\n{exc}")
+            QMessageBox.warning(self, ui_text(*TERMS["settings"]), ui_text(
+                f"Failed to open settings:\n{exc}", f"設定を開けませんでした:\n{exc}"))
 
     def open_playlist_with_filter(
         self,
@@ -4334,6 +4750,7 @@ def run() -> None:
     from .crash_guard import install_crash_guard
     install_crash_guard()
     app: QApplication = QApplication.instance() or QApplication([])  # type: ignore[assignment]
+    apply_tooltip_language(load_tooltip_language())
     _init_theme(app)  # 保存済み設定 or Windows システム設定でテーマを初期化
     # アプリ共通アイコンを設定（全ウィンドウのタイトルバー・タスクバーに反映）
     _icon_path = resource_path("app_icon.ico")

@@ -8,6 +8,7 @@ import json
 import re
 from PySide6.QtCore import Qt, QTimer, QSize, QEvent
 from PySide6.QtGui import QColor, QIcon, QPalette
+from .tooltips import COMPARE_TITLE, make_label, set_text, set_tooltip, set_window_title, term, ui_text
 from .numfmt import fmt, trunc, trunc_int
 from .theme import (
     detect_system_dark,
@@ -24,6 +25,7 @@ from .theme import (
     action_button_red_stylesheet,
     action_button_green_stylesheet,
     is_dark,
+    is_crystal,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -49,7 +51,8 @@ from .fileio import atomic_write_text
 
 
 def _light_app_button_min_height() -> int:
-    if is_dark():
+    # クリスタルはダークと同じく全体の QSS でボタンを描くので、高さを足さない
+    if is_dark() or is_crystal():
         return 0
     return 20 if detect_system_dark() else 23
 
@@ -322,7 +325,7 @@ class SnapshotCompareDialog(QDialog):
         initial_steam_id: Optional[str] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Snapshot Compare")
+        set_window_title(self, *COMPARE_TITLE)
         # 最大化・最小化ボタンを有効にする
         self.setWindowFlags(
             self.windowFlags()
@@ -339,8 +342,9 @@ class SnapshotCompareDialog(QDialog):
         # Metric 列の幅の非表示から復帰用(ここで左端の Metric 列の幅を固定値で保持しておく)
         self._metric_preferred_width: int = 425
         # 全テーブル共通の行高（▲▼ボタンで変更）
-        self._row_height: int = 21        # 左側（Metric / AccSaber 表）の基準行高
-        self._right_row_height: int = 21  # 右側（SS / BL ★統計・AccSaber 比較表）の基準行高
+        # 左右で既定の行高を分ける（左は右より 1 段階小さい）。▲▼は左右を合わせず、それぞれ ±1 する。
+        self._row_height: int = self._DEFAULT_ROW_HEIGHT              # 左側（Metric / AccSaber 表）の基準行高
+        self._right_row_height: int = self._DEFAULT_RIGHT_ROW_HEIGHT  # 右側（SS / BL ★統計・AccSaber 比較表）の基準行高
         self._ui_state_restored: bool = False
         # スプリッター位置の保存用（_rebalance_splitter と共用）
         self._saved_splitter_sizes: list[int] = [440, 1091]      # _splitter (Metric / right)
@@ -366,30 +370,31 @@ class SnapshotCompareDialog(QDialog):
         top_grid.setVerticalSpacing(3)
 
         # 1 行目: Player A / Player B
-        top_grid.addWidget(QLabel("Player A:"), 0, 0)
+        top_grid.addWidget(make_label(*term("player", suffix=" A:")), 0, 0)
         self.combo_player_a = QComboBox(self)
         top_grid.addWidget(self.combo_player_a, 0, 1)
         top_grid.addWidget(QLabel("　　"), 0, 2)  # スペーサ
-        top_grid.addWidget(QLabel("Player B:"), 0, 3)
+        top_grid.addWidget(make_label(*term("player", suffix=" B:")), 0, 3)
         self.combo_player_b = QComboBox(self)
         top_grid.addWidget(self.combo_player_b, 0, 4)
 
         # 2 行目: Snapshot A / Snapshot B
-        top_grid.addWidget(QLabel("Snapshot A:"), 1, 0)
+        top_grid.addWidget(make_label(*term("snapshot", suffix=" A:")), 1, 0)
         self.combo_a = QComboBox(self)
         # プルダウンが横に伸びすぎないように最大幅を制限する
         self.combo_a.setMaximumWidth(260)
         top_grid.addWidget(self.combo_a, 1, 1)
         top_grid.addWidget(QLabel("　　"), 1, 2)  # スペーサ
-        top_grid.addWidget(QLabel("Snapshot B:"), 1, 3)
+        top_grid.addWidget(make_label(*term("snapshot", suffix=" B:")), 1, 3)
         self.combo_b = QComboBox(self)
         self.combo_b.setMaximumWidth(260)
         top_grid.addWidget(self.combo_b, 1, 4)
 
         # Snapshot B 用の「最新を選択」ボタン（B 側の直後に配置）
-        self.button_latest_b = QPushButton("Latest", self)
+        self.button_latest_b = QPushButton(self)
+        set_text(self.button_latest_b, *term("latest"))
         self.button_latest_b.setFixedWidth(80)
-        self.button_latest_b.setToolTip("Select latest snapshot for B")
+        set_tooltip(self.button_latest_b, "Select latest snapshot for B", "B に最新のスナップショットを選択します")
         top_grid.addWidget(self.button_latest_b, 1, 5)
 
         # Metric / SS / BL の表示切り替えトグルボタン（左から Metric, SS, BL の順）
@@ -398,7 +403,7 @@ class SnapshotCompareDialog(QDialog):
         self.btn_toggle_metric.setCheckable(True)
         self.btn_toggle_metric.setChecked(True)
         self.btn_toggle_metric.setFixedWidth(55)
-        self.btn_toggle_metric.setToolTip("Metric 列の表示/非表示")
+        set_tooltip(self.btn_toggle_metric, "Show or hide the Metric column", "Metric 列の表示/非表示")
         self.btn_toggle_metric.setStyleSheet(toggle_button_stylesheet())
         top_grid.addWidget(self.btn_toggle_metric, 0, 7)
 
@@ -406,7 +411,7 @@ class SnapshotCompareDialog(QDialog):
         self.btn_toggle_ss.setCheckable(True)
         self.btn_toggle_ss.setChecked(True)
         self.btn_toggle_ss.setFixedWidth(100)
-        self.btn_toggle_ss.setToolTip("ScoreSaber 列の表示/非表示")
+        set_tooltip(self.btn_toggle_ss, "Show or hide the ScoreSaber columns", "ScoreSaber 列の表示/非表示")
         self.btn_toggle_ss.setIcon(self._icon_scoresaber)
         self.btn_toggle_ss.setIconSize(QSize(14, 14))
         self.btn_toggle_ss.setStyleSheet(toggle_button_stylesheet())
@@ -416,23 +421,28 @@ class SnapshotCompareDialog(QDialog):
         self.btn_toggle_bl.setCheckable(True)
         self.btn_toggle_bl.setChecked(True)
         self.btn_toggle_bl.setFixedWidth(100)
-        self.btn_toggle_bl.setToolTip("BeatLeader 列の表示/非表示")
+        set_tooltip(self.btn_toggle_bl, "Show or hide the BeatLeader columns", "BeatLeader 列の表示/非表示")
         self.btn_toggle_bl.setIcon(self._icon_beatleader)
         self.btn_toggle_bl.setIconSize(QSize(14, 14))
         self.btn_toggle_bl.setStyleSheet(toggle_button_stylesheet())
         top_grid.addWidget(self.btn_toggle_bl, 0, 9)
 
-        self.btn_toggle_header = QPushButton("Header", self)
+        self.btn_toggle_header = QPushButton(self)
+        set_text(self.btn_toggle_header, "Header", "見出し")
         self.btn_toggle_header.setCheckable(True)
         self.btn_toggle_header.setChecked(False)  # デフォルト非表示
         self.btn_toggle_header.setFixedWidth(65)
-        self.btn_toggle_header.setToolTip("各テーブルのタイトルヘッダの表示/非表示")
+        set_tooltip(self.btn_toggle_header, "Show or hide the table titles", "各テーブルのタイトルヘッダの表示/非表示")
         self.btn_toggle_header.setStyleSheet(toggle_button_stylesheet())
 
         self.btn_bl_below = QPushButton("BL⇨", self)
         self.btn_bl_below.setCheckable(False)
         self.btn_bl_below.setFixedWidth(45)
-        self.btn_bl_below.setToolTip("BeatLeaderをScoreSaberの下に配置する / 左右並びに戻す")
+        set_tooltip(
+            self.btn_bl_below,
+            "Place BeatLeader below ScoreSaber or return to side-by-side",
+            "BeatLeaderをScoreSaberの下に配置する / 左右並びに戻す",
+        )
         self.btn_bl_below.setStyleSheet(action_button_green_stylesheet())
         top_grid.addWidget(self.btn_bl_below, 0, 10)
 
@@ -447,7 +457,11 @@ class SnapshotCompareDialog(QDialog):
         self.btn_acc_pos = QPushButton("Acc⇩", self)
         self.btn_acc_pos.setCheckable(False)
         self.btn_acc_pos.setFixedWidth(60)
-        self.btn_acc_pos.setToolTip("AccSaberの表示位置を左(⇦)/下(⇩)で切り替える")
+        set_tooltip(
+            self.btn_acc_pos,
+            "Move AccSaber between the left (⇦) and the bottom (⇩)",
+            "AccSaberの表示位置を左(⇦)/下(⇩)で切り替える",
+        )
         self.btn_acc_pos.setStyleSheet(action_button_stylesheet())
         top_grid.addWidget(self.btn_acc_pos, 0, 14)
         _chk_container = QWidget(self)
@@ -467,13 +481,15 @@ class SnapshotCompareDialog(QDialog):
         for _chk in (self.chk_col_clear, self.chk_col_fc, self.chk_col_acc, self.chk_col_pp, self.chk_col_starpp):
             _chk_layout.addWidget(_chk)
         # 全選択 / 全解除ボタン
-        self.btn_chk_all = QPushButton("All", _chk_container)
+        self.btn_chk_all = QPushButton(_chk_container)
+        set_text(self.btn_chk_all, "All", "全選択")
         self.btn_chk_all.setFixedWidth(60)
-        self.btn_chk_all.setToolTip("全チェック")
+        set_tooltip(self.btn_chk_all, "Check all", "全チェック")
         self.btn_chk_all.clicked.connect(self._on_chk_all)
-        self.btn_chk_none = QPushButton("None", _chk_container)
+        self.btn_chk_none = QPushButton(_chk_container)
+        set_text(self.btn_chk_none, "None", "全解除")
         self.btn_chk_none.setFixedWidth(60)
-        self.btn_chk_none.setToolTip("全解除")
+        set_tooltip(self.btn_chk_none, "Uncheck all", "全解除")
         self.btn_chk_none.clicked.connect(self._on_chk_none)
         _chk_layout.addWidget(self.btn_chk_all)
         _chk_layout.addWidget(self.btn_chk_none)
@@ -487,15 +503,16 @@ class SnapshotCompareDialog(QDialog):
         # 行高 ▲▼ ボタン
         self.btn_row_height_up = QPushButton("▲", self)
         self.btn_row_height_up.setFixedWidth(28)
-        self.btn_row_height_up.setToolTip("行の高さを大きくする")
+        set_tooltip(self.btn_row_height_up, "Increase row height", "行の高さを大きくする")
         self.btn_row_height_dn = QPushButton("▼", self)
         self.btn_row_height_dn.setFixedWidth(28)
-        self.btn_row_height_dn.setToolTip("行の高さを小さくする")
+        set_tooltip(self.btn_row_height_dn, "Decrease row height", "行の高さを小さくする")
         top_grid.addWidget(self.btn_row_height_up, 1, 17)
         top_grid.addWidget(self.btn_row_height_dn, 1, 18)
 
-        self.btn_default_layout = QPushButton("Default Layout", self)
-        self.btn_default_layout.setToolTip("レイアウトをデフォルトにリセットする")
+        self.btn_default_layout = QPushButton(self)
+        set_text(self.btn_default_layout, "Default Layout", "既定のレイアウト")
+        set_tooltip(self.btn_default_layout, "Reset the layout to its defaults", "レイアウトをデフォルトにリセットする")
         top_grid.addWidget(self.btn_default_layout, 1, 19)
 
         self._plain_header_buttons = [
@@ -940,8 +957,11 @@ class SnapshotCompareDialog(QDialog):
         self._bl_acc_show_lr = not self._bl_acc_show_lr
         header = self.bl_star_table.horizontalHeaderItem(9)
         header.setText("ΔAcc(L / R)🔄" if self._bl_acc_show_lr else "ΔAcc🔄")
-        header.setToolTip("クリックして通常表示に戻す" if self._bl_acc_show_lr else
-                          "クリックして左右精度の差分(L/R)を表示")
+        if self._bl_acc_show_lr:
+            set_tooltip(header, "Click to return to the standard view", "クリックして通常表示に戻す")
+        else:
+            set_tooltip(header, "Click to show the left/right accuracy difference (L/R)",
+                        "クリックして左右精度の差分(L/R)を表示")
         for row in range(self.bl_star_table.rowCount()):
             item = self.bl_star_table.item(row, 9)
             pair = item.data(Qt.ItemDataRole.UserRole) if item else None
@@ -1045,7 +1065,7 @@ class SnapshotCompareDialog(QDialog):
     def _apply_plain_header_button_style(self) -> None:
         """比較画面ヘッダーのプレーンボタン余白をテーマ間で揃える。"""
         button_qss = ""
-        if not is_dark():
+        if not is_dark() and not is_crystal():
             button_qss = (
                 "QPushButton {"
                 "margin: 0px; padding: 0px 10px;"
@@ -1227,14 +1247,27 @@ class SnapshotCompareDialog(QDialog):
         # 行高を復元して全テーブルに適用
         if "ui_row_height" in data:
             self._row_height = max(8, min(40, int(data["ui_row_height"])))
-        # 手動で 21 にした場合も手動のまま戻す（21 は自動フィットの上限と同じ値だが、保存した印を優先する）。
-        # 印の無い古い設定は、既定の 21 以外なら手動とみなす。
-        self._manual_row_height = bool(data.get("ui_manual_row_height", self._row_height != 21))
         if "ui_right_row_height" in data:
             self._right_row_height = max(8, min(40, int(data["ui_right_row_height"])))
         elif "ui_row_height" in data:
             # 旧形式（左右共通の1値）: 右も同じ値から始める
             self._right_row_height = self._row_height
+        # 手動で既定と同じ高さにした場合も手動のまま戻す（保存した印を優先する）。
+        # 印の無い古い設定は、当時の左右共通の既定 21 以外なら手動とみなす。
+        self._manual_row_height = bool(data.get(
+            "ui_manual_row_height", "ui_row_height" in data and self._row_height != 21))
+        if not self._manual_row_height:
+            # 自動フィット中の保存値（旧既定 21 を含む）は、左の既定に置き直す
+            self._row_height = self._DEFAULT_ROW_HEIGHT
+            self._row_step_offset = 0
+        else:
+            # 自動から何段階動かしたか（保存していない古い設定は None）
+            off = data.get("ui_row_step_offset")
+            self._row_step_offset = int(off) if isinstance(off, int) else None
+        if (self._manual_row_height and "ui_right_row_height" not in data
+                and self._row_height > self._right_row_height - self._LEFT_STEP):
+            # 古い設定（左右共通の 1 値）で左が右以上なら、右より 1 段階小さくする
+            self._row_height = max(8, self._right_row_height - self._LEFT_STEP)
         self._apply_row_height()
         # ウィンドウサイズを復元（スプリッターサイズに先立って適用する）
         if "ui_window_width" in data and "ui_window_height" in data:
@@ -1289,6 +1322,7 @@ class SnapshotCompareDialog(QDialog):
             data["ui_row_height"]          = self._row_height
             data["ui_manual_row_height"]   = getattr(self, "_manual_row_height", False)
             data["ui_right_row_height"]    = self._right_row_height
+            data["ui_row_step_offset"]     = getattr(self, "_row_step_offset", 0)
             data["ui_v_splitter_top"]      = self._v_splitter.sizes()[0]
             # メインスプリッター・右縦スプリッター・SS/BL横スプリッターの位置を保存
             _sp = self._splitter.sizes()
@@ -1427,7 +1461,9 @@ class SnapshotCompareDialog(QDialog):
             self._update_view2()
             self._save_last_selection()
 
-    _DEFAULT_ROW_HEIGHT = 21  # 既定値に戻したら手動扱いをやめ、自動フィットへ戻す
+    _DEFAULT_ROW_HEIGHT = 20        # 左の既定（保存用の基準値）。右より 1 段階小さい
+    _DEFAULT_RIGHT_ROW_HEIGHT = 21  # 右の既定
+    _LEFT_STEP = 1                  # 左を右より小さくする段階（▲▼ 1 回 = 1 px）
 
     def _apply_row_height(self) -> None:
         """基準行高を適用し、左側の指標表だけ表示領域に合わせる。"""
@@ -1476,7 +1512,19 @@ class SnapshotCompareDialog(QDialog):
             chrome += sum(item.sizeHint().height() for item in items if item.widget() is not t)
             return (chrome + t.horizontalHeader().height() + t.frameWidth() * 2 +
                     (t.horizontalScrollBar().height()
-                     if with_hscroll and t.horizontalScrollBar().isVisible() else 0))
+                     if with_hscroll and needs_hscroll(t) else 0))
+
+        manual = getattr(self, "_manual_row_height", False)
+
+        def needs_hscroll(t):
+            if manual:
+                return t.horizontalScrollBar().isVisible()
+            # 自動フィット中は縦スクロールバーが出ない前提で測る。手動で大きくしたときに出た
+            # 縦スクロールバーで幅が詰まり、横スクロールバーまで出た状態を引き継ぐと、
+            # ▼で戻したときに横スクロールバー分だけ 1 小さくなり、縦スクロールバーも残る。
+            vh = t.verticalHeader()
+            avail = t.width() - t.frameWidth() * 2 - (vh.width() if vh.isVisible() else 0)
+            return t.horizontalHeader().length() > avail
 
         overheads = [overhead(t) for t in tables]
         rows = sum(t.rowCount() for t in tables)
@@ -1484,24 +1532,58 @@ class SnapshotCompareDialog(QDialog):
         # ▲▼で「元の高さ」に戻る判定に使う自動フィット高。手動中は行が大きくなって
         # 横スクロールバーが出るため、スクロールバー分を除いて毎回測り直す（ぶれない）。
         stable = sum(overhead(t, False) for t in tables)
-        self._auto_row_height = max(
-            readable, min(self._DEFAULT_ROW_HEIGHT, (space - stable) // max(1, rows)))
-        h = (self._row_height if getattr(self, "_manual_row_height", False) else
-             max(readable, min(self._row_height, (space - sum(overheads)) // max(1, rows))))
+        # 左は「右の行高と、表示領域に収まる行高の小さい方」より 1 段階（▲▼ の 1 回分）小さくする。
+        # 収まる行高だけで決めると、左の行は右と見分けが付かない（1540x887 で左 19・右 21）。
+        # 文字が読める高さ（readable）より小さくはしない（その場合は左がスクロールする）。
+        self._readable_row_height = readable
+        self._fit_row_height = (space - stable) // max(1, rows)
+        self._auto_row_height = self._left_auto_height(self._right_row_height)
+        h = (self._row_height if manual else
+             max(readable, min(self._right_row_height,
+                               (space - sum(overheads)) // max(1, rows)) - self._LEFT_STEP))
+        # 自動フィットで全行が収まるときは縦スクロールバーを出さない。手動中に出た縦・横の
+        # スクロールバーが互いを支え合って残り、収まる高さでもスクロールバーが消えないのを防ぐ。
+        fits = not manual and h * rows + sum(overheads) <= space
+        policy = (Qt.ScrollBarPolicy.ScrollBarAlwaysOff if fits
+                  else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         for t in (self.table, self.table_acc):
             t.verticalHeader().setDefaultSectionSize(h)
+            if t.verticalScrollBarPolicy() != policy:
+                t.setVerticalScrollBarPolicy(policy)
         heights = [t.rowCount() * h + extra for t, extra in zip(tables, overheads)]
         self._metric_vsplitter.setSizes(heights)
 
+    def _left_auto_height(self, right: int) -> Optional[int]:
+        """自動フィット中の左の行高: min(右の行高, 収まる行高) より 1 段階小さく、読める高さ以上。"""
+        fit = getattr(self, "_fit_row_height", None)
+        if fit is None:
+            return None
+        return max(self._readable_row_height, min(right, fit) - self._LEFT_STEP)
+
     def _step_row_height(self, delta: int) -> None:
-        """左右それぞれの実際の行高を基準に ±1 する（左右は互いに連動しない）。
-        左は自動フィットの高さに戻ったら手動扱いをやめる。右は単独の値（既定 21）。"""
+        """左右それぞれの実際の行高を基準に ±1 する（左右とも同じ量だけ動かし、差を保つ）。
+        左は自動フィットの高さに戻ったら手動扱いをやめる。右は単独の値（既定 21）。
+        どちらかが上限・下限（8〜40）に届いたら、差が崩れないよう左右とも動かさない。"""
         rcur = self.ss_star_table.verticalHeader().defaultSectionSize()
-        self._right_row_height = max(8, min(40, rcur + delta))
         cur = self.table.verticalHeader().defaultSectionSize()
-        new = max(8, min(40, cur + delta))
-        auto_h = getattr(self, "_auto_row_height", None)
-        if auto_h is not None and new == auto_h:
+        manual = getattr(self, "_manual_row_height", False)
+        if not manual and not (self.table.rowCount() and self._metric_cmp_container.isVisible()):
+            # 左の表が測れない（非表示・読み込み前）ときは、表に残る既定値ではなく自動の高さを基準にする
+            cur = self._left_auto_height(rcur) or rcur - self._LEFT_STEP
+        if not (8 <= rcur + delta <= 40 and 8 <= cur + delta <= 40):
+            return
+        # 自動から何段階動かしたか。0 に戻ったら自動へ戻す。高さの値で比べると、横スクロールバーや
+        # 収まる高さの変化で戻り先とずれ、▲▼で自動へ戻れなくなる。
+        # None は段階数を保存していない古い手動の設定。右が既定（21）に戻ったら自動へ戻す。
+        offset = 0 if not manual else getattr(self, "_row_step_offset", None)
+        offset = None if offset is None else offset + delta
+        self._row_step_offset = offset
+        self._right_row_height = rcur + delta
+        new = cur + delta
+        back = (offset == 0 if offset is not None
+                else self._right_row_height == self._DEFAULT_RIGHT_ROW_HEIGHT)
+        # 自動フィット中に押したときは必ず手動にする。
+        if manual and back:
             self._manual_row_height = False
             self._row_height = self._DEFAULT_ROW_HEIGHT
         else:
@@ -1549,8 +1631,8 @@ class SnapshotCompareDialog(QDialog):
         self._bl_cmp_container.setVisible(True)
 
         # --- サイズ・行高リセット ---
-        self._row_height = 21
-        self._right_row_height = 21
+        self._row_height = self._DEFAULT_ROW_HEIGHT
+        self._right_row_height = self._DEFAULT_RIGHT_ROW_HEIGHT
         self._saved_splitter_sizes = [440, 1091]
         self._saved_right_vsplitter_sizes = [615, 190]
         self._saved_star_hsplitter_ss = 395
@@ -2260,6 +2342,29 @@ class SnapshotCompareDialog(QDialog):
         self.table.setItem(_bl_grp_start, 0, _grp_bl)
         self.table.setSpan(_bl_grp_start, 0, row_main - _bl_grp_start, 1)
 
+        def _format_playtime(minutes: int | None) -> str:
+            if minutes is None:
+                return "—"
+            hours, remainder = divmod(abs(minutes), 60)
+            sign = "−" if minutes < 0 else ""
+            return ui_text(f"{sign}{hours:,}h {remainder}m", f"{sign}{hours:,}時間 {remainder}分")
+
+        minutes_a = snap_a.steam_playtime_minutes
+        minutes_b = snap_b.steam_playtime_minutes
+        self._set_row(
+            self.table, row_main, ui_text("Steam playtime", "Steam プレイ時間"),
+            (minutes_a, _format_playtime(minutes_a)),
+            (minutes_b if _same_player else None, _format_playtime(minutes_b)),
+        )
+        diff_text = "—"
+        if _same_player and minutes_a is not None and minutes_b is not None:
+            diff = minutes_b - minutes_a
+            diff_text = ("+" if diff >= 0 else "") + _format_playtime(diff)
+            diff_width = self.table.fontMetrics().horizontalAdvance(diff_text) + 8
+            if self.table.columnWidth(4) < diff_width:
+                self.table.setColumnWidth(4, diff_width)
+        self.table.item(row_main, 4).setText(diff_text)
+
         def _rl_totals_from_snapshot(snap: Snapshot) -> dict[str, Optional[int]]:
             overall = snap.accsaber_reloaded_overall_total_maps
             true_total = snap.accsaber_reloaded_true_total_maps
@@ -2663,15 +2768,19 @@ class SnapshotCompareDialog(QDialog):
             ("Tech",     snap_b.accsaber_reloaded_tech_ap,      snap_b.accsaber_reloaded_tech_rank,       snap_b.accsaber_reloaded_tech_rank_country,      (snap_b.scoresaber_country or snap_b.beatleader_country), snap_b.accsaber_reloaded_tech_ranked_plays,     _rl_totals_b.get("tech"),     snap_b.accsaber_reloaded_tech_avg_acc,      snap_b.accsaber_reloaded_tech_skill_level,     "tech"),
         ]
         _fill_acc_cmp_table(self._icon_accsaber, _rl_rows_a, _rl_rows_b)
-        from .accsaber_status import status_text
-        status = "A: " + status_text(snap_a) + " ／ B: " + status_text(snap_b)
+        from .accsaber_status import status_text, tooltip_errors
+        # 見出しの取得状況も表示中の言語に合わせる（メイン画面と同じ）
+        _english = ui_text("en", "ja") == "en"
+        status = "A: " + status_text(snap_a, english=_english) + " ／ B: " + status_text(snap_b, english=_english)
         self._acc_metric_title_label.setText(self._acc_metric_title_label.text() + " ／ " + status)
         self._acc_cmp_title_label.setText(self._acc_cmp_title_label.text() + " ／ " + status)
-        details = status + "\n" + "\n".join(
-            (getattr(snap_a, "accsaber_fetch_errors", []) or []) +
-            (getattr(snap_b, "accsaber_fetch_errors", []) or []))
-        self._acc_metric_title_label.setToolTip(details)
-        self._acc_cmp_title_label.setToolTip(details)
+        details_en = "\n".join([
+            f"A: {status_text(snap_a, english=True)} / B: {status_text(snap_b, english=True)}",
+            *tooltip_errors(snap_a, english=True), *tooltip_errors(snap_b, english=True),
+        ])
+        details_ja = "\n".join([status, *tooltip_errors(snap_a), *tooltip_errors(snap_b)])
+        for label in (self._acc_metric_title_label, self._acc_cmp_title_label):
+            set_tooltip(label, details_en, details_ja)
 
 
         # ----- 右側テーブル: ScoreSaber / BeatLeader の総クリア＋★別 -----

@@ -30,17 +30,36 @@ def load_settings() -> dict[str, Any]:
     return _read_json(_SETTINGS_PATH)
 
 
-def save_settings(updates: dict[str, Any]) -> None:
+def normalize_tooltip_language(value: Any) -> str:
+    if value in ("en", "ja"):
+        return value
+
+    from PySide6.QtCore import QLocale
+
+    return "ja" if QLocale.system().language() == QLocale.Language.Japanese else "en"
+
+
+def load_tooltip_language() -> str:
+    return normalize_tooltip_language(load_settings().get("tooltip_language"))
+
+
+def save_settings(
+    updates: dict[str, Any], *, raise_on_error: bool = False, remove: tuple[str, ...] = (),
+) -> None:
+    """Save one batch. Existing callers can continue to treat persistence as best effort."""
     try:
         payload = load_settings()
         payload.update(updates)
-        _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(_SETTINGS_PATH, 
+        for key in remove:
+            payload.pop(key, None)
+        atomic_write_text(
+            _SETTINGS_PATH,
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception:
-        pass
+        if raise_on_error:
+            raise
 
 
 def _load_valid_dir_setting(key: str, legacy_path: Path, legacy_key: str) -> str:

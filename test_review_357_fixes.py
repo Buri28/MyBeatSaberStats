@@ -248,10 +248,10 @@ def test_manual_row_height_21_restored(tmp_path):
     with ExitStack() as stack:
         d = _open(tmp_path, stack, (1540, 887))
         left0, _ = _lr(d)
-        assert left0 == [19, 19]
-        d._on_row_height_up(); d._on_row_height_up()  # 19 → 21（手動）
+        assert left0 == [18, 18]  # 収まる行高 19 より 1 段階小さい（右は 21）
+        d._on_row_height_up(); d._on_row_height_up()  # 18 → 20（手動。右は 23）
         left, right = _lr(d)
-        assert left == [21, 21] and d._manual_row_height is True
+        assert left == [20, 20] and right == [23, 23, 23] and d._manual_row_height is True
         d._save_last_selection()
         d.close()
         d2 = sv.SnapshotCompareDialog(initial_steam_id="76561198324870685")
@@ -259,7 +259,7 @@ def test_manual_row_height_21_restored(tmp_path):
         left2, right2 = _lr(d2)
         manual = d2._manual_row_height
         d2.close()
-    assert left2 == [21, 21] and manual is True, (left2, manual)
+    assert left2 == [20, 20] and manual is True, (left2, manual)
     assert right2 == right
 
 
@@ -271,6 +271,9 @@ def app():
 
 
 def test_top_skill_value_only_no_trophy(app):
+    # ツールチップの文言は日本語で確かめる（Windows の言語や前のテストの状態に左右されないよう明示する）
+    from mybeatsaberstats.tooltips import apply_tooltip_language
+    apply_tooltip_language("ja")
     table = PlayerPPPanel(None, pa.PercentageBarDelegate)
     try:
         table.set_snapshots(snapshot(beatleader_acc_pp=20000.0, beatleader_tech_pp=1200.0, beatleader_pass_pp=None))
@@ -286,6 +289,7 @@ def test_top_skill_value_only_no_trophy(app):
         assert table.minimumWidth() == fm.horizontalAdvance("Pass PP") + fm.horizontalAdvance("99,999.99") + 24
     finally:
         table.close()
+        apply_tooltip_language("en")
 
 
 def test_other_bars_still_show_trophy(app):

@@ -194,6 +194,7 @@ class Snapshot:
 
     accsaber_fetch_status: str | None = None
     accsaber_fetch_errors: list[str] = field(default_factory=list)
+    steam_playtime_minutes: int | None = None
 
     def save(self, path: Path | None = None) -> Path:
         """スナップショットを JSON として保存する。"""
@@ -276,6 +277,10 @@ class Snapshot:
                 continue
 
         data["beatleader_star_stats"] = bl_converted
+
+        minutes = data.get("steam_playtime_minutes")
+        if type(minutes) is not int or minutes < 0:
+            data["steam_playtime_minutes"] = None
 
         data.pop("warnings", None)  # 古いファイルにないフィールドは無視
 
