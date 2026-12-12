@@ -90,7 +90,7 @@ from .numfmt import fmt
 from .modifiers import parse_modifiers
 from .snapshot import BASE_DIR, RESOURCES_DIR
 from .accsaber_reloaded import is_pending_difficulty as _is_rl_pending_difficulty
-from . import mtran
+from . import tinyhonyakurouter_client, mtran, ollama
 from .playlist import map_memo
 from .playlist import installed_maps
 from .playlist.batch_config import (
@@ -3767,11 +3767,11 @@ class PlaylistWindow(QMainWindow):
         _preview_title_row.addWidget(self._preview_title_label, 1)
 
         self._mtran_settings = mtran.load_mtran_settings()
-        self._mtran_toggle = _ToggleSwitch("MTran")
+        self._mtran_toggle = _ToggleSwitch("Ollama" if self._mtran_settings.backend == "Ollama" else "MTran")
         self._mtran_toggle.setChecked(self._mtran_settings.enabled)
         # MTranServer が使えるか（None = まだ分からない）。接続できないと分かったら ToolTip を導入の案内にする
         self._mtran_available: Optional[bool] = None
-        set_tooltip(self._mtran_toggle, *mtran.toggle_tooltip(None))
+        self._update_translation_toggle()
         self._mtran_toggle.toggled.connect(self._on_mtran_toggled)
         _preview_title_row.addWidget(self._mtran_toggle, 0)
 
@@ -3866,7 +3866,7 @@ class PlaylistWindow(QMainWindow):
         self._btn_mtran_retry = QPushButton()
         set_text(self._btn_mtran_retry, "Retry", "再試行")
         set_tooltip(self._btn_mtran_retry, "Retry translation", "翻訳をやり直します")
-        self._btn_mtran_retry.clicked.connect(self._retry_mtran_preview)
+        self._btn_mtran_retry.clicked.connect(self._retry_translation_clicked)
         self._btn_mtran_settings = QPushButton()
         set_text(self._btn_mtran_settings, "Settings", "設定")
         set_tooltip(self._btn_mtran_settings, "Open translation settings", "翻訳の設定を開きます")
@@ -4195,6 +4195,11 @@ class PlaylistWindow(QMainWindow):
         self._preview_signals.replay_links_resolved.connect(self._on_preview_replay_links_resolved)
         self._mtran_network = QNetworkAccessManager(self)
         self._mtran_network.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self._local_engine_job = None
+        self._local_engine_preview = False
+        # 「再試行」を押した譜面説明の依頼（キー）。その 1 回だけ、キャンセル後でも TinyHonyakuRouter にダウンロードを聞き直させる
+        self._mtran_ask_download_key = None
+        self._local_engine_consent = None
         self._mtran_reply: Optional[QNetworkReply] = None
         self._mtran_dialog: Optional[QDialog] = None
         # 譜面説明の自動翻訳：表示中の説明と設定の組を key にして、別の譜面の訳文を表示しない
@@ -5895,8 +5900,8 @@ class PlaylistWindow(QMainWindow):
             menu.addSeparator()
             action = menu.addAction("Translate with Google")
             action.triggered.connect(lambda _checked=False, text=selected_text: self._translate_preview_text(text))
-            action = menu.addAction("Translate with MTranServer")
-            action.setEnabled(self._mtran_settings.enabled and self._mtran_reply is None)
+            action = menu.addAction(f"Translate with {self._mtran_settings.backend}")
+            action.setEnabled(self._mtran_settings.enabled and self._mtran_reply is None and self._local_engine_job is None)
             mtran_text = selected_text.replace("\u2028", "\n")
             action.triggered.connect(
                 lambda _checked=False, text=mtran_text: self._translate_preview_text_with_mtran(text)
@@ -5932,12 +5937,23 @@ class PlaylistWindow(QMainWindow):
         timeout.start(_MTRAN_TIMEOUT_MS)
         return reply
 
+    def _update_translation_toggle(self) -> None:
+        if self._mtran_settings.backend == "Ollama":
+            self._mtran_toggle.setText("Ollama")
+            set_tooltip(self._mtran_toggle, "Translate with local Ollama", "ローカル Ollama で翻訳します")
+        elif self._mtran_settings.backend == mtran.TINYHONYAKUROUTER_BACKEND:
+            self._mtran_toggle.setText("THR")
+            set_tooltip(self._mtran_toggle, "Translate with TinyHonyakuRouter", "TinyHonyakuRouter で翻訳します")
+        else:
+            self._mtran_toggle.setText("MTran")
+            set_tooltip(self._mtran_toggle, *mtran.toggle_tooltip(self._mtran_available))
+
     def _set_mtran_available(self, available: Optional[bool]) -> None:
         """MTranServer が使えるかを覚え、トグルの ToolTip を合わせる。分からない（None）ときは前の状態のまま。"""
         if available is None or available == self._mtran_available:
             return
         self._mtran_available = available
-        set_tooltip(self._mtran_toggle, *mtran.toggle_tooltip(available))
+        self._update_translation_toggle()
 
     def _note_mtran_reply(self, reply: QNetworkReply) -> None:
         """翻訳の応答で使えるかを決める。送り済みの接続確認の結果より新しいので、そちらは捨てる。"""
@@ -5961,6 +5977,8 @@ class PlaylistWindow(QMainWindow):
         self._mtran_probe_reply = None
         if previous is not None:
             previous.abort()
+        if self._mtran_settings.backend != "MTranServer":
+            return
         request = QNetworkRequest(QUrl(f"{self._mtran_settings.url}/languages"))
         request.setAttribute(
             QNetworkRequest.Attribute.RedirectPolicyAttribute,
@@ -6007,9 +6025,103 @@ class PlaylistWindow(QMainWindow):
             failed=error != QNetworkReply.NetworkError.NoError,
         )
 
+    def _translate_with_local_engine(self, text, *, preview):
+        settings = self._mtran_settings
+        tinyhonyakurouter = settings.backend == mtran.TINYHONYAKUROUTER_BACKEND
+        title = "TinyHonyakuRouter" if tinyhonyakurouter else "Ollama"
+        if self._local_engine_job is not None:
+            if preview:
+                # The active job calls _show_preview_description on completion.
+                # Let it start the current selection without a retry click.
+                self._mtran_preview_key = None
+                self._set_mtran_status(ui_text(
+                    "Waiting for the current translation…", "実行中の翻訳処理を待っています…"))
+            return
+        key = self._mtran_preview_key if preview else None
+
+        def consent(details=None):
+            box = QMessageBox(self)
+            box.setWindowTitle(title)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(details or ui_text(
+                f"Download {ollama.MODEL}?\nSource: {ollama.SOURCE}\nEstimated size: about 3.3 GB",
+                f"{ollama.MODEL} をダウンロードしますか？\n取得元: {ollama.SOURCE}\n見込み容量: 約 3.3 GB"))
+            download = box.addButton(ui_text("Download", "ダウンロード"), QMessageBox.ButtonRole.AcceptRole)
+            cancel = box.addButton(ui_text("Cancel", "キャンセル"), QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(cancel)
+            box.setEscapeButton(cancel)
+            self._local_engine_consent = box
+            box.exec()
+            self._local_engine_consent = None
+            accepted = box.clickedButton() is download
+            box.deleteLater()
+            return accepted
+
+        def progress(message):
+            if self._local_engine_job is job and (not preview or key == self._mtran_preview_key):
+                self._set_mtran_status(message)
+
+        def complete(translation, message):
+            if self._local_engine_job is not job:
+                return  # Settings changed or the request was cancelled.
+            self._local_engine_job = None
+            if preview and key != self._mtran_preview_key:
+                self._show_preview_description()
+                return
+            if preview:
+                self._mtran_preview_key = None
+                if tinyhonyakurouter:
+                    # Keep only the displayed result. The next request must resolve
+                    # TinyHonyakuRouter's current default, including after a previous failure.
+                    if translation:
+                        self._preview_meta_text.setHtml(_preview_text_to_html(translation))
+                    self._set_mtran_status(message, failed=not translation)
+                    return
+                if translation:
+                    self._mtran_translations[key] = translation
+                else:
+                    self._mtran_preview_error = (key, message)
+                self._show_preview_description()
+            else:
+                self._show_preview_description()
+                if translation:
+                    self._show_mtran_translation(title, translation)
+                elif tinyhonyakurouter and (message == tinyhonyakurouter_client.NOT_RUNNING or message.startswith("TinyHonyakuRouter: No available engine")):
+                    box = QMessageBox(QMessageBox.Icon.Information, title, message, parent=self)
+                    needs_model = message != tinyhonyakurouter_client.NOT_RUNNING
+                    labels = ("Prepare TinyHonyakuRouter model", "TinyHonyakuRouter のモデルを準備") if needs_model else tinyhonyakurouter_client.setup_label()
+                    action = box.addButton(ui_text(*labels), QMessageBox.ButtonRole.AcceptRole)
+                    box.addButton(QMessageBox.StandardButton.Cancel)
+                    box.exec()
+                    if box.clickedButton() is action:
+                        tinyhonyakurouter_client.setup(self, self._btn_mtran_retry,
+                            lambda: self._translate_preview_text_with_mtran(text), settings.target if needs_model else None)
+                elif message != "Model download cancelled.":
+                    QMessageBox.warning(self, title, message)
+
+        self._local_engine_preview = preview
+        # 「再試行」で始めた譜面説明の依頼だけ（選び直し・一覧の更新・右クリックの翻訳では付けない）。1 回使ったら戻す
+        ask_download = preview and key is not None and key == self._mtran_ask_download_key
+        if preview:
+            self._mtran_ask_download_key = None
+        if tinyhonyakurouter:
+            job = tinyhonyakurouter_client.Translation(
+                self._mtran_network, text, settings.target, progress, complete,
+                settings.tinyhonyakurouter_source, ask_download=ask_download)
+        else:
+            job = ollama.Translation(
+                self._mtran_network, settings.ollama_url,
+                ollama.prompt(text, settings.ollama_source, settings.target),
+                consent, progress, complete)
+        self._local_engine_job = job
+        job.start()
+
     def _translate_preview_text_with_mtran(self, text: str) -> None:
         """選択したプレビュー本文を MTranServer で翻訳し、別ウィンドウに表示する。"""
         if not self._mtran_settings.enabled or self._mtran_reply is not None or not text.strip():
+            return
+        if self._mtran_settings.backend != "MTranServer":
+            self._translate_with_local_engine(text, preview=False)
             return
         reply = self._post_mtran(text)
         self._mtran_reply = reply
@@ -6032,6 +6144,12 @@ class PlaylistWindow(QMainWindow):
     def _abort_mtran_preview(self) -> None:
         """譜面説明の翻訳待ちをやめる。届いた応答は捨てる。"""
         self._mtran_preview_timer.stop()
+        self._mtran_ask_download_key = None  # 「再試行」の印は、その依頼をやめたら捨てる（次の自動の依頼に付けない）
+        if self._local_engine_job is not None and self._local_engine_preview and not self._local_engine_job.pulling:
+            job, self._local_engine_job = self._local_engine_job, None
+            job.cancel()
+            if self._local_engine_consent is not None:
+                self._local_engine_consent.reject()
         reply = self._mtran_preview_reply
         self._mtran_preview_reply = None
         self._mtran_preview_key = None
@@ -6041,6 +6159,11 @@ class PlaylistWindow(QMainWindow):
     def _abort_mtran_requests(self) -> None:
         """譜面説明と選択した文の両方の翻訳待ちをやめる。"""
         self._abort_mtran_preview()
+        if self._local_engine_job is not None:
+            job, self._local_engine_job = self._local_engine_job, None
+            job.cancel()
+            if self._local_engine_consent is not None:
+                self._local_engine_consent.reject()
         reply = self._mtran_reply
         self._mtran_reply = None
         if reply is not None:
@@ -6048,6 +6171,17 @@ class PlaylistWindow(QMainWindow):
 
     def _set_mtran_status(self, text: str, *, failed: bool = False) -> None:
         """譜面説明の下に翻訳の状態を表示する。失敗時は再実行と設定のボタンを出す。"""
+        self._tinyhonyakurouter_offline = self._mtran_settings.backend == mtran.TINYHONYAKUROUTER_BACKEND and text == tinyhonyakurouter_client.NOT_RUNNING
+        self._tinyhonyakurouter_missing_model = self._mtran_settings.backend == mtran.TINYHONYAKUROUTER_BACKEND and text.startswith("TinyHonyakuRouter: No available engine")
+        # ボタンは譜面説明の欄の幅に収まる短い表記にする（THR は TinyHonyakuRouter の略。正式名は上の状態の文とツールチップに出す）
+        labels, tips = ("Retry", "再試行"), ("Retry translation", "翻訳をやり直します")
+        if self._tinyhonyakurouter_offline:
+            tips = tinyhonyakurouter_client.setup_label()
+            labels = ("Start THR", "THRを起動") if tips[0].startswith("Start") else ("Install THR", "自動翻訳(THR)を導入")
+        if self._tinyhonyakurouter_missing_model:
+            labels, tips = ("Prepare THR model", "THRのモデルを準備"), ("Prepare TinyHonyakuRouter model", "TinyHonyakuRouter のモデルを準備")
+        set_text(self._btn_mtran_retry, *labels)
+        set_tooltip(self._btn_mtran_retry, *tips)
         self._mtran_status_label.setText(text)
         self._mtran_status_label.setVisible(bool(text))
         self._mtran_status_buttons.setVisible(failed)
@@ -6061,7 +6195,11 @@ class PlaylistWindow(QMainWindow):
             self._preview_meta_text.setHtml(_preview_text_to_html(source))
             return
         key = (source, *self._mtran_settings.key)
-        translation = self._mtran_translations.get(key)
+        translation = None
+        if self._mtran_settings.backend == mtran.TINYHONYAKUROUTER_BACKEND:
+            key += (self._preview_selection_token,)
+        else:
+            translation = self._mtran_translations.get(key)
         self._preview_meta_text.setHtml(_preview_text_to_html(translation or source))
         if key == self._mtran_preview_key:
             return  # 同じ説明を翻訳している途中
@@ -6084,6 +6222,9 @@ class PlaylistWindow(QMainWindow):
         """表示中の譜面説明の翻訳を要求する。"""
         if self._mtran_preview_key is None:
             return
+        if self._mtran_settings.backend != "MTranServer":
+            self._translate_with_local_engine(self._mtran_preview_key[0], preview=True)
+            return
         reply = self._post_mtran(self._mtran_preview_key[0])
         self._mtran_preview_reply = reply
         reply.finished.connect(self._on_mtran_preview_finished)
@@ -6104,6 +6245,18 @@ class PlaylistWindow(QMainWindow):
             self._mtran_preview_error = (key, message)
         self._show_preview_description()
 
+    def _retry_translation_clicked(self):
+        if self._tinyhonyakurouter_offline or self._tinyhonyakurouter_missing_model:
+            tinyhonyakurouter_client.setup(self, self._btn_mtran_retry, self._retry_mtran_preview,
+                                 self._mtran_settings.target if self._tinyhonyakurouter_missing_model else None)
+        else:
+            self._mtran_ask_download_key = None
+            self._retry_mtran_preview()
+            # この再試行で始まる依頼（キー）だけに印を付ける。譜面を選び直すとキーが変わるので付かない。
+            # 翻訳中で新しい依頼を始めなかったときは付けない
+            if self._mtran_preview_timer.isActive():
+                self._mtran_ask_download_key = self._mtran_preview_key
+
     def _retry_mtran_preview(self) -> None:
         self._mtran_preview_error = (None, "")
         self._show_preview_description()
@@ -6121,11 +6274,13 @@ class PlaylistWindow(QMainWindow):
         """Settings で変えた翻訳の設定を、表示中の譜面説明に反映する。"""
         enabled = self._mtran_toggle.isChecked()
         previous = self._mtran_settings.key
+        previous_backend = self._mtran_settings.backend
         self._mtran_settings = replace(mtran.load_mtran_settings(), enabled=enabled)
+        self._update_translation_toggle()
         if self._mtran_settings.key != previous:
             self._abort_mtran_requests()
             self._retry_mtran_preview()
-        if self._mtran_settings.url != previous[1]:
+        if self._mtran_settings.url != previous[1] or self._mtran_settings.backend != previous_backend:
             # 接続先を変えたら確かめ直す。結果が出るまでは前の ToolTip のまま
             self._probe_mtran()
 
@@ -9212,7 +9367,7 @@ class PlaylistWindow(QMainWindow):
                     and QApplication.activeWindow() is self
                     and QApplication.activeModalWidget() is None
                     and QApplication.activePopupWidget() is None
-                    and not isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QAbstractSpinBox))
+                    and not self._is_text_input_focus(focus)
                     and self._open_selected_memo()
                 ):
                     return True
@@ -9220,9 +9375,20 @@ class PlaylistWindow(QMainWindow):
             # Maps 一覧表示中は Enter でダウンロード、Delete で削除する。
             # 一覧テーブルは NoFocus なのでフォーカス位置では判定できず、
             # 代わりに「入力系ウィジェットにフォーカスが無いこと」を条件にする。
+            # 右上のプレビュー欄（説明文・リンクボタン・翻訳スイッチ）は Enter / Delete を
+            # 使わないので、そこにフォーカスがあっても一覧の操作として扱う。
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Delete):
-                if self._table is self._maps_table and not isinstance(
-                    focus, (QLineEdit, QComboBox, QAbstractSpinBox, QAbstractItemView, QAbstractButton)
+                in_preview = focus is not None and self._preview_pane.isAncestorOf(focus)
+                if (
+                    self._table is self._maps_table
+                    # 右クリックメニュー・ダイアログを開いている間はそちらに渡す
+                    and QApplication.activeWindow() is self
+                    and QApplication.activeModalWidget() is None
+                    and QApplication.activePopupWidget() is None
+                    and not self._is_text_input_focus(focus)
+                    and not self._is_link_selected(focus, key)
+                    and not isinstance(focus, QAbstractItemView)
+                    and (in_preview or not isinstance(focus, QAbstractButton))
                 ):
                     # キー操作は連打されるので結果ダイアログは出さない。
                     if key == Qt.Key.Key_Delete:
@@ -9241,6 +9407,23 @@ class PlaylistWindow(QMainWindow):
             if self._handle_navigation_key(key):
                 return True
         return super().eventFilter(obj, event)
+
+    @staticmethod
+    def _is_text_input_focus(focus) -> bool:
+        """文字の入力・選択に使うウィジェットか。読み取り専用の説明文（QTextBrowser など）は含めない。"""
+        if isinstance(focus, (QLineEdit, QComboBox, QAbstractSpinBox)):
+            return True
+        if isinstance(focus, (QTextEdit, QPlainTextEdit)):
+            return not focus.isReadOnly()
+        return False
+
+    @staticmethod
+    def _is_link_selected(focus, key) -> bool:
+        """説明文で Tab によりリンクを選んでいる時の Enter はリンクを開く操作として残す。"""
+        if not isinstance(focus, QTextBrowser) or key == Qt.Key.Key_Delete:
+            return False
+        cursor = focus.textCursor()
+        return cursor.hasSelection() and cursor.charFormat().isAnchor()
 
     def _open_selected_memo(self) -> bool:
         """表示中の一覧で選択した譜面のメモを開く。"""

@@ -7,7 +7,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from PySide6.QtCore import QLocale, QUrl, Qt
+from PySide6.QtCore import QLocale, QProcess, QUrl, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -77,6 +77,7 @@ def test_normalize_url(url, expected):
 
 def test_settings_default_and_token_is_not_in_repr(settings):
     assert mtran.load_mtran_settings() == mtran.MTranSettings()
+    assert mtran.load_mtran_settings().backend == "TinyHonyakuRouter"
     assert not mtran.MTranSettings().enabled
     mtran.save_mtran_enabled(True)
     mtran.save_mtran_connection("de", "localhost:1", "dummy-token")
@@ -115,7 +116,7 @@ def server():
     srv.daemon_threads = True
     srv.requests, srv.reply, srv.token, srv.hold, srv.release = [], None, "", set(), threading.Event()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    settings_store.save_settings({"mtran_url": f"http://127.0.0.1:{srv.server_port}"})
+    settings_store.save_settings({"translation_backend": "MTranServer", "mtran_url": f"http://127.0.0.1:{srv.server_port}"})
     yield srv
     srv.release.set()
     srv.shutdown()
@@ -231,6 +232,11 @@ def test_target_and_token_are_sent_and_settings_are_applied(server, make):
     mtran.save_mtran_connection("", w._mtran_settings.url, "dummy-token")
     w.reload_mtran_settings()
     until(lambda: text(w) == "[ja] Hello")
+    assert server.requests[-1][1]["from"] == "auto"
+    # 翻訳元を選ぶと、その言語で依頼し直す
+    settings_store.save_settings({"mtran_source": "de"})
+    w.reload_mtran_settings()
+    until(lambda: server.requests[-1][1]["from"] == "de")
 
 
 @pytest.mark.parametrize("reply, message", [
@@ -294,7 +300,7 @@ def test_tooltip_language_save_does_not_retry_translation(server, make, monkeypa
 
 def test_connection_failure_then_retry_after_settings_change(server, make):
     good = mtran.load_mtran_settings().url
-    settings_store.save_settings({"mtran_enabled": True, "mtran_url": "http://127.0.0.1:1"})
+    settings_store.save_settings({"translation_backend": "MTranServer", "mtran_enabled": True, "mtran_url": "http://127.0.0.1:1"})
     w = make("Hello")
     w._table.selectRow(0)
     until(lambda: "Could not connect" in status(w), 10)
@@ -407,7 +413,10 @@ def test_settings_dialog(settings, monkeypatch):
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warnings.append(a[2]))
     dlg = player_app.SettingsDialog()
-    assert dlg._mtran_source_combo.currentData() == "auto" and dlg._mtran_source_combo.count() == 1
+    assert dlg._translation_backend.currentText() == "TinyHonyakuRouter"
+    dlg._translation_backend.setCurrentText("MTranServer")
+    assert dlg._mtran_source_combo.currentData() == "auto"
+    assert dlg._mtran_source_combo.count() == 1 + len(mtran.LANGUAGES)
     assert dlg._mtran_target_combo.currentText() == "Default (System: Japanese)"
     dlg._mtran_target_combo.setCurrentIndex(dlg._mtran_target_combo.findData("ko"))
     dlg._mtran_token_edit.setText("dummy-token")
@@ -423,6 +432,102 @@ def test_settings_dialog(settings, monkeypatch):
     again._mtran_target_combo.setCurrentIndex(0)
     again.reject()
     assert mtran.load_mtran_settings().target == "ko"
+
+    dialog = player_app.SettingsDialog()
+    assert dialog._translation_backend.currentText() == "MTranServer"
+    dialog._translation_backend.setCurrentText("Ollama")
+    dialog._ollama_url.setText("http://ollama.com")
+    dialog.accept()
+    assert mtran.load_mtran_settings().backend == "MTranServer"
+    dialog._ollama_url.setText("http://localhost:11434")
+    dialog._ollama_source.setCurrentIndex(dialog._ollama_source.findData("fr"))
+    dialog.accept()
+    reopened = player_app.SettingsDialog()
+    assert reopened._translation_backend.currentText() == "Ollama"
+    assert reopened._ollama_url.text() == "http://127.0.0.1:11434"
+    assert reopened._ollama_source.currentData() == "fr"
+    assert reopened._mtran_url_edit.text() == "http://localhost:9000"
+    assert reopened._mtran_token_edit.text() == "dummy-token"
+
+    settings_store.save_settings({"translation_backend": mtran.LEGACY_MANAGED_BACKEND})
+    legacy = player_app.SettingsDialog()
+    choices = [legacy._translation_backend.itemText(i) for i in range(legacy._translation_backend.count())]
+    assert choices == [mtran.TINYHONYAKUROUTER_BACKEND, "MTranServer", "Ollama"]
+    assert legacy._translation_backend.currentText() == mtran.TINYHONYAKUROUTER_BACKEND
+    assert legacy._mtran_url_edit.isHidden()
+    assert settings_store.load_settings()["translation_backend"] == mtran.TINYHONYAKUROUTER_BACKEND
+    assert mtran.load_mtran_settings().url == "http://localhost:9000"
+    assert mtran.load_mtran_settings().token == "dummy-token"
+    assert mtran.load_mtran_settings().ollama_source == "fr"
+    legacy._translation_backend.setCurrentText("MTranServer")
+    assert not legacy._mtran_url_edit.isHidden()
+    assert legacy._mtran_token_edit.text() == "dummy-token"
+
+
+def test_settings_dialog_source_language(settings, monkeypatch):
+    """翻訳元はエンジンが受け付ける言語だけを並べ、OK で保存する。キャンセルでは保存しない。"""
+    QApplication.instance() or QApplication([])
+    monkeypatch.setattr(player_app, "_find_beatsaber_dir_candidates", lambda: [])
+    monkeypatch.setattr(player_app, "_set_theme_mode", lambda *a, **kw: None)
+    dlg = player_app.SettingsDialog()
+    combo = dlg._mtran_source_combo
+    assert dlg._translation_backend.currentText() == mtran.TINYHONYAKUROUTER_BACKEND
+    assert [combo.itemData(i) for i in range(combo.count())] == ["auto", "en", "ja", "zh-Hans", "zh-Hant"]
+    combo.setCurrentIndex(combo.findData("ja"))
+    dlg.reject()
+    assert mtran.load_mtran_settings().source == "auto"
+
+    dlg = player_app.SettingsDialog()
+    combo = dlg._mtran_source_combo
+    combo.setCurrentIndex(combo.findData("en"))
+    dlg.accept()
+    assert mtran.load_mtran_settings().source == "en"
+
+    # MTranServer で fr を選んでから TinyHonyakuRouter に戻すと「自動」を表示し、fr は残す
+    dlg = player_app.SettingsDialog()
+    combo = dlg._mtran_source_combo
+    assert combo.currentData() == "en"
+    dlg._translation_backend.setCurrentText("MTranServer")
+    assert combo.currentData() == "en" and combo.count() == 1 + len(mtran.LANGUAGES)
+    combo.setCurrentIndex(combo.findData("fr"))
+    dlg._translation_backend.setCurrentText(mtran.TINYHONYAKUROUTER_BACKEND)
+    assert combo.currentData() == "auto"
+    dlg.accept()
+    loaded = mtran.load_mtran_settings()
+    assert loaded.source == "fr" and loaded.tinyhonyakurouter_source == "auto"
+    dlg = player_app.SettingsDialog()
+    dlg._translation_backend.setCurrentText("MTranServer")
+    assert dlg._mtran_source_combo.currentData() == "fr"
+    # 表示の言語を切り替えても選んだ翻訳元は残り、先頭の「自動」だけ訳す
+    language = dlg._tooltip_language_combo
+    language.setCurrentIndex(language.findData("en" if dlg._language == "ja" else "ja"))
+    assert dlg._mtran_source_combo.currentData() == "fr"
+    assert dlg._mtran_source_combo.itemText(0) == ("Auto" if dlg._language == "en" else "自動")
+    # Ollama では自分の翻訳元の欄を使い、この欄は隠す
+    dlg._translation_backend.setCurrentText("Ollama")
+    assert dlg._mtran_source_combo.isHidden() and not dlg._ollama_source.isHidden()
+    dlg._translation_backend.setCurrentText("MTranServer")
+    assert not dlg._mtran_source_combo.isHidden() and dlg._ollama_source.isHidden()
+    # 接続確認の応答では作り直さない（開いている一覧を閉じない）
+    count = dlg._mtran_source_combo.count()
+    dlg._mtran_source_combo.insertItem(1, "marker", "marker")
+    dlg._set_tinyhonyakurouter_ready(True)
+    assert dlg._mtran_source_combo.count() == count + 1
+    dlg.reject()
+
+
+@pytest.mark.parametrize("stored, target, mtran_source, thr_source", [
+    (None, "ja", "auto", "auto"), ("ja", "ja", "ja", "ja"), ("zh-Hant", "ja", "zh-Hant", "zh"),
+    ("zh-Hans", "en", "zh-Hans", "auto"),  # TinyHonyakuRouter は中国語を英語に訳せない
+    ("fr", "ja", "fr", "auto"), ("xx", "ja", "auto", "auto"),
+])
+def test_source_setting(settings, stored, target, mtran_source, thr_source):
+    settings_store.save_settings({"mtran_target": target})
+    if stored is not None:
+        settings_store.save_settings({"mtran_source": stored})
+    loaded = mtran.load_mtran_settings()
+    assert loaded.source == mtran_source and loaded.tinyhonyakurouter_source == thr_source
+    assert json.loads(loaded.payload("Hi"))["from"] == mtran_source
 
 
 def test_settings_ok_keeps_table_unless_theme_or_folder_changes(settings, monkeypatch):
@@ -480,7 +585,7 @@ def ja_after():
 
 def test_not_installed_shows_install_hint_in_both_languages(server, make, ja_after):
     good = mtran.load_mtran_settings().url
-    settings_store.save_settings({"mtran_url": "http://127.0.0.1:1"})  # 何も待ち受けていないポート
+    settings_store.save_settings({"translation_backend": "MTranServer", "mtran_url": "http://127.0.0.1:1"})  # 何も待ち受けていないポート
     w = make("Hello")
     until(lambda: w._mtran_available is False, 15)
     assert w._mtran_toggle.toolTip() == INSTALL_EN
@@ -508,7 +613,7 @@ def test_installed_keeps_normal_tooltip(server, make, ja_after):
 
 
 def test_translation_connection_failure_switches_to_hint(server, make):
-    settings_store.save_settings({"mtran_enabled": True, "mtran_url": "http://127.0.0.1:1"})
+    settings_store.save_settings({"translation_backend": "MTranServer", "mtran_enabled": True, "mtran_url": "http://127.0.0.1:1"})
     w = make("Hello")
     w._set_mtran_available(True)  # 確認の結果より先に、翻訳の失敗で切り替わることを見る
     w._mtran_probe_reply = None
@@ -524,7 +629,7 @@ def test_probe_timeout_keeps_current_tooltip(make, monkeypatch):
     sock.bind(("127.0.0.1", 0))
     sock.listen(1)  # 接続は受けるが応答しない
     try:
-        settings_store.save_settings({"mtran_url": f"http://127.0.0.1:{sock.getsockname()[1]}"})
+        settings_store.save_settings({"translation_backend": "MTranServer", "mtran_url": f"http://127.0.0.1:{sock.getsockname()[1]}"})
         w = make("Hello")
         QTest.qWait(600)
         assert w._mtran_probe_reply is None and w._mtran_available is None
@@ -561,7 +666,7 @@ def _start_server(port):
 def test_started_after_hint_is_rechecked(make, how):
     # 案内を見て MTranServer を起動したら、アプリを再起動しなくても元の説明に戻る
     port = _free_port()
-    settings_store.save_settings({"mtran_url": f"http://127.0.0.1:{port}"})
+    settings_store.save_settings({"translation_backend": "MTranServer", "mtran_url": f"http://127.0.0.1:{port}"})
     w = make()
     until(lambda: w._mtran_available is False, 15)
     srv = _start_server(port)
@@ -591,3 +696,431 @@ def test_translation_result_discards_pending_probe(server, make):
     until(lambda: text(w) == "[ja] Hello")
     assert w._mtran_available is True and w._mtran_probe_reply is None
     assert w._mtran_toggle.toolTip() == NORMAL_EN
+@pytest.fixture
+def ollama_server():
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self, data):
+            raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            self.server.calls.append((self.path, None))
+            models = [{"name": "translategemma:4b"}] if self.server.installed else []
+            if self.server.cloud:
+                models = [{"name": "translategemma:4b", "remote_host": "https://ollama.com"}]
+            self.respond({"models": models})
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.calls.append((self.path, body))
+            if self.path == "/api/pull":
+                if self.server.fail:
+                    self.respond(b'{"error":"mock pull error"}\n')
+                else:
+                    self.server.installed = True
+                    self.respond(b'{"status":"pulling","total":4,"completed":2}\n{"status":"success"}\n')
+            else:
+                self.respond({"message": {"content": "Translated"}})
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.calls, server.installed, server.fail = [], False, False
+        server.cloud = False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield server
+        server.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["installed", "cancel", "download", "failure", "offline", "shared", "cloud"])
+def test_ollama_preview(make, ollama_server, mode, monkeypatch):
+    from PySide6.QtCore import QTimer
+
+    server = ollama_server
+    port = server.server_port
+    reservation = None
+    if mode == "offline":
+        import socket
+        reservation = socket.socket()
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    server.installed = mode == "installed"
+    server.fail = mode == "failure"
+    server.cloud = mode == "cloud"
+    settings_store.save_settings({
+        "translation_backend": "Ollama",
+        "mtran_enabled": True,
+        "ollama_url": f"http://127.0.0.1:{port}",
+    })
+    window = make("Hello")
+    decisions = []
+    original_exec = QMessageBox.exec
+
+    def answer(box):
+        assert text(window) == "Hello"
+        assert "3.3 GB" in box.text() and "ollama.com/library/translategemma:4b" in box.text()
+        decisions.append([path for path, _ in server.calls])
+        if mode == "shared":
+            server.installed = True
+        role = QMessageBox.ButtonRole.RejectRole if mode == "cancel" else QMessageBox.ButtonRole.AcceptRole
+        button = next(b for b in box.buttons() if box.buttonRole(b) == role)
+        QTimer.singleShot(0, button.click)
+        return original_exec(box)
+
+    monkeypatch.setattr(QMessageBox, "exec", answer)
+    try:
+        window._table.selectRow(0)
+        if mode in {"installed", "download", "shared"}:
+            until(lambda: text(window) == "Translated")
+            path, chat = server.calls[-1]
+            assert path == "/api/chat"
+            assert chat["model"] == "translategemma:4b" and chat["stream"] is False
+            content = chat["messages"][0]["content"]
+            assert "English (en) to Japanese (ja)" in content and content.endswith("\n\n\nHello")
+        else:
+            until(window._mtran_status_buttons.isVisible)
+            assert text(window) == "Hello"
+        paths = [path for path, _ in server.calls]
+        assert paths == {
+            "installed": ["/api/tags", "/api/chat"],
+            "cancel": ["/api/tags"],
+            "download": ["/api/tags", "/api/tags", "/api/pull", "/api/tags", "/api/chat"],
+            "shared": ["/api/tags", "/api/tags", "/api/chat"],
+            "failure": ["/api/tags", "/api/tags", "/api/pull"],
+            "offline": [],
+            "cloud": ["/api/tags"],
+        }[mode]
+        if mode in {"cancel", "download", "failure", "shared"}:
+            assert decisions == [["/api/tags"]]
+        if mode == "offline":
+            assert "ollama serve" in status(window)
+        if mode == "failure":
+            assert "mock pull error" in status(window)
+            server.fail = False
+            window._btn_mtran_retry.click()
+            until(lambda: text(window) == "Translated")
+            assert [path for path, _ in server.calls].count("/api/pull") == 2
+    finally:
+        if reservation is not None:
+            reservation.close()
+
+
+@pytest.mark.parametrize("url", [
+    "https://ollama.com", "http://localhost.example.com:11434",
+    "http://127.0.0.1@ollama.com", "http://127.0.0.1/api",
+])
+def test_ollama_rejects_non_loopback_or_non_base_url(url):
+    from mybeatsaberstats import ollama
+
+    assert not ollama.normalize_url(url)
+
+
+@pytest.mark.parametrize("fail_before_settings_change", [True, False])
+def test_ollama_settings_change_retries_and_ignores_obsolete_job(make, monkeypatch, fail_before_settings_change):
+    jobs = []
+
+    class Job:
+        def __init__(self, network, url, content, consent, progress, complete):
+            self.url, self.content = url, content
+            self.progress, self.complete = progress, complete
+            self.pulling = False
+            self.cancelled = False
+
+        def start(self):
+            jobs.append(self)
+
+        def cancel(self):
+            self.cancelled = True
+
+    monkeypatch.setattr(pv.ollama, "Translation", Job)
+    original_url, new_url = "http://127.0.0.1:11434", "http://127.0.0.1:11435"
+    settings_store.save_settings({"translation_backend": "Ollama", "mtran_enabled": True,
+                                  "ollama_url": original_url})
+    window = make("Hello")
+    window._table.selectRow(0)
+    until(lambda: len(jobs) == 1)
+    assert jobs[0].url == original_url
+    if fail_before_settings_change:
+        jobs[0].complete("", "Old connection failed")
+        assert window._mtran_status_buttons.isVisible()
+
+    settings_store.save_settings({"ollama_url": new_url, "ollama_source": "fr"})
+    window.reload_mtran_settings()
+    until(lambda: len(jobs) == 2)
+    assert jobs[1].url == new_url and "French (fr)" in jobs[1].content
+    if not fail_before_settings_change:
+        assert jobs[0].cancelled
+        jobs[0].progress("Old progress")
+        jobs[0].complete("", "Old connection failed")
+
+    assert window._local_engine_job is jobs[1]
+    assert "Old" not in status(window) and not window._mtran_status_buttons.isVisible()
+    jobs[1].complete("New translation", "")
+    assert text(window) == "New translation"
+
+
+def test_ollama_approved_pull_only_blocks_same_endpoint(make, monkeypatch):
+    window = make()
+    pulls, errors = [], []
+    monkeypatch.setattr(pv.ollama.Translation, "_request",
+                        lambda job, path, handle, payload=None: pulls.append((job.url, path)))
+
+    def approved_job(port):
+        job = pv.ollama.Translation(window._mtran_network, f"http://127.0.0.1:{port}", "Hello",
+                                   lambda: True, lambda _: None, lambda _, message: errors.append(message))
+        job.approved = True
+        return job
+
+    old, duplicate, new = (approved_job(port) for port in (11434, 11434, 11435))
+    try:
+        old._listed(b'{"models": []}')
+        old.cancel()
+        duplicate._listed(b'{"models": []}')
+        new._listed(b'{"models": []}')
+        old._finish("", "Old download failed")
+        assert pulls == [(old.url, "/api/pull"), (new.url, "/api/pull")]
+        assert len(errors) == 1 and "already downloading" in errors[0]
+        assert new.active_pulls[new.pull_key] is new
+    finally:
+        old._release_pull()
+        new._release_pull()
+
+
+def test_legacy_managed_setting_moves_to_tinyhonyakurouter_without_launching_anything(server, make, monkeypatch):
+    launched = []
+    monkeypatch.setattr(QProcess, "startDetached", lambda *a, **k: launched.append(a) or True, raising=False)
+    monkeypatch.setattr(QProcess, "start", lambda *a, **k: launched.append(a), raising=False)
+    settings_store.save_settings({"mtran_enabled": True, "translation_backend": mtran.LEGACY_MANAGED_BACKEND})
+    assert mtran.load_mtran_settings().backend == mtran.TINYHONYAKUROUTER_BACKEND
+    assert settings_store.load_settings()["translation_backend"] == mtran.TINYHONYAKUROUTER_BACKEND
+    assert launched == []
+    assert not server.requests
+
+
+@pytest.fixture
+def tinyhonyakurouter_server():
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.calls.append((self.path, body))
+            self.server.asks.append(self.headers.get("X-TinyHonyakuRouter-Ask-Download"))
+            status, data = self.server.reply
+            if self.server.hold_first and len(self.server.calls) == 1:
+                self.server.release.wait(10)
+            raw = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except OSError:
+                pass  # The client can leave this selection before the response arrives.
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.calls = []
+        server.asks = []
+        server.hold_first, server.release = False, threading.Event()
+        server.reply = (200, {"translation": " 訳文 ", "engine": "ollama", "model": "m", "source": "en"})
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield server
+        server.release.set()
+        server.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["ok", "error", "offline"])
+def test_tinyhonyakurouter_preview(make, tinyhonyakurouter_server, mode, monkeypatch):
+    from mybeatsaberstats import tinyhonyakurouter_client
+
+    port = tinyhonyakurouter_server.server_port
+    if mode == "offline":
+        import socket
+        reservation = socket.socket()
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    if mode == "error":
+        tinyhonyakurouter_server.reply = (409, {"error": "No available engine for en to ja"})
+    monkeypatch.setattr(tinyhonyakurouter_client, "URL", f"http://127.0.0.1:{port}")
+    settings_store.save_settings({"translation_backend": "TinyHonyakuRouter", "mtran_enabled": True})
+    window = make("Hello")
+    window._table.selectRow(0)
+    if mode == "ok":
+        until(lambda: text(window) == "訳文")
+        # エンジンは指定せず、原文の言語は TinyHonyakuRouter に判定させる
+        assert tinyhonyakurouter_server.calls == [("/translate", {"source": "auto", "target": "ja", "text": "Hello"})]
+        assert window._mtran_toggle.text() == "THR"
+    else:
+        until(window._mtran_status_buttons.isVisible)
+        assert text(window) == "Hello"
+        assert ("No available engine" if mode == "error" else "Start TinyHonyakuRouter") in status(window)
+        if mode == "error":
+            targets = []
+
+            def prepare(parent, button, resume, target):
+                targets.append(target)
+                resume()
+
+            monkeypatch.setattr(tinyhonyakurouter_client, "setup", prepare)
+            tinyhonyakurouter_server.reply = (200, {"translation": "OK"})
+            window._btn_mtran_retry.click()
+            until(lambda: text(window) == "OK")
+            assert targets == ["ja"]
+
+
+DECLINED = ("Downloading a translation model was declined in TinyHonyakuRouter. "
+            "Download one from Models in TinyHonyakuRouter to translate this text")
+
+
+def test_translation_sends_ask_download_header_only_when_asked():
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtNetwork import QNetworkRequest
+    from mybeatsaberstats import tinyhonyakurouter_client
+
+    class Reply(QObject):
+        finished = Signal()
+
+        def abort(self):
+            pass
+
+    class Network(QObject):
+        """Translation が作る依頼を受け取るだけ（送らない）。"""
+        def __init__(self):
+            super().__init__()
+            self.requests = []
+
+        def post(self, request, body):
+            self.requests.append(QNetworkRequest(request))
+            return Reply(self)
+
+    network = Network()
+    for ask in (False, True):
+        job = tinyhonyakurouter_client.Translation(network, "Hello", "ja", lambda m: None, lambda t, m: None, ask_download=ask)
+        job.start()
+    plain, asked = network.requests
+    assert not plain.hasRawHeader("X-TinyHonyakuRouter-Ask-Download")
+    assert bytes(asked.rawHeader("X-TinyHonyakuRouter-Ask-Download")) == b"1"
+    assert tinyhonyakurouter_client.ASK_DOWNLOAD_HEADER == b"X-TinyHonyakuRouter-Ask-Download"
+
+
+def test_tinyhonyakurouter_retry_asks_download_again_only_once(make, tinyhonyakurouter_server, monkeypatch):
+    """キャンセル後の 409 では、「再試行」の依頼だけが聞き直しの印を付ける。選び直し・設定の変更・右クリックの翻訳には付けない。"""
+    monkeypatch.setattr(pv.tinyhonyakurouter_client, "URL", f"http://127.0.0.1:{tinyhonyakurouter_server.server_port}")
+    settings_store.save_settings({"translation_backend": "TinyHonyakuRouter", "mtran_enabled": True})
+    tinyhonyakurouter_server.reply = (409, {"error": DECLINED})
+    window = make("Hello", "Hello")
+    window._table.selectRow(0)
+    until(window._mtran_status_buttons.isVisible)
+    assert DECLINED in status(window) and window._btn_mtran_retry.text() in ("Retry", "再試行")
+    assert tinyhonyakurouter_server.asks == [None]
+
+    window._btn_mtran_retry.click()
+    until(lambda: len(tinyhonyakurouter_server.calls) == 2)
+    until(window._mtran_status_buttons.isVisible)
+    assert tinyhonyakurouter_server.asks == [None, "1"]
+
+    # 譜面を選び直しただけ・設定を読み直しただけでは付けない
+    window._table.selectRow(1)
+    until(lambda: len(tinyhonyakurouter_server.calls) == 3)
+    until(window._mtran_status_buttons.isVisible)
+    window._table.selectRow(0)
+    until(lambda: len(tinyhonyakurouter_server.calls) == 4)
+    until(window._mtran_status_buttons.isVisible)
+    # 右クリックの翻訳（選択した文）にも付けない
+    monkeypatch.setattr(pv.QMessageBox, "warning", lambda *a, **k: None)
+    window._translate_preview_text_with_mtran("Hello")
+    # 右クリックの翻訳の後、譜面説明は自動でもう一度頼む（これにも付けない）
+    until(lambda: len(tinyhonyakurouter_server.calls) == 6)
+    until(lambda: window._local_engine_job is None and window._mtran_status_buttons.isVisible())
+    QTest.qWait(100)
+    assert tinyhonyakurouter_server.asks == [None, "1", None, None, None, None]
+
+    # もう一度「再試行」を押せば、その 1 回だけまた付く。成功の後も残らない
+    tinyhonyakurouter_server.reply = (200, {"translation": "OK"})
+    window._btn_mtran_retry.click()
+    until(lambda: text(window) == "OK")
+    window._table.selectRow(1)
+    until(lambda: len(tinyhonyakurouter_server.calls) == 8)
+    assert tinyhonyakurouter_server.asks == [None, "1", None, None, None, None, "1", None]
+
+    # 「再試行」の直後に翻訳を OFF→ON にした（依頼をやめた）ときは、ON で始まる自動の依頼に付けない
+    tinyhonyakurouter_server.reply = (409, {"error": DECLINED})
+    window._table.selectRow(0)
+    until(lambda: len(tinyhonyakurouter_server.calls) == 9)
+    until(window._mtran_status_buttons.isVisible)
+    window._btn_mtran_retry.click()
+    window._on_mtran_toggled(False)
+    window._on_mtran_toggled(True)
+    until(lambda: len(tinyhonyakurouter_server.calls) == 10)
+    assert tinyhonyakurouter_server.asks[-2:] == [None, None]
+
+
+def test_tinyhonyakurouter_preview_uses_current_default_for_same_text(make, tinyhonyakurouter_server, monkeypatch):
+    monkeypatch.setattr(pv.tinyhonyakurouter_client, "URL", f"http://127.0.0.1:{tinyhonyakurouter_server.server_port}")
+    settings_store.save_settings({"translation_backend": "TinyHonyakuRouter", "mtran_enabled": True})
+    window = make("Hello", "Hello", "Hello", "Hello")
+
+    window._table.selectRow(0)
+    until(lambda: text(window) == "訳文")
+    tinyhonyakurouter_server.reply = (200, {"translation": "次の訳文", "engine": "builtin", "model": "bergamot"})
+    window._table.selectRow(1)
+    assert text(window) == "Hello"
+    until(lambda: text(window) == "次の訳文")
+
+    tinyhonyakurouter_server.reply = (409, {"error": "No available engine for en to ja"})
+    window._table.selectRow(2)
+    until(window._mtran_status_buttons.isVisible)
+    assert text(window) == "Hello" and "No available engine" in status(window)
+
+    tinyhonyakurouter_server.reply = (200, [])
+    window._table.selectRow(3)
+    until(lambda: "HTTP 200" in status(window))
+    assert text(window) == "Hello" and window._mtran_status_buttons.isVisible()
+
+    tinyhonyakurouter_server.reply = (200, {"translation": "復旧後の訳文"})
+    window._table.selectRow(0)
+    until(lambda: text(window) == "復旧後の訳文")
+    assert tinyhonyakurouter_server.calls == [("/translate", {"source": "auto", "target": "ja", "text": "Hello"})] * 5
+
+
+def test_tinyhonyakurouter_reselect_same_text_discards_in_flight_old_default(make, tinyhonyakurouter_server, monkeypatch):
+    monkeypatch.setattr(pv.tinyhonyakurouter_client, "URL", f"http://127.0.0.1:{tinyhonyakurouter_server.server_port}")
+    settings_store.save_settings({"translation_backend": "TinyHonyakuRouter", "mtran_enabled": True})
+    tinyhonyakurouter_server.hold_first = True
+    window = make("Hello", "Hello")
+    window._table.selectRow(0)
+    until(lambda: len(tinyhonyakurouter_server.calls) == 1)
+    tinyhonyakurouter_server.reply = (200, {"translation": "新しい既定の訳文"})
+    window._table.selectRow(1)
+    until(lambda: text(window) == "新しい既定の訳文")
+    tinyhonyakurouter_server.release.set()
+    QTest.qWait(100)
+    assert len(tinyhonyakurouter_server.calls) == 2 and text(window) == "新しい既定の訳文"
+
+
+def test_tinyhonyakurouter_sends_selected_source(make, tinyhonyakurouter_server, monkeypatch):
+    monkeypatch.setattr(pv.tinyhonyakurouter_client, "URL", f"http://127.0.0.1:{tinyhonyakurouter_server.server_port}")
+    settings_store.save_settings({"translation_backend": "TinyHonyakuRouter", "mtran_enabled": True, "mtran_source": "en"})
+    window = make("Original song by 楽音")
+    window._table.selectRow(0)
+    until(lambda: text(window) == "訳文")
+    assert tinyhonyakurouter_server.calls == [
+        ("/translate", {"source": "en", "target": "ja", "text": "Original song by 楽音"})]
+    # 翻訳元を変えたら、同じ文でも依頼し直す（簡体・繁体は zh で送る）
+    settings_store.save_settings({"mtran_source": "zh-Hans"})
+    window.reload_mtran_settings()
+    until(lambda: len(tinyhonyakurouter_server.calls) == 2)
+    assert tinyhonyakurouter_server.calls[-1][1]["source"] == "zh"
+
+
+def test_existing_mtranserver_connection_is_kept_without_engine_setting(settings):
+    settings_store.save_settings({"mtran_url": "http://localhost:9000"})
+    assert mtran.load_mtran_settings().backend == "MTranServer"
+    settings_store.save_settings({"translation_backend": mtran.LEGACY_MANAGED_BACKEND})
+    assert mtran.load_mtran_settings().backend == mtran.TINYHONYAKUROUTER_BACKEND
+    assert mtran.load_mtran_settings().url == "http://localhost:9000"

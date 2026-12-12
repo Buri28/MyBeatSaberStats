@@ -97,6 +97,25 @@ def test_mtran_failure_fits_in_preview_pane(win):
     assert col.mapTo(win._preview_pane, col.rect().bottomLeft()).y() <= win._preview_pane.height()
 
 
+def test_tinyhonyakurouter_install_button_fits_in_japanese(win, monkeypatch, tmp_path):
+    from mybeatsaberstats import tooltips
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(tooltips, "_language", "ja")
+    win._mtran_settings = pv.mtran.MTranSettings(backend=pv.mtran.TINYHONYAKUROUTER_BACKEND)
+    win._on_default_layout()
+    win._set_mtran_status(pv.tinyhonyakurouter_client.NOT_RUNNING, failed=True)
+    QTest.qWait(50)
+
+    install = win._btn_mtran_retry
+    settings = win._btn_mtran_settings
+    assert install.isVisible() and settings.isVisible()
+    assert install.text() == "自動翻訳(THR)を導入"
+    assert install.width() >= install.sizeHint().width()
+    assert install.geometry().right() < settings.geometry().left()
+    assert settings.geometry().right() < win._mtran_status_buttons.width()
+
+
 def test_first_open_without_saved_state_has_no_extra_space(win):
     """保存した状態が無い初回の表示でも、譜面詳細は中身に要る高さになる。"""
     QTest.qWait(50)

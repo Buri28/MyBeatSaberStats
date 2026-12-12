@@ -734,3 +734,144 @@ def test_unsafe_characters_are_not_edited(win):
     assert "without losing" in shown[0]
     state = mm.MemoState(mm.STATUS_OK, text="😀\u00a0\r\n日本")
     assert pv._MemoEditDialog(win.memo_dir, mm.SongInfo(h(1)), state, win).can_edit_safely()
+
+def fake_app(monkeypatch, win, focus_getter, popup=None):
+    """eventFilter が見るフォーカス先・前面のウィンドウだけを差し替える（ほかの QApplication の機能はそのまま）。"""
+    real = QApplication
+    popup = popup if popup is not None else {"w": None}
+
+    class FakeApp:
+        focusWidget = staticmethod(focus_getter)
+        activeWindow = staticmethod(lambda: win)
+        activeModalWidget = staticmethod(lambda: None)
+        activePopupWidget = staticmethod(lambda: popup["w"])
+
+    class Meta(type):
+        def __getattr__(cls, name):
+            return getattr(real, name)
+
+    monkeypatch.setattr(pv, "QApplication", Meta("FakeApp", (FakeApp,), {}))
+
+
+@pytest.mark.parametrize("target", ["meta_text", "translate_button", "toggle", "radio"])
+def test_list_shortcuts_work_with_preview_focus(win, monkeypatch, target):
+    """右上のプレビュー欄にフォーカスがあっても、一覧の Enter / Delete / M が効く。"""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+
+    fill(win, [entry(1), entry(2)], maps=True)
+    win._table.selectRow(0)
+    focus = {
+        "meta_text": win._preview_meta_text,
+        "translate_button": win._preview_translate_button,
+        "toggle": win._mtran_toggle,
+        "radio": win._rb_replay_bl,
+    }[target]
+    calls = []
+
+    fake_app(monkeypatch, win, lambda: focus)
+    monkeypatch.setattr(win, "isActiveWindow", lambda: True)
+    monkeypatch.setattr(win, "_download_selected_entries", lambda **k: calls.append("enter"))
+    monkeypatch.setattr(win, "_delete_selected_entries", lambda **k: calls.append("delete"))
+    monkeypatch.setattr(win, "_edit_memo", lambda e, **k: calls.append("memo") or True)
+
+    for key in (Qt.Key.Key_Return, Qt.Key.Key_Delete, Qt.Key.Key_M):
+        ev = QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(focus, ev) is True
+    assert calls == ["enter", "delete", "memo"]
+
+
+def test_list_shortcuts_skip_text_input(win, monkeypatch):
+    """検索欄など文字を入力する欄では、一覧のショートカットにしない。"""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QLineEdit
+
+    fill(win, [entry(1)], maps=True)
+    win._table.selectRow(0)
+    edit = QLineEdit(win)
+    editor = QPlainTextEdit(win)
+    calls = []
+    current = {"w": edit}
+
+    fake_app(monkeypatch, win, lambda: current["w"])
+    monkeypatch.setattr(win, "isActiveWindow", lambda: True)
+    monkeypatch.setattr(win, "_download_selected_entries", lambda **k: calls.append("enter"))
+    monkeypatch.setattr(win, "_delete_selected_entries", lambda **k: calls.append("delete"))
+    monkeypatch.setattr(win, "_edit_memo", lambda e, **k: calls.append("memo") or True)
+
+    for w in (edit, editor):
+        current["w"] = w
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Delete, Qt.Key.Key_M):
+            ev = QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier)
+            win.eventFilter(w, ev)
+    assert calls == []
+
+
+def _press_all(win, focus, keys=(Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Delete, Qt.Key.Key_M)):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+
+    for key in keys:
+        win.eventFilter(focus, QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier))
+
+
+def _record(win, monkeypatch):
+    calls = []
+    monkeypatch.setattr(win, "isActiveWindow", lambda: True)
+    monkeypatch.setattr(win, "_download_selected_entries", lambda **k: calls.append("enter"))
+    monkeypatch.setattr(win, "_delete_selected_entries", lambda **k: calls.append("delete"))
+    monkeypatch.setattr(win, "_edit_memo", lambda e, **k: calls.append("memo") or True)
+    return calls
+
+
+def test_list_shortcuts_other_cases(win, monkeypatch):
+    """プレビュー欄の外のボタン・メニュー表示中・maps 以外の一覧・リンク選択中を確かめる。"""
+    from PySide6.QtGui import QTextCursor
+    from PySide6.QtWidgets import QMenu
+
+    fill(win, [entry(1)], maps=True)
+    win._table.selectRow(0)
+    calls = _record(win, monkeypatch)
+    popup = {"w": None}
+    current = {"w": win._btn_bq_load}
+    fake_app(monkeypatch, win, lambda: current["w"], popup)
+
+    # プレビュー欄の外のボタン：Enter / Delete は取らず、M だけメモを開く
+    _press_all(win, current["w"])
+    assert calls == ["memo"]
+
+    # 読み取り専用の QPlainTextEdit は文字入力ではないので、テンキーの Enter も効く
+    calls.clear()
+    ro = QPlainTextEdit(win._preview_pane)
+    ro.setReadOnly(True)
+    current["w"] = ro
+    _press_all(win, ro)
+    assert calls == ["enter", "enter", "delete", "memo"]
+
+    # 右クリックメニューを開いている間は何もしない
+    calls.clear()
+    current["w"] = win._preview_meta_text
+    popup["w"] = QMenu(win)
+    _press_all(win, win._preview_meta_text)
+    assert calls == []
+    popup["w"] = None
+
+    # 説明文のリンクを選んでいる時の Enter はリンクに渡す（Delete は一覧の削除）
+    calls.clear()
+    meta = win._preview_meta_text
+    meta.setHtml('<a href="https://example.com/">link</a> text')
+    cursor = meta.textCursor()
+    cursor.setPosition(0)
+    cursor.setPosition(4, QTextCursor.MoveMode.KeepAnchor)
+    meta.setTextCursor(cursor)
+    _press_all(win, meta)
+    assert calls == ["delete", "memo"]
+
+    # maps 以外の一覧では Enter / Delete を取らない
+    calls.clear()
+    meta.setPlainText("text")
+    fill(win, [entry(1)], maps=False)
+    win._table.selectRow(0)
+    _press_all(win, meta, (Qt.Key.Key_Return, Qt.Key.Key_Delete))
+    assert calls == []

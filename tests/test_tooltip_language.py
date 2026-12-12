@@ -154,7 +154,7 @@ def test_settings_dialog_texts_follow_language(app, tmp_path, monkeypatch):
         assert dialog._theme_mode_combo.itemText(0) == "ライト"
         assert dialog._theme_mode_combo.currentData() in ("light", "dark", "crystal", "crystal_dark")
         assert dialog._playlist_export_group.title() == "プレイリストの出力"
-        assert dialog._translation_group.title() == "翻訳（MTranServer）"
+        assert dialog._translation_group.title() == "翻訳（TinyHonyakuRouter）"
         assert dialog._mtran_source_combo.itemText(0) == "自動"
         assert dialog._mtran_target_combo.itemText(0).startswith("既定（システム: ")
         assert dialog._mtran_token_edit.placeholderText() == "任意"
@@ -163,7 +163,7 @@ def test_settings_dialog_texts_follow_language(app, tmp_path, monkeypatch):
         assert not path.exists()
 
         combo.setCurrentIndex(combo.findData("en"))
-        assert dialog.windowTitle() == "Settings" and dialog._translation_group.title() == "Translation (MTranServer)"
+        assert dialog.windowTitle() == "Settings" and dialog._translation_group.title() == "Translation (TinyHonyakuRouter)"
     finally:
         dialog.close()
 

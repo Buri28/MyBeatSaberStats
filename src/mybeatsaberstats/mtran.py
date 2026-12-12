@@ -15,6 +15,10 @@ from .settings_store import load_settings, save_settings
 DEFAULT_URL = "http://127.0.0.1:8989"
 SOURCE_AUTO = "auto"
 FALLBACK_TARGET = "en"
+LEGACY_MANAGED_BACKEND = "Managed MTranServer"  # 移行専用。選択肢には出さない
+TINYHONYAKUROUTER_BACKEND = "TinyHonyakuRouter"
+# TinyHonyakuRouter の POST /translate が source に受け付ける言語（en・ja・zh）。中国語は簡体・繁体のどちらも zh で送る
+TINYHONYAKUROUTER_SOURCES = ("en", "ja", "zh-Hans", "zh-Hant")
 
 # GET /languages のうち、翻訳先にできるもの（nn は翻訳元専用なので含めない）。
 LANGUAGES: dict[str, str] = {
@@ -95,19 +99,49 @@ class MTranSettings:
     url: str = DEFAULT_URL
     token: str = field(default="", repr=False)
 
+    backend: str = TINYHONYAKUROUTER_BACKEND
+    ollama_url: str = ""
+    ollama_source: str = "en"
+    source: str = SOURCE_AUTO  # MTranServer・TinyHonyakuRouter の翻訳元。auto = 自動判定
+
     @property
     def target(self) -> str:
         return self.target_setting or system_target()
 
     @property
-    def key(self) -> tuple[str, str, str]:
+    def tinyhonyakurouter_source(self) -> str:
+        """TinyHonyakuRouter に送る翻訳元。受け付けない言語は自動判定に任せる。
+
+        中国語は日本語にだけ訳せる（翻訳先が en だと 422）ので、翻訳先が ja 以外なら自動判定に任せる。
+        """
+        if self.source not in TINYHONYAKUROUTER_SOURCES:
+            return SOURCE_AUTO
+        if self.source.startswith("zh"):
+            return "zh" if self.target == "ja" else SOURCE_AUTO
+        return self.source
+
+    @property
+    def key(self) -> tuple:
         """訳文が変わる設定の組。"""
-        return self.target, self.url, self.token
+        if self.backend == "Ollama":
+            return self.target, self.url, self.backend, self.ollama_url, self.ollama_source
+        if self.backend == TINYHONYAKUROUTER_BACKEND:
+            return self.target, self.url, self.backend, self.tinyhonyakurouter_source
+        return self.target, self.url, self.token, self.source
 
     def payload(self, text: str) -> bytes:
         return json.dumps(
-            {"from": SOURCE_AUTO, "to": self.target, "text": text, "html": False},
+            {"from": self.source, "to": self.target, "text": text, "html": False},
         ).encode("utf-8")
+
+
+def _stored_backend(raw: dict, has_token: bool) -> str:
+    stored = raw.get("translation_backend")
+    if stored in ("MTranServer", "Ollama", TINYHONYAKUROUTER_BACKEND):
+        return stored
+    if stored is None and (raw.get("mtran_url") or has_token):
+        return "MTranServer"  # エンジン選択の導入前に接続先を設定していた利用者は、そのまま通常の MTranServer
+    return TINYHONYAKUROUTER_BACKEND  # 未設定・旧 Managed MTranServer・不明な値
 
 
 def load_mtran_settings() -> MTranSettings:
@@ -116,12 +150,26 @@ def load_mtran_settings() -> MTranSettings:
     token = raw.get("mtran_token")
     # 壊れた値はヘッダーに送れないので、未設定として扱う
     token = token.strip() if isinstance(token, str) and token.strip().isprintable() else ""
+    if raw.get("translation_backend") == LEGACY_MANAGED_BACKEND:
+        # Managed MTranServer は廃止。TinyHonyakuRouter へ移し、本体・モデルは取得しない（導入は画面の承認導線）
+        save_settings({"translation_backend": TINYHONYAKUROUTER_BACKEND})
     return MTranSettings(
         enabled=raw.get("mtran_enabled") is True,
         target_setting=target if target in LANGUAGES else "",
         url=normalize_url(str(raw.get("mtran_url") or "")) or DEFAULT_URL,
         token=token,
+        backend=_stored_backend(raw, bool(token)),
+        ollama_url=str(raw.get("ollama_url") or ""),
+        ollama_source=raw.get("ollama_source") if str(raw.get("ollama_source")) in LANGUAGES else "en",
+        source=raw.get("mtran_source") if str(raw.get("mtran_source")) in LANGUAGES else SOURCE_AUTO,
     )
+
+
+def source_choices(backend: str) -> list[str]:
+    """設定画面の「翻訳元」に出す言語（先頭の「自動」は含めない）。Ollama は自分の欄を使う。"""
+    if backend == TINYHONYAKUROUTER_BACKEND:
+        return list(TINYHONYAKUROUTER_SOURCES)
+    return list(LANGUAGES)
 
 
 def save_mtran_enabled(enabled: bool) -> None:

@@ -65,7 +65,7 @@ from .accsaber_reloaded import download_title_icon as _rl_download_title_icon
 from .snapshot_view import SnapshotCompareDialog, AccPlayCountBarDelegate, ACC_PLAY_COLORS, ACC_PLAY_COL_CATS
 from .snapshot_graph import SnapshotGraphDialog
 from .snapshot_progress_text import progress_text as _progress_text, warnings_header as _progress_warnings_header
-from . import mtran
+from . import tinyhonyakurouter_client, mtran, ollama
 from .settings_store import (
     load_export_all_after_snapshot as _load_export_all_after_snapshot_setting,
     load_mapper_load_new_after_maps as _load_mapper_load_new_after_maps_setting,
@@ -838,10 +838,34 @@ class SettingsDialog(QDialog):
 
         self._translation_group = QGroupBox(self)
         translation_layout = QFormLayout(self._translation_group)
+        self._translation_layout = translation_layout
         translation_layout.setContentsMargins(9, 18, 9, 9)
         mtran_settings = mtran.load_mtran_settings()
+        self._translation_backend = QComboBox(self)
+        self._translation_backend.addItems([mtran.TINYHONYAKUROUTER_BACKEND, "MTranServer", "Ollama"])
+        self._translation_backend.setCurrentText(mtran_settings.backend)
+        self._translation_backend.currentTextChanged.connect(self._update_translation_group_title)
+        translation_layout.addRow(ui_text("Translation engine", "翻訳エンジン"), self._translation_backend)
+        self._ollama_url = QLineEdit(mtran_settings.ollama_url or ollama.DEFAULT_URL, self)
+        translation_layout.addRow("Ollama URL", self._ollama_url)
+        self._ollama_source = QComboBox(self)
+        for code, name in mtran.LANGUAGES.items():
+            self._ollama_source.addItem(name, code)
+        self._ollama_source.setCurrentIndex(self._ollama_source.findData(mtran_settings.ollama_source))
+        translation_layout.addRow(ui_text("Ollama source language", "Ollama の翻訳元"), self._ollama_source)
         self._mtran_source_combo = QComboBox(self)
-        self._mtran_source_combo.addItem("auto", mtran.SOURCE_AUTO)
+        self._mtran_source_setting = mtran_settings.source
+        self._fill_mtran_source_combo()
+        # 作り直すのはエンジンを切り替えたときだけ（接続確認の応答などで開いている一覧を閉じない）
+        self._translation_backend.currentTextChanged.connect(lambda _text: self._fill_mtran_source_combo())
+        # 選択肢を作り直す間は信号を止めているので、ここに来るのは利用者が選んだときだけ
+        self._mtran_source_combo.currentIndexChanged.connect(
+            lambda _index: setattr(self, "_mtran_source_setting", self._mtran_source_combo.currentData()))
+        set_tooltip(
+            self._mtran_source_combo,
+            "Choose the language when Auto detects it wrongly",
+            "自動判定で言語を誤るときは、翻訳元の言語を選びます",
+        )
         self._mtran_source_label = QLabel(self)
         translation_layout.addRow(self._mtran_source_label, self._mtran_source_combo)
         self._mtran_target_combo = QComboBox(self)
@@ -871,6 +895,16 @@ class SettingsDialog(QDialog):
         )
         self._mtran_token_label = QLabel(self)
         translation_layout.addRow(self._mtran_token_label, self._mtran_token_edit)
+        self._tinyhonyakurouter_ready = False
+        self._tinyhonyakurouter_setup = QPushButton(self)
+        self._tinyhonyakurouter_setup.clicked.connect(lambda: tinyhonyakurouter_client.setup(
+            self, self._tinyhonyakurouter_setup, lambda: self._set_tinyhonyakurouter_ready(True),
+            self._mtran_target_combo.currentData() or mtran.system_target()))
+        translation_layout.addRow(self._tinyhonyakurouter_setup)
+        tinyhonyakurouter_client.check_ready(self, self._set_tinyhonyakurouter_ready)
+        self._mtran_mode_hint = QLabel(self)
+        self._mtran_mode_hint.setWordWrap(True)
+        translation_layout.addRow(self._mtran_mode_hint)
         layout.addWidget(self._translation_group)
 
         self._buttons = QDialogButtonBox(
@@ -921,7 +955,7 @@ class SettingsDialog(QDialog):
         self._playlist_dir_label.setText(tr("folder"))
         self._playlist_export_dir_edit.setPlaceholderText(tr("playlist_placeholder"))
         self._btn_playlist_export_dir.setText(tr("change"))
-        self._translation_group.setTitle(tr("translation"))
+        self._update_translation_group_title()
         self._mtran_source_label.setText(tr("from"))
         self._mtran_source_combo.setItemText(0, tr("auto"))
         self._mtran_target_label.setText(tr("to"))
@@ -932,9 +966,49 @@ class SettingsDialog(QDialog):
         self._buttons.button(QDialogButtonBox.StandardButton.Ok).setText(tr("ok"))
         self._buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr("cancel"))
         # この画面のツールチップも選択中の言語に合わせる（ほかの画面は OK で切り替える）
-        for target in (self._cb_mapper_load_new_after_maps, self._mtran_target_combo, self._mtran_token_edit):
+        for target in (self._cb_mapper_load_new_after_maps, self._mtran_source_combo, self._mtran_target_combo,
+                       self._mtran_token_edit):
             english, japanese = target._tooltip_texts
             target.setToolTip(japanese if self._language == "ja" else english)
+
+    def _fill_mtran_source_combo(self) -> None:
+        """翻訳元の選択肢をエンジンに合わせて作り直す。選んだ言語が無いエンジンでは「自動」を表示する。"""
+        combo = self._mtran_source_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(self._tr("auto"), mtran.SOURCE_AUTO)
+        for code in mtran.source_choices(self._translation_backend.currentText()):
+            combo.addItem(mtran.LANGUAGES[code], code)
+        combo.setCurrentIndex(max(0, combo.findData(self._mtran_source_setting)))
+        combo.blockSignals(False)
+
+    def _set_tinyhonyakurouter_ready(self, ready):
+        self._tinyhonyakurouter_ready = ready
+        self._update_translation_group_title()
+
+    def _update_translation_group_title(self) -> None:
+        title = self._tr("translation")
+        backend = self._translation_backend.currentText()
+        self._translation_group.setTitle(title.replace("MTranServer", backend))
+        labels = ("Check TinyHonyakuRouter model", "TinyHonyakuRouter のモデルを確認") if self._tinyhonyakurouter_ready else tinyhonyakurouter_client.setup_label()
+        self._tinyhonyakurouter_setup.setText(labels[self._language == "ja"])
+        self._translation_layout.setRowVisible(self._tinyhonyakurouter_setup, backend == mtran.TINYHONYAKUROUTER_BACKEND)
+        external = backend == "MTranServer"
+        for field in (self._mtran_url_edit, self._mtran_token_edit):
+            self._translation_layout.setRowVisible(field, external)
+        for field in (self._ollama_url, self._ollama_source):
+            self._translation_layout.setRowVisible(field, backend == "Ollama")
+        self._translation_layout.setRowVisible(self._mtran_source_combo, backend != "Ollama")
+        if external:
+            hint = ("Your server controls its own model downloads.",
+                    "モデルの取得は接続先のサーバーが管理します。")
+        elif backend == mtran.TINYHONYAKUROUTER_BACKEND:
+            hint = ("TinyHonyakuRouter translates English and Japanese on this PC.",
+                    "この PC の TinyHonyakuRouter で英語と日本語を翻訳します。")
+        else:
+            hint = ("", "")
+        self._mtran_mode_hint.setText(hint[self._language == "ja"])
+        self._mtran_mode_hint.setVisible(bool(hint[0]))
 
     def _update_playlist_export_ui(self, checked: bool) -> None:
         self._playlist_export_dir_edit.setEnabled(checked)
@@ -957,8 +1031,15 @@ class SettingsDialog(QDialog):
         # 空欄（未設定のまま）は許容し、入力があるときだけ検証する
         if beatsaber_dir and not _validate_beatsaber_dir(self, beatsaber_dir, self._language):
             return
+        ollama_url = ollama.normalize_url(self._ollama_url.text())
+        if self._translation_backend.currentText() == "Ollama" and not ollama_url:
+            QMessageBox.warning(self, "Ollama", ui_text(
+                "Enter a loopback URL such as " + ollama.DEFAULT_URL,
+                "ループバック URL を入力してください。例 " + ollama.DEFAULT_URL))
+            self._ollama_url.setFocus()
+            return
         mtran_url = mtran.normalize_url(self._mtran_url_edit.text())
-        if not mtran_url:
+        if self._translation_backend.currentText() == "MTranServer" and not mtran_url:
             QMessageBox.warning(
                 self,
                 self._tr("translation_error_title"),
@@ -985,8 +1066,14 @@ class SettingsDialog(QDialog):
             "tooltip_language": normalize_tooltip_language(self._tooltip_language_combo.currentData()),
             "export_all_after_snapshot": self._cb_playlist_export_all.isChecked(),
             "mapper_load_new_after_maps": self._cb_mapper_load_new_after_maps.isChecked(),
+            "translation_backend": self._translation_backend.currentText(),
+            "ollama_url": ollama_url or self._ollama_url.text().strip(),
+            "ollama_source": self._ollama_source.currentData(),
+            # 選んだ言語が今のエンジンに無いとき（表示は「自動」）も、選んだ言語を残す
+            "mtran_source": self._mtran_source_setting,
             **mtran.mtran_connection_updates(
-                str(self._mtran_target_combo.currentData() or ""), mtran_url, self._mtran_token_edit.text(),
+                str(self._mtran_target_combo.currentData() or ""),
+                mtran_url or mtran.load_mtran_settings().url, self._mtran_token_edit.text(),
             ),
         }
         if playlist_export_dir:
