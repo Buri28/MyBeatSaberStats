@@ -592,6 +592,8 @@ def _get_scoresaber_leaderboards_ranked(
             status["complete"] = False
 
         removed = 0
+        # キャッシュの取得日時（次回の 60 日窓の起点）を進めるか。失敗したときは進めない。
+        advance_fetched_at = run_complete
         if not full_traversal and run_complete and not reached_fetch_until and api_total is not None \
                 and len(seen_ids) >= api_total:
             # 境界に達する前に一覧が終わり、API の総数まで全部読めた＝実質、全件取得
@@ -628,6 +630,10 @@ def _get_scoresaber_leaderboards_ranked(
             # （実 API で 6243 件中 6161 件しか列挙されないことを確認）。列挙数（seen）が総数に届かなくても、
             # キャッシュの件数が総数と合っていれば欠けは無いとみなす（消す処理は seen が総数に届いたときだけ行う）。
             ok = bool(listing_ended and api_total is not None and len(leaderboards) == api_total)
+            # 上で run_complete を落とした（途中で止まった・総数が合わない）ときは進めない。
+            # 列挙数が総数に届かなくても、キャッシュの件数が総数と合えば（ok）欠けは無いので取得日時を進める
+            # （進めないと次回も同梱分などの古い日時から 60 日遡り、窓が広いままになる）
+            advance_fetched_at = run_complete or ok
             # 記録：一覧を最後まで読めたか（失敗でなく一覧が終わった）、読めたのに総数が合わなかったか。
             # 合わないまま繰り返さないため、総数が合わないときは API の総数も残す。
             record_full_traversal(
@@ -638,12 +644,20 @@ def _get_scoresaber_leaderboards_ranked(
             if run_complete and reached_fetch_until:
                 # 窓の中（rankedDate が境界以降）の譜面は全部読んだ。API に無い＝ランクから外れた/入れ替わった。
                 # 総数が同じままの入れ替わりは総数の突き合わせでは見えないので、ここで消す。
-                # （誤って消しても、直後の総数チェックで食い違えば全件取り直して戻る）
                 stale = [
                     lb_id for lb_id, cached_lb in leaderboards.items()
                     if lb_id not in seen_ids
                     and isinstance(cached_lb.get("rankedDate"), str) and cached_lb["rankedDate"] >= fetch_until_str
                 ]
+                # ただし消すのは、消した後の件数が API の総数と合うときだけ。rankedDate が null の譜面（約300件）は
+                # 並び順が読むたびに変わり、ページの境目で窓の中のランク譜面が読み飛ばされることがある。
+                # 読み飛ばしを消すと総数が合わなくなり、毎回 441 ページの全件取り直しになっていた（2026-12-13 に実 API で確認）。
+                if stale and (api_total is None or len(leaderboards) - len(stale) != api_total):
+                    print(
+                        f"SS Ranked Maps: 窓の中で見つからなかった譜面 {len(stale)} 件は、消すと総数が合わないため消しません"
+                        f"（キャッシュ {len(leaderboards)} 件 / API {api_total} 件）"
+                    )
+                    stale = []
                 for lb_id in stale:
                     del leaderboards[lb_id]
                 removed = len(stale)
@@ -668,10 +682,10 @@ def _get_scoresaber_leaderboards_ranked(
                                          max_pages=page_no,
                                          total_maps=len(leaderboards),
                                          # 途中で失敗したら取得日時を進めない（次回も同じ範囲まで遡る）
-                                         fetched_at=None if run_complete else previous_fetched_at)
+                                         fetched_at=None if advance_fetched_at else previous_fetched_at)
             except Exception:  # noqa: BLE001
                 pass
-        elif run_complete:
+        elif advance_fetched_at:
             # データ変更なし（plays/votesも含めて完全一致）でも fetched_at を更新して
             # 次回の60日窓が正しく前進するようにする（失敗したときは進めない）
             _touch_cache_fetched_at(cache_path)

@@ -877,12 +877,20 @@ def _get_beatleader_leaderboards_ranked(
                     if reached_fetch_until and fetch_until_ts is not None:
                         # 窓の中（rankedTime が境界以降）の譜面は全部読んだ。API に無い＝ランクから外れた/入れ替わった。
                         # 総数が同じままの入れ替わりは総数の突き合わせでは見えないので、ここで消す。
-                        # （rankedTime が 0 の譜面は並び順が分からないので対象外。誤って消しても総数チェックで戻る）
+                        # （rankedTime が 0 の譜面は並び順が分からないので対象外）
                         stale = [
                             lb_id for lb_id, cached_lb in lb_by_id.items()
                             if lb_id not in seen_ids and _ranked_time(cached_lb) > 0
                             and _ranked_time(cached_lb) >= fetch_until_ts
                         ]
+                        # 消すのは、消した後の件数が API の総数と合うときだけ（ページの境目での読み飛ばしを消すと
+                        # 総数が合わなくなり、毎回全件取り直しになる。ScoreSaber で 2026-12-13 に実際に起きた）
+                        if stale and len(lb_by_id) - len(stale) != new_total:
+                            print(
+                                f"BL Ranked Maps: 窓の中で見つからなかった譜面 {len(stale)} 件は、消すと総数が合わないため消しません"
+                                f"（キャッシュ {len(lb_by_id)} 件 / API {new_total} 件）"
+                            )
+                            stale = []
                         for lb_id in stale:
                             del lb_by_id[lb_id]
                         if stale:

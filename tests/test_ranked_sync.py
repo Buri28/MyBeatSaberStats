@@ -158,6 +158,56 @@ def test_ss_page_boundary_miss_self_heals(tmp_path):
     assert ids == {str(m["id"]) for m in maps}, "読み落としで譜面が消えたまま"
 
 
+def test_ss_window_miss_does_not_trigger_full_traversal(tmp_path):
+    """窓の中の譜面がページの境目で読み飛ばされても（総数は変わらない）、消さずに差分取得のまま終わる。
+    直す前は読み飛ばしを消して総数が合わなくなり、毎回 441 ページの全件取り直しになっていた（2026-12-13）。"""
+    maps = base_maps()
+    write_cache(tmp_path, maps, fetched_days_ago=1)
+
+    class SwapInDuplicate(FakeApi):
+        # 実 API と同じく、ページの件数は変わらず、読み飛ばした譜面の代わりに null の譜面がもう一度現れる
+        def get(self, url, params=None, timeout=None):
+            r = super().get(url, params, timeout)
+            r._d["leaderboards"] = [maps[0] if str(m["id"]) == "203" else m for m in r._d["leaderboards"]]
+            return r
+    api = SwapInDuplicate(maps)
+    ids, _ = run(tmp_path, api, 1)
+    assert ids == {str(m["id"]) for m in maps}, "読み飛ばした譜面を消した"
+    assert api.calls <= 3, f"読み飛ばしで全件取り直しになった calls={api.calls}"
+
+
+def test_ss_unstable_full_traversal_advances_fetched_at(tmp_path):
+    """全件取得で列挙数が総数に届かなくても、キャッシュの件数が総数と合えば取得日時を進め、次回は差分取得になる。
+    直す前は取得日時が古いまま残り、次回も古い日時から 60 日遡っていた。"""
+    maps = base_maps()
+    write_cache(tmp_path, maps, fetched_days_ago=1)
+    before = json.loads((tmp_path / "scoresaber_ranked_maps.json").read_text(encoding="utf-8"))["fetched_at"]
+    mark_full(tmp_path, days_ago=20, drift=True)
+    _, saved = run(tmp_path, UnstableTailApi(maps), 1)
+    assert saved["fetched_at"] > before, "総数が合ったのに取得日時が進まない"
+    api = FakeApi(maps)
+    run(tmp_path, api, 1)
+    assert api.calls <= 3, f"次回も全件取り直した calls={api.calls}"
+
+
+def test_ss_failed_full_traversal_keeps_fetched_at(tmp_path):
+    """全件取得が途中の空ページで止まった・一覧は読めたが総数が合わない、のどちらでも取得日時は進めない。"""
+    class ShortTotal(UnstableTailApi):
+        def get(self, url, params=None, timeout=None):
+            r = super().get(url, params, timeout)
+            r._d["metadata"]["total"] = len(self.maps) + 1  # 総数が合わない
+            return r
+    for name, api_cls in (("empty", EmptyMidPageApi), ("short", ShortTotal)):
+        d = tmp_path / name
+        d.mkdir()
+        maps = base_maps()
+        write_cache(d, maps, fetched_days_ago=1)
+        before = json.loads((d / "scoresaber_ranked_maps.json").read_text(encoding="utf-8"))["fetched_at"]
+        mark_full(d, days_ago=20, drift=True)
+        _, saved = run(d, api_cls(maps), 1)
+        assert saved["fetched_at"] == before, f"{name}: 全件取得が失敗したのに取得日時が進んだ"
+
+
 def test_ss_persistent_mismatch_not_looping(tmp_path):
     """総数が実際の列挙数と合わない API でも、全件取り直しは繰り返さない（24 時間）。総数が変われば直ちに取り直す。"""
     maps = base_maps()
@@ -445,6 +495,27 @@ def test_bl_swap_outside_and_inside_window(tmp_path):
     bl_mark(d, 20, drift=True)
     got2, _ = bl_run(d, BlFake(api_maps2))
     assert set(got2) == {m["id"] for m in api_maps2}
+
+
+def test_bl_window_miss_does_not_trigger_full_traversal(tmp_path):
+    """BL でも、窓の中の譜面を 1 回読み飛ばしただけ（総数は同じ）なら消さず、全件取り直しにしない。"""
+    maps = bl_base()
+    bl_write(tmp_path, maps, 1)
+    bl_mark(tmp_path, 1)
+
+    class SkipOnce(BlFake):
+        skipped = False
+
+        def get(self, url, params=None, timeout=None):
+            r = super().get(url, params, timeout)
+            if not self.skipped:
+                r._d["data"] = [m for m in r._d["data"] if m["id"] != "L1003"]
+                self.skipped = True
+            return r
+    api = SkipOnce(maps)
+    got, _ = bl_run(tmp_path, api)
+    assert set(got) == {m["id"] for m in maps}, "読み飛ばした譜面を消した"
+    assert api.calls <= 2, f"読み飛ばしで全件取り直しになった calls={api.calls}"
 
 
 def test_bl_full_traversal_failure_keeps_cache(tmp_path):
