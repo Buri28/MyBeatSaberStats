@@ -9,7 +9,7 @@ MyBeatSaberStats は、Beat Saber のランキング・PP・クリア率など�
 ![BuriTatsuta の統計画面（クリスタルライト）](docs/images/v1.0.0/stats-crystal-light.png)
 
 「スナップショット」で取得・保存した最新の統計を表示します。\
-対象アカウントの記録がこの PC の Steam にあれば、Beat Saber の累計プレイ時間も保存して表示します。
+対象アカウントの記録がこの PC の Steam にあれば、Beat Saber のトータルプレイ時間も保存して表示します。
 
 | 機能 | 概要 |
 | --- | --- |
@@ -28,7 +28,7 @@ MyBeatSaberStats は、Beat Saber のランキング・PP・クリア率など�
 ![BuriTatsuta のスナップショット比較](docs/images/v1.0.0/compare-crystal-light.png)
 
 PP やランキングなどの変化を確認できます。\
-Steam の累計プレイ時間も比較でき、値が保存されていないスナップショットでは「-」を表示します。
+Steam のトータルプレイ時間も比較でき、値が保存されていないスナップショットでは「-」を表示します。
 
 ## グラフ
 
