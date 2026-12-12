@@ -11,7 +11,7 @@ if not exist "%PY%" (
     goto :done
 )
 
-"%PY%" "%~dp0player_main.py" %*
+"%PY%" "%~dp0scripts\player_main.py" %*
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" echo.
 if not "%RC%"=="0" echo App exited with code %RC%

@@ -1,5 +1,5 @@
 @echo off
-rem Build MyBeatSaberStats by calling build.ps1.
+rem Build MyBeatSaberStats by calling scripts\build.ps1.
 rem Usage:
 rem   build.bat                       build with the current version.json
 rem   build.bat -Version 1.0.1        update version.json and build
@@ -15,7 +15,7 @@ set "PATH=%PATH:C:\Program Files\Git\usr\bin;=%"
 set "PATH=%PATH:C:\Program Files\Git\usr\bin\;=%"
 
 cd /d "%~dp0"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1" %*
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\build.ps1" %*
 set "RC=%ERRORLEVEL%"
 
 if not "%RC%"=="0" echo.

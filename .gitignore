@@ -36,3 +36,6 @@ Update.exe
 
 # 配布物に同梱するランク譜面一覧（build.ps1 が cache から release に入れる。36MB あるので git に入れない）
 resources/ranked_seed/
+
+# Claude Code のローカル設定（push しない）
+.claude/
