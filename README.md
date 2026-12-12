@@ -9,7 +9,7 @@ MyBeatSaberStats は、Beat Saber のランキング・PP・クリア率など�
 ![BuriTatsuta の統計画面（クリスタルライト）](docs/images/v1.0.0/stats-crystal-light.png)
 
 「スナップショット」で取得・保存した最新の統計を表示します。\
-対象アカウントの記録がこの PC の Steam にあれば、Beat Saber のトータルプレイ時間も保存して表示します。
+対象アカウントの記録がローカル PC の Steam にあれば、Beat Saber のトータルプレイ時間も保存して表示します。
 
 | 機能 | 概要 |
 | --- | --- |
@@ -59,7 +59,7 @@ v1.0.0 では BeatLeader の Acc PP・Tech PP・Pass PP や、★別の統計指
 ### 譜面説明の自動翻訳
 
 既定の翻訳エンジンは、自作の翻訳ツール TinyHonyakuRouter (THR) になっています。\
-プレイリストのプレビューで THR をオンにすると、譜面説明をこの PC 上で自動翻訳します。\
+プレイリストのプレビューで THR をオンにすると、譜面説明をローカルPCで自動翻訳します。\
 説明の一部を読みたいときは、文章を選択して右クリックメニューから翻訳できます。
 
 ![THR をオンにしたプレビューに日本語の訳文を表示した例](docs/images/v1.0.0/translation-crystal-light.png)
