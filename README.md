@@ -1,7 +1,8 @@
 # <img width="40" height="40" alt="" src="./resources/app_icon.png" /> MyBeatSaberStats
 
 MyBeatSaberStats は、Beat Saber のランキング・PP・クリア率などをまとめて確認できる Windows アプリです。\
-スナップショットを取得することでScoreSaber・BeatLeader・AccSaber の記録を保存し、過去の記録との比較やグラフを閲覧できます。 (日本語と英語に対応)
+スナップショットを取得することでScoreSaber・BeatLeader・AccSaber の記録を保存し、過去の記録との比較やグラフを閲覧できます。\
+(日本語と英語に対応)
 
 ## 統計 (Stats)
 
