@@ -441,18 +441,18 @@ class SnapshotGraphDialog(QDialog):
         # To の右に「Latest」ボタンを配置し、押下で To を今日に設定する
         self.to_latest_btn = QPushButton(self)
         set_text(self.to_latest_btn, *term("latest"))
-        set_tooltip(self.to_latest_btn, "Set To date to today", "終了日を今日の日付にします")
+        set_tooltip(self.to_latest_btn, "Set To date to today", "終了日を今日の日付に設定します")
         self.to_latest_btn.clicked.connect(self._on_to_latest_clicked)
         control_row.addWidget(self.to_latest_btn)
 
         # 右端側に Default Layout / Add Graph ボタンを寄せる
         control_row.addStretch(1)
         default_layout_btn = QPushButton(self)
-        set_text(default_layout_btn, "Default Layout", "既定のレイアウト")
+        set_text(default_layout_btn, "Default Layout", "デフォルトレイアウト")
         set_tooltip(
             default_layout_btn,
             "Resize the window to fit the 3×3 graph grid",
-            "3×3 のグラフが収まるようにウィンドウサイズを調整する",
+            "3×3 のグラフが収まるように、ウィンドウのサイズを調整します",
         )
         default_layout_btn.clicked.connect(self._on_default_layout)
         control_row.addWidget(default_layout_btn)
@@ -880,7 +880,7 @@ class _GraphItemWidget(QWidget):
         top_row.addWidget(self.metric_combo, 1)
 
         self._invert_btn = QPushButton("↕", self)
-        set_tooltip(self._invert_btn, "Flip Y axis", "Y 軸を反転")
+        set_tooltip(self._invert_btn, "Flip Y axis", "Y 軸を反転します")
         self._invert_btn.setCheckable(True)
         self._invert_btn.setFixedWidth(30)
         self._invert_btn.toggled.connect(self._on_invert_toggled)
@@ -888,7 +888,7 @@ class _GraphItemWidget(QWidget):
 
         # 色選択ボタン（ボタン自体を現在の色で塗り、押下でカラーダイアログを開く）
         self._color_btn = QPushButton(self)
-        set_tooltip(self._color_btn, "Change line color", "線の色を変更")
+        set_tooltip(self._color_btn, "Change line color", "線の色を変更します")
         self._color_btn.setFixedWidth(30)
         self._color_btn.clicked.connect(self._on_color_clicked)
         top_row.addWidget(self._color_btn)

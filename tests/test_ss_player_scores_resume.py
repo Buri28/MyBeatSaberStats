@@ -110,7 +110,7 @@ def test_initial_failure_resumes_only_rest(tmp_path):
     assert api.pages[0] == 1 and api.pages[-1] == 10
     assert ids(tmp_path) == {str(i) for i in range(1000)}
     assert "resume_ranges" not in cache(tmp_path) and "resume_stop_ts" not in cache(tmp_path)
-    assert any("前回の取りこぼしを取り直しました" in w for w in st["warnings"])
+    assert any("前回の取りこぼしを再取得しました" in w for w in st["warnings"])
 
     # 3 回目は普段の差分取得（1 ページ、メッセージなし）
     _, st = run(tmp_path, api)
@@ -218,7 +218,7 @@ def test_page1_failure_keeps_range_to_latest_cached(tmp_path):
     assert ids(tmp_path) == {str(x["leaderboard"]["id"]) for x in api.items}
     assert "resume_ranges" not in cache(tmp_path)
     # キャッシュの最新が進んだ所まで読み直したので、取り直しの知らせを出す
-    assert any("前回の取りこぼしを取り直しました" in w for w in st["warnings"])
+    assert any("前回の取りこぼしを再取得しました" in w for w in st["warnings"])
 
 
 def test_page1_failure_then_normal_diff_has_no_message(tmp_path):

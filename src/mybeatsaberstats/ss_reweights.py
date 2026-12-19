@@ -244,12 +244,13 @@ def _iso(when: datetime) -> str:
     return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _update_state(path: Path, fn: Callable[[dict], None]) -> None:
+def _update_state(path: Path, fn: Callable[[dict], None], compact: bool = False) -> None:
     """記録を読み直してから書き換える（ranked_sync と同じロックで 1 回にまとめる）。"""
     with ranked_sync._LOCK:  # noqa: SLF001
         data = _read_json(path)
         fn(data)
-        atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+        layout = {"separators": (",", ":")} if compact else {"indent": 2}
+        atomic_write_text(path, json.dumps(data, ensure_ascii=False, **layout))
 
 
 def _mark_processed(path: Path, slug: str, now: datetime, result: dict) -> None:
@@ -339,8 +340,11 @@ def apply_scoresaber_reweights(
     session,
     cache_dir: Path,
     now: Optional[datetime] = None,
+    history=None,
 ) -> dict:
     """wiki のリウェイトのページで SS ランク譜面キャッシュの★を更新する。失敗しても例外は出さない（キャンセルだけは出す）。
+
+    history（ss_reweight_history.ReweightHistory）を渡すと、読んだ一覧・ページを履歴に残し、履歴にあるものは読み直さない。
 
     戻り値は結果のまとめ {"status": ..., "pages": [{slug, reflected, refetched, flagged, pending, ...}]}（ログ・テスト用）。
     """
@@ -366,14 +370,24 @@ def apply_scoresaber_reweights(
             # 全件取得を終えていない＝この Snapshot で全件取得するので、リウェイトは見なくてよい
             summary["status"] = "no_full_traversal"
             return summary
+        if history is not None and history.index_failed_recently():
+            # 履歴の取得が 1 日以内に一覧を読もうとして失敗している
+            summary["status"] = "checked_recently"
+            return summary
         if not _claim_index_check(state_path, now):
             summary["status"] = "checked_recently"
             return summary
 
+        index = history.recent_index() if history is not None else None
         try:
-            index = parse_index(_fetch_text(session, REWEIGHTS_INDEX_URL))
+            if index is None:
+                index = parse_index(_fetch_text(session, REWEIGHTS_INDEX_URL))
+                if history is not None:
+                    history.record_index(index)
         except Exception as exc:  # noqa: BLE001
             _rethrow_if_cancelled(exc)
+            if history is not None:
+                history.record_index(None)
             _log(f"一覧ページを読めませんでした（{exc}）。今回は何もしません")
             summary["status"] = "index_failed"
             return summary
@@ -411,7 +425,11 @@ def apply_scoresaber_reweights(
                 _log(f"{page['slug']}: 全体リウェイトのため★ずれの印を付けました")
                 continue
             try:
-                parsed = parse_page(_fetch_text(session, page["url"]))
+                parsed = history.page(page["slug"]) if history is not None else None
+                if parsed is None:
+                    parsed = parse_page(_fetch_text(session, page["url"]))
+                    if history is not None and parsed["rows"]:
+                        history.add_page(page["slug"], parsed)
             except Exception as exc:  # noqa: BLE001
                 _rethrow_if_cancelled(exc)
                 # 古い順に当てる（同じ譜面が 2 か月続けてリウェイトされたとき、旧→新の順に当てるため）。
@@ -483,6 +501,8 @@ def apply_scoresaber_reweights(
             if result["pending"]:
                 # SS が未反映の行が残った。処理済みにしない（翌日以降に読み直す）。古い順に当てるため、より新しいページも次回に回す
                 summary["pages"].append(result)
+                if history is not None:
+                    history.mark_recheck(page["slug"])
                 status = "pending"
                 break
             _done(page, result)

@@ -237,6 +237,7 @@ def load_ss_maps(steam_id: Optional[str] = None, filter_stars: bool = True) -> L
             player_rank=rank,
             leaderboard_id=lb_id_str,
             source="scoresaber",
+            memo_chart_known=bool(diff_info.get("gameMode") and (diff_raw or diff_num)),
             player_mods=mods,
             full_combo=_fc,
             score_source="SS",
@@ -321,6 +322,7 @@ def load_bl_maps(steam_id: Optional[str] = None) -> List[MapEntry]:
             player_rank=rank,
             leaderboard_id=map_id,
             source="beatleader",
+            memo_chart_known=bool(diff.get("difficultyName") and diff.get("modeName")),
             player_mods=mods,
             full_combo=_fc,
             score_source="BL",
@@ -761,6 +763,7 @@ def _refresh_snapshot_entries_service_columns(entries: List[MapEntry], steam_id:
         # 列（ss_* / bl_*）だけ新しくしていたので、保存した行を復元するとリウェイト前の★で絞り込まれていた。
         own_service_entry = service_indices.get(entry.source, {}).get(key) if entry.source in ("scoresaber", "beatleader") else None
         if own_service_entry is not None and own_service_entry.stars > 0:
+            entry.memo_chart_known = own_service_entry.memo_chart_known
             entry.stars = own_service_entry.stars
             if own_service_entry.max_pp > 0:
                 entry.max_pp = own_service_entry.max_pp

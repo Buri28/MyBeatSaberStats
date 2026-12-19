@@ -284,7 +284,7 @@ def test_up_from_auto_below_cap_goes_manual(tmp_path):
 
 
 def test_left_one_step_below_right_or_fit(tmp_path):
-    # 左は「右の行高と収まる行高の小さい方」より 1 段階小さい。▲▼・リサイズ・再起動・既定のレイアウトでも
+    # 左は「右の行高と収まる行高の小さい方」より 1 段階小さい。▲▼・リサイズ・再起動・デフォルトレイアウトでも
     # 左右の差は変わらず、上限・下限では左右とも動かない。
     import json
     with ExitStack() as stack:

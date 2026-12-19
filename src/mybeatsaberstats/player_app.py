@@ -64,6 +64,7 @@ from .accsaber_reloaded import get_title_icon_cache_path as _rl_title_icon_path
 from .accsaber_reloaded import download_title_icon as _rl_download_title_icon
 from .snapshot_view import SnapshotCompareDialog, AccPlayCountBarDelegate, ACC_PLAY_COLORS, ACC_PLAY_COL_CATS
 from .snapshot_graph import SnapshotGraphDialog
+from . import display_settings
 from .snapshot_progress_text import progress_text as _progress_text, warnings_header as _progress_warnings_header
 from . import tinyhonyakurouter_client, mtran, ollama
 from .settings_store import (
@@ -274,7 +275,7 @@ def _playlist_dir_empty_text() -> str:
 
 
 def _no_player_text() -> str:
-    return ui_text("No player selected.", "プレイヤーが選ばれていません。")
+    return ui_text("No player selected.", "プレイヤーが選択されていません。")
 
 
 class TakeSnapshotDialog(QDialog):
@@ -720,7 +721,7 @@ class SettingsDialog(QDialog):
         "mode": ("Mode:", "モード:"),
         "mode_default_tip": (
             "Uses Crystal (Dark) when Windows is in dark mode, and Crystal (Light) when Windows is in light mode.",
-            "Windows がダークならクリスタル（ダーク）、ライトならクリスタル（ライト）で表示します。",
+            "Windows がダークならクリスタルダーク、ライトならクリスタルライトで表示します。",
         ),
         # 読めない言語に切り替えても戻せるよう、日本語のときも Language を併記する
         "language": ("Language:", "言語 (Language):"),
@@ -817,7 +818,7 @@ class SettingsDialog(QDialog):
         set_tooltip(
             self._cb_mapper_load_new_after_maps,
             "Run Load New in Mapper List after loading Maps",
-            "「マップ」タブで読み込んだあとに Mapper List の「新着を読み込み」を自動で実行します",
+            "「マップ」タブで読み込んだ後に、Mapper List の「新着を読み込み」を自動で実行します",
         )
         playlist_export_layout.addWidget(self._cb_mapper_load_new_after_maps)
 
@@ -864,7 +865,7 @@ class SettingsDialog(QDialog):
         set_tooltip(
             self._mtran_source_combo,
             "Choose the language when Auto detects it wrongly",
-            "自動判定で言語を誤るときは、翻訳元の言語を選びます",
+            "言語の自動判定が誤る場合に、翻訳元の言語を選択します",
         )
         self._mtran_source_label = QLabel(self)
         translation_layout.addRow(self._mtran_source_label, self._mtran_source_combo)
@@ -878,7 +879,7 @@ class SettingsDialog(QDialog):
         set_tooltip(
             self._mtran_target_combo,
             "Default translates to the Windows display language (English if unsupported)",
-            "既定では Windows の表示言語へ翻訳します（非対応の言語は English）",
+            "既定では Windows の表示言語に翻訳します（対応していない言語の場合は English）",
         )
         self._mtran_target_label = QLabel(self)
         translation_layout.addRow(self._mtran_target_label, self._mtran_target_combo)
@@ -891,7 +892,7 @@ class SettingsDialog(QDialog):
         set_tooltip(
             self._mtran_token_edit,
             "Enter a token only if one is configured on MTranServer",
-            "MTranServer に API トークンを設定しているときだけ入力します",
+            "MTranServer に API トークンを設定している場合のみ入力します",
         )
         self._mtran_token_label = QLabel(self)
         translation_layout.addRow(self._mtran_token_label, self._mtran_token_edit)
@@ -1119,7 +1120,7 @@ def _validate_beatsaber_dir(parent: QWidget, folder: str, language: str = "en") 
         if japanese:
             message = (
                 f"{BEATSABER_EXE_NAME} が見つかりません:\n{folder}\n\n"
-                "Beat Saber をインストールしたフォルダを選んでください。"
+                "Beat Saber をインストールしたフォルダを選択してください。"
             )
         else:
             message = (
@@ -1800,7 +1801,7 @@ class PlayerAvatarWidget(QLabel):
         super().__init__(parent)
         self.setFixedSize(self.SIZE, self.SIZE)
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        set_tooltip(self, "Click to toggle SS / BL avatar", "クリックして SS / BL のアバターを切り替え")
+        set_tooltip(self, "Click to toggle SS / BL avatar", "クリックすると、SS / BL のアバターを切り替えます")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setScaledContents(True)
 
@@ -1923,6 +1924,8 @@ class PlayerWindow(QMainWindow):
         # --- UI 状態保存用変数 ---
         self._row_height: int = 24
         self._saved_main_splitter_sizes: list[int] = [578, 610]
+        # 情報表ごとの組（項目名, 値）。表（QTableWidget）に Python の属性を足すと PySide で落ちることがあるため、ここに持つ
+        self._info_pairs: dict = {}
         self._saved_bottom_splitter_sizes: list[int] = [578, 610]
         self._saved_mid_splitter_sizes: list[int] = [528, 165]
         self._default_window_size = (1211, 770)
@@ -2002,8 +2005,21 @@ class PlayerWindow(QMainWindow):
         set_text(self.settings_button, *term("settings", prefix="⚙ "))
         self.settings_button.clicked.connect(lambda: self.open_settings())
         self.settings_button.setFixedHeight(_header_control_h)
-        set_tooltip(self.settings_button, "Open app settings", "アプリ設定を開きます")
+        set_tooltip(self.settings_button, "Open app settings", "アプリの設定を開きます")
         top_row.addWidget(self.settings_button)
+
+        # 表示設定（項目ごとの表示・非表示）。比較画面の「表示」ボタンと同じウィンドウを開く
+        self.display_button = QPushButton()
+        # 🔍 比較・⚙ 設定などと同じく、絵文字を頭に付ける
+        set_text(self.display_button, "🖥️ Display", "🖥️ 表示")
+        self.display_button.clicked.connect(self.open_display_settings)
+        self.display_button.setFixedHeight(_header_control_h)
+        set_tooltip(
+            self.display_button,
+            "Choose which items to show on the Stats and Compare windows",
+            "Stats 画面と比較画面に表示する項目を選択します",
+        )
+        top_row.addWidget(self.display_button)
 
         top_row.addStretch(1)
 
@@ -2017,28 +2033,26 @@ class PlayerWindow(QMainWindow):
         add_language_listener(self._sync_theme_button)
         top_row.addWidget(self.dark_mode_button)
 
+        # 右端の操作は上下2段にまとめる（▲／▼を縦に、デフォルトレイアウトは2段分の高さ、更新の下に版数）。
+        # 横1列だと既定の幅で「⚠ 更新を再確認」などの文字が切れるため
         self.btn_row_height_up = QPushButton("▲")
         self.btn_row_height_up.setFixedWidth(28)
         self.btn_row_height_up.setFixedHeight(_header_control_h)
-        set_tooltip(self.btn_row_height_up, "Increase row height", "行の高さを増やす")
-        top_row.addWidget(self.btn_row_height_up)
+        set_tooltip(self.btn_row_height_up, "Increase row height", "行の高さを大きくします")
 
         self.btn_row_height_dn = QPushButton("▼")
         self.btn_row_height_dn.setFixedWidth(28)
         self.btn_row_height_dn.setFixedHeight(_header_control_h)
-        set_tooltip(self.btn_row_height_dn, "Decrease row height", "行の高さを減らす")
-        top_row.addWidget(self.btn_row_height_dn)
+        set_tooltip(self.btn_row_height_dn, "Decrease row height", "行の高さを小さくします")
 
         self.btn_default_layout = QPushButton()
-        set_text(self.btn_default_layout, "Default Layout", "既定のレイアウト")
-        self.btn_default_layout.setFixedHeight(_header_control_h)
-        set_tooltip(self.btn_default_layout, "Reset the layout to its defaults", "レイアウトをデフォルトにリセットする")
-        top_row.addWidget(self.btn_default_layout)
+        set_text(self.btn_default_layout, "Default\nLayout", "デフォルト\nレイアウト")
+        self.btn_default_layout.setFixedHeight(_header_control_h * 2 + _rows_layout.spacing())
+        set_tooltip(self.btn_default_layout, "Reset the layout to its defaults", "レイアウトをデフォルトに戻します")
 
         # 文字は StartupUpdateChecker が確認中・版数に書き換えるので、言語の切り替えの対象にしない
         self.update_button = QPushButton("🔄 Update")
         self.update_button.setFixedHeight(_header_control_h)
-        top_row.addWidget(self.update_button)
 
         _rows_layout.addLayout(top_row)
 
@@ -2067,7 +2081,7 @@ class PlayerWindow(QMainWindow):
         set_tooltip(
             self._steam_playtime_label,
             "Beat Saber playtime recorded by the local Steam client when this snapshot was taken",
-            "このスナップショットを取った時点で、PC の Steam に記録されていた Beat Saber の累計プレイ時間",
+            "このスナップショットを取得した時点で、PC の Steam に記録されていた Beat Saber の累計プレイ時間です",
         )
         self._set_steam_playtime(None)
         snapshot_row.addWidget(self._steam_playtime_label)
@@ -2079,6 +2093,7 @@ class PlayerWindow(QMainWindow):
             self.playlist_button,
             self.maps_button,
             self.settings_button,
+            self.display_button,
             self.dark_mode_button,
             self.btn_row_height_up,
             self.btn_row_height_dn,
@@ -2092,14 +2107,23 @@ class PlayerWindow(QMainWindow):
         add_language_listener(self._fit_header_widths)
 
         _ver = get_current_version()
-        self._ver_label = QLabel(f"version：v{_ver}" if _ver else "", self)
+        self._ver_label = QLabel(f"Ver. {_ver}" if _ver else "", self)
         _ver_color = _version_label_color()
-        self._ver_label.setStyleSheet(f"font-size: 12px; color: {_ver_color}; padding-right: 4px;")
+        self._ver_label.setStyleSheet(f"font-size: 12px; color: {_ver_color};")
         snapshot_row.addStretch(1)
-
-        snapshot_row.addSpacing(96)  # ダミースペースで右端のボタン群とバージョン表示を分離
-        snapshot_row.addWidget(self._ver_label)
         _rows_layout.addLayout(snapshot_row)
+
+        _right_widget = QWidget(self)
+        _right = QGridLayout(_right_widget)
+        _right.setContentsMargins(0, 0, 0, 0)
+        _right.setHorizontalSpacing(2)
+        _right.setVerticalSpacing(_rows_layout.spacing())
+        _right.addWidget(self.btn_row_height_up, 0, 0)
+        _right.addWidget(self.btn_row_height_dn, 1, 0)
+        _right.addWidget(self.btn_default_layout, 0, 1, 2, 1)
+        _right.addWidget(self.update_button, 0, 2)
+        # 上の更新ボタンの文字（中央揃え）と位置を合わせる
+        _right.addWidget(self._ver_label, 1, 2, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
 
         # アバター + [Player行 / Snapshot行] を横並びにしてレイアウトに追加
         _header_row = QHBoxLayout()
@@ -2108,6 +2132,11 @@ class PlayerWindow(QMainWindow):
         _header_row.addWidget(self._avatar_widget)
         _header_row.addSpacing(8)
         _header_row.addWidget(_rows_widget, 1)
+        # 左の2行と右のグリッドを同じ高さにして、余りの高さで段がずれないようにする
+        _rows_h = _header_control_h * 2 + _rows_layout.spacing()
+        _rows_widget.setFixedHeight(_rows_h)
+        _right_widget.setFixedHeight(_rows_h)
+        _header_row.addWidget(_right_widget)
         layout.addLayout(_header_row)
 
         # キャッシュ情報ラベル（下部エリアに配置）
@@ -2332,6 +2361,7 @@ class PlayerWindow(QMainWindow):
         _ss_hdr_widget.setLayout(_ss_hdr_row)
 
         ss_column = QWidget(self)
+        self._ss_column = ss_column
         ss_col_layout = QVBoxLayout(ss_column)
         ss_col_layout.setContentsMargins(0, 0, 0, 0)
         ss_col_layout.setSpacing(0)
@@ -2358,6 +2388,7 @@ class PlayerWindow(QMainWindow):
         _bl_hdr_widget.setLayout(_bl_hdr_row)
 
         bl_column = QWidget(self)
+        self._bl_column = bl_column
         bl_col_layout = QVBoxLayout(bl_column)
         bl_col_layout.setContentsMargins(0, 0, 0, 0)
         bl_col_layout.setSpacing(0)
@@ -2377,6 +2408,7 @@ class PlayerWindow(QMainWindow):
 
         # AccSaber (旧 Reloaded) テーブルを左下に表示するウィジェット
         left_acc_widget = QWidget(self)
+        self._left_acc_widget = left_acc_widget
         left_acc_layout = QVBoxLayout(left_acc_widget)
         left_acc_layout.setContentsMargins(2, 2, 2, 2)
         left_acc_layout.setSpacing(2)
@@ -2412,7 +2444,9 @@ class PlayerWindow(QMainWindow):
         left_acc_layout.addWidget(self.acc_rl_table, 1)
 
         # 右ペイン: [ボタン列 | Events(縦スクロール, stretch で右端に寄る)]
-        _acc_btn_col = QVBoxLayout()
+        # ボタン列は表示設定でまとめて隠せるようウィジェットに入れる（レイアウトの持ち主もこのウィジェット）
+        self._bottom_buttons_widget = QWidget(self)
+        _acc_btn_col = QVBoxLayout(self._bottom_buttons_widget)
         _acc_btn_col.setContentsMargins(0, 0, 0, 0)
         _acc_btn_col.setSpacing(3)
         _btn_qss = "font-size: 11px; padding: 2px 6px;"
@@ -2421,13 +2455,13 @@ class PlayerWindow(QMainWindow):
         set_tooltip(
             self._btn_rl_unplayed,
             "Export AccSaber maps unplayed on BeatLeader to a bplist file",
-            "BeatLeader 未プレイの AccSaber マップを bplist ファイルに出力します。",
+            "BeatLeader で未プレイの AccSaber マップを bplist ファイルに出力します",
         )
         self._btn_rl_unplayed.setStyleSheet(_btn_qss)
         self._btn_rl_unplayed.clicked.connect(self._on_export_rl_unplayed)
         self._btn_rl_campaigns = QPushButton(self)
         set_text(self._btn_rl_campaigns, *term("campaigns", prefix="🏆"))
-        set_tooltip(self._btn_rl_campaigns, "Open the AccSaber Campaigns page", "AccSaber のキャンペーンのページを開きます。")
+        set_tooltip(self._btn_rl_campaigns, "Open the AccSaber Campaigns page", "AccSaber のキャンペーンのページを開きます")
         self._btn_rl_campaigns.setStyleSheet(_btn_qss)
         self._btn_rl_campaigns.clicked.connect(self._on_open_campaigns)
         self._btn_rl_ms_progress = QPushButton(self)
@@ -2435,7 +2469,7 @@ class PlayerWindow(QMainWindow):
         set_tooltip(
             self._btn_rl_ms_progress,
             "Open the AccSaber Milestones page",
-            "AccSaber のマイルストーンのページを開きます。",
+            "AccSaber のマイルストーンのページを開きます",
         )
         self._btn_rl_ms_progress.setStyleSheet(_btn_qss)
         self._btn_rl_ms_progress.clicked.connect(self._on_open_milestones)
@@ -2453,6 +2487,7 @@ class PlayerWindow(QMainWindow):
         self._apply_events_frame()
 
         _events_container = QWidget(self)
+        self._events_container = _events_container
         _events_container.setMinimumWidth(self.bl_pp_table.minimumWidth())
         _events_vbox = QVBoxLayout(_events_container)
         _events_vbox.setContentsMargins(0, 0, 0, 0)
@@ -2460,14 +2495,17 @@ class PlayerWindow(QMainWindow):
         _events_header = make_label("Events", "イベント", self)
         _events_header.setStyleSheet("font-weight: bold; font-size: 11px; padding: 0px 2px;")
         _events_header.setFixedHeight(20)
+        self._events_header = _events_header
         _events_vbox.addWidget(_events_header)          # ヘッダは枠外
         _events_vbox.addWidget(self._events_scroll, 1)  # 本体は枠内
 
         _right_bottom_widget = QWidget(self)
+        self._right_bottom_widget = _right_bottom_widget
         _right_bottom_layout = QVBoxLayout(_right_bottom_widget)
         _right_bottom_layout.setContentsMargins(0, 0, 0, 0)
         _right_bottom_layout.setSpacing(6)
         _pp_container = QWidget(self)
+        self._pp_container = _pp_container
         _pp_layout = QVBoxLayout(_pp_container)
         _pp_layout.setContentsMargins(0, 0, 0, 0)
         _pp_layout.setSpacing(2)
@@ -2475,15 +2513,19 @@ class PlayerWindow(QMainWindow):
         _pp_header.setStyleSheet("font-weight: bold; font-size: 11px; padding: 0px 2px;")
         _pp_header.setFixedHeight(20)
         # Align the first button with the first PP row below the header and frame.
+        # 右の 4px は BeatLeader Skill との間（以前はレイアウトの空き。ボタン列を隠したら一緒に消える）
         _acc_btn_col.setContentsMargins(0, _pp_header.height() + _pp_layout.spacing()
-                                        + self.bl_pp_table.frameWidth(), 0, 0)
+                                        + self.bl_pp_table.frameWidth(), 4, 0)
         _pp_layout.addWidget(_pp_header)
         _pp_layout.addWidget(self.bl_pp_table)
         _pp_layout.addStretch(1)
         _bottom_actions = QHBoxLayout()
         _bottom_actions.setSpacing(6)
-        _bottom_actions.addLayout(_acc_btn_col)
-        _bottom_actions.addSpacing(4)
+        self._bottom_actions = _bottom_actions
+        # ボタン列は左上に寄せ、BeatLeader Skill・イベントを隠したときもボタンが横に伸びないようにする
+        # （全部表示のときの位置・大きさはウィジェットに入れる前と同じ）
+        _bottom_actions.addWidget(self._bottom_buttons_widget, 0,
+                                  Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         _bottom_actions.addWidget(_pp_container, 1)
         _bottom_actions.addWidget(_events_container, 1)
         _right_bottom_layout.addLayout(_bottom_actions, 1)
@@ -2504,16 +2546,25 @@ class PlayerWindow(QMainWindow):
         self._acc_header.raise_()
         self._acc_header_left = left_acc_widget
         self._acc_header_limit = _pp_header
-        for widget in (self._bottom_h_splitter, left_acc_widget, _pp_header):
+        for widget in (self._bottom_h_splitter, left_acc_widget, _pp_header, _events_header,
+                       _right_bottom_widget):
             widget.installEventFilter(self)
         self._bottom_h_splitter.splitterMoved.connect(lambda *_: self._position_acc_header())
+        # 見出しの位置合わせはレイアウトが落ち着いてから行う。ウィンドウが持つタイマーにして、
+        # ウィンドウを閉じて消した後に動かないようにする
+        self._acc_header_timer = QTimer(self)
+        self._acc_header_timer.setSingleShot(True)
+        self._acc_header_timer.setInterval(0)
+        self._acc_header_timer.timeout.connect(self._position_acc_header)
         self._bottom_h_splitter.setStretchFactor(0, 1)
         self._bottom_h_splitter.setStretchFactor(1, 1)
         self._bottom_h_splitter.setSizes([578, 610])  # _main_splitter と同じ初期比で SS 枠と揃える
+        # 左右の幅は ScoreSaber/BeatLeader と AccSaber/右下の 4 つとも表示しているときだけ揃える。
+        # どれかを表示設定で隠しているときは、残りの枠が全幅になるので揃えない
         self._main_splitter.splitterMoved.connect(
-            lambda *_: self._bottom_h_splitter.setSizes(self._main_splitter.sizes()))
+            lambda *_: self._splitters_linked() and self._bottom_h_splitter.setSizes(self._main_splitter.sizes()))
         self._bottom_h_splitter.splitterMoved.connect(
-            lambda *_: self._main_splitter.setSizes(self._bottom_h_splitter.sizes()))
+            lambda *_: self._splitters_linked() and self._main_splitter.setSizes(self._bottom_h_splitter.sizes()))
 
         # 中央エリア (★テーブル) と下部エリアの間に縦スプリッタを設置
         self._mid_bottom_splitter = QSplitter(Qt.Orientation.Vertical, self)
@@ -2555,6 +2606,10 @@ class PlayerWindow(QMainWindow):
         self._load_ui_state()
         self._apply_row_height()
 
+        # 表示設定（項目ごとの表示・非表示）を当てる。比較画面・表示設定のウィンドウで変えたらすぐ反映する
+        self._apply_display_settings()
+        display_settings.add_listener(self._apply_display_settings)
+
         # 起動時にバックグラウンドで更新確認を開始する
         # ウィンドウ表示が落ち着いてから開始することで、ボタン幅変化による
         # レイアウトのちらつきを防ぐ。
@@ -2567,16 +2622,59 @@ class PlayerWindow(QMainWindow):
         if event.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show):
             if obj in (getattr(self, "_bottom_h_splitter", None),
                        getattr(self, "_acc_header_left", None),
-                       getattr(self, "_acc_header_limit", None)):
-                QTimer.singleShot(0, self._position_acc_header)
+                       getattr(self, "_acc_header_limit", None),
+                       getattr(self, "_events_header", None),
+                       getattr(self, "_right_bottom_widget", None)):
+                self._schedule_acc_header_position()
         return super().eventFilter(obj, event)
+
+    def _schedule_acc_header_position(self) -> None:
+        timer = getattr(self, "_acc_header_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _acc_header_needed_width(self) -> int:
+        """AccSaber の見出しを最後まで出すのに要る幅。XP の欄は大きさの方針が Ignored で
+        見出し全体の sizeHint に入らないため、表示中の部品ごとの幅を足す。"""
+        layout = self._acc_header.layout()
+        widths = [layout.itemAt(i).widget().sizeHint().width() for i in range(layout.count())
+                  if layout.itemAt(i).widget() is not None and not layout.itemAt(i).widget().isHidden()]
+        margins = layout.contentsMargins()
+        return sum(widths) + layout.spacing() * max(0, len(widths) - 1) + margins.left() + margins.right()
 
     def _position_acc_header(self) -> None:
         container = self._bottom_container
+        if self._acc_header_left.isHidden():
+            self._acc_header.hide()
+            return
+        self._acc_header.show()
         left = self._acc_header_left.mapTo(container, self._acc_header_left.rect().topLeft())
-        limit = self._acc_header_limit.mapTo(container, self._acc_header_limit.rect().topLeft())
+        # 見出しは表とボタン列の上の空きにまたがる。右端は BeatLeader Skill の見出しの手前。
+        # 表示設定で隠しているときはイベントの見出し、それも無ければ下段の右端まで
+        if not self._pp_container.isHidden() and not self._right_bottom_widget.isHidden():
+            limit_x = self._acc_header_limit.mapTo(container, self._acc_header_limit.rect().topLeft()).x()
+        elif not self._events_container.isHidden() and not self._right_bottom_widget.isHidden():
+            limit_x = self._events_header.mapTo(container, self._events_header.rect().topLeft()).x()
+        else:
+            edge = (self._right_bottom_widget if not self._right_bottom_widget.isHidden()
+                    else self._acc_header_left)
+            limit_x = edge.mapTo(container, edge.rect().topRight()).x() + 1
         x = left.x() + 2
-        self._acc_header.setGeometry(x, left.y() + 2, max(0, limit.x() - x - 4), 20)
+        # ボタン列を隠すと、見出しが使えた空きが無くなり末尾が切れる。足りない分だけ右側
+        # （BeatLeader Skill・イベント）を右へずらして、見出しを最後まで読めるようにする
+        margins = self._bottom_actions.contentsMargins()
+        shift = 0
+        if self._bottom_buttons_widget.isHidden() and not self._right_bottom_widget.isHidden() and (
+                not self._pp_container.isHidden() or not self._events_container.isHidden()):
+            room = limit_x - margins.left() - x - 4
+            shift = max(0, self._acc_header_needed_width() - room)
+        if margins.left() != shift:
+            # 見出しの右端も同じだけ動く（レイアウトが落ち着いたらもう一度置き直す）
+            limit_x += shift - margins.left()
+            margins.setLeft(shift)
+            self._bottom_actions.setContentsMargins(margins)
+            self._schedule_acc_header_position()
+        self._acc_header.setGeometry(x, left.y() + 2, max(0, limit_x - x - 4), 20)
         self._acc_header.raise_()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
@@ -2816,9 +2914,13 @@ class PlayerWindow(QMainWindow):
                 except Exception:  # noqa: BLE001
                     payload = {}
             payload["ui_row_height"] = self._row_height
-            payload["ui_main_splitter_sizes"] = self._main_splitter.sizes()
-            payload["ui_bottom_splitter_sizes"] = self._bottom_h_splitter.sizes()
-            payload["ui_mid_splitter_sizes"] = self._mid_bottom_splitter.sizes()
+            # 片側を表示設定で隠しているスプリッターは、隠す前の位置を保存する（片側 0 を保存しない）
+            main_sz, bottom_sz, mid_sz = (
+                splitter.sizes() if not first.isHidden() and not second.isHidden() else getattr(self, attr)
+                for splitter, first, second, attr in self._splitter_pairs())
+            payload["ui_main_splitter_sizes"] = main_sz
+            payload["ui_bottom_splitter_sizes"] = bottom_sz
+            payload["ui_mid_splitter_sizes"] = mid_sz
             payload["ui_window_width"] = self.width()
             payload["ui_window_height"] = self.height()
             atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2862,6 +2964,127 @@ class PlayerWindow(QMainWindow):
             self._mid_bottom_splitter.setSizes(self._saved_mid_splitter_sizes)
 
         QTimer.singleShot(0, _restore_splitters)
+
+    # ---------------- 表示設定 ----------------
+
+    def _splitter_pairs(self) -> tuple:
+        """(スプリッター, 左/上, 右/下, 保存先の属性名) の組。"""
+        return (
+            (self._main_splitter, self._ss_column, self._bl_column, "_saved_main_splitter_sizes"),
+            (self._bottom_h_splitter, self._left_acc_widget, self._right_bottom_widget,
+             "_saved_bottom_splitter_sizes"),
+            (self._mid_bottom_splitter, self._main_splitter, self._bottom_container,
+             "_saved_mid_splitter_sizes"),
+        )
+
+    def _remember_splitter_sizes(self) -> None:
+        """両側を表示しているスプリッターだけ、今の位置を保存用の値に写す。
+
+        片側を表示設定で隠しているときの位置（片側 0）は保存せず、表示に戻したときに前の位置へ戻す。
+        """
+        if not self.isVisible():
+            # 表示前は保存済みの値（_load_ui_state が読んだ値）をそのまま使う
+            return
+        for splitter, first, second, attr in self._splitter_pairs():
+            sizes = splitter.sizes()
+            if not first.isHidden() and not second.isHidden() and len(sizes) == 2 and sum(sizes) > 0:
+                setattr(self, attr, list(sizes))
+
+    def _splitters_linked(self) -> bool:
+        """ScoreSaber/BeatLeader の枠と、その下の AccSaber/右下の枠の幅を揃えるか（4 つとも表示のときだけ）。"""
+        return not any(w.isHidden() for w in (
+            self._ss_column, self._bl_column, self._left_acc_widget, self._right_bottom_widget,
+            self._main_splitter, self._bottom_container))
+
+    def _apply_display_settings(self) -> None:
+        """表示設定を Stats 画面に当てる。隠した列・枠の場所は空けず、残りを詰める。"""
+        vis = display_settings.load_visibility()
+        self._display_vis = vis
+
+        # ★表の列（列番号 → 設定のキー）
+        for table in (self.star_table, self.bl_star_table):
+            for col, key in self._STAR_COLUMN_KEYS.items():
+                table.setColumnHidden(col, not vis[key])
+        # AccSaber の列
+        for col, key in self._ACC_COLUMN_KEYS.items():
+            self.acc_rl_table.setColumnHidden(col, not vis[key])
+        # 上の情報表（表示する組だけを左から詰める）
+        for table in (self.ss_info_table, self.bl_info_table):
+            self._layout_info_table(table)
+
+        # 枠。隠す前に今の位置を覚えておき、両側を表示に戻したときにその位置へ戻す
+        self._remember_splitter_sizes()
+        before = {attr: (not first.isHidden() and not second.isHidden())
+                  for _s, first, second, attr in self._splitter_pairs()}
+        ss, bl, acc = vis["svc.scoresaber"], vis["svc.beatleader"], vis["svc.accsaber"]
+        buttons, skill, events = vis["bottom.buttons"], vis["bottom.bl_skill"], vis["bottom.events"]
+        right = buttons or skill or events
+        self._ss_column.setVisible(ss)
+        self._bl_column.setVisible(bl)
+        self._main_splitter.setVisible(ss or bl)
+        self._bottom_buttons_widget.setVisible(buttons)
+        self._pp_container.setVisible(skill)
+        self._events_container.setVisible(events)
+        # 上部の Steam プレイ時間（比較画面の Metric 表の行と同じ設定。行の後ろは伸縮なので他は動かない）
+        self._steam_playtime_label.setVisible(vis["metric.steam_playtime"])
+        self._left_acc_widget.setVisible(acc)
+        self._right_bottom_widget.setVisible(right)
+        self._bottom_container.setVisible(acc or right)
+        for splitter, first, second, attr in self._splitter_pairs():
+            if not first.isHidden() and not second.isHidden() and not before[attr]:
+                splitter.setSizes(getattr(self, attr))
+        if self._splitters_linked():
+            self._bottom_h_splitter.setSizes(self._main_splitter.sizes())
+        self._schedule_acc_header_position()
+
+    # ★表の列番号 → 表示設定のキー（col 0 の ★ は常に表示）
+    _STAR_COLUMN_KEYS = {
+        1: "star.maps", 2: "star.clears", 3: "star.clear_rate", 4: "star.fc", 5: "star.fc_rate",
+        6: "star.avg_acc", 7: "star.nf", 8: "star.ss", 9: "star.na", 10: "star.pp", 11: "star.spp",
+    }
+    # AccSaber 表の列番号 → 表示設定のキー（col 0 のカテゴリ名は常に表示）
+    _ACC_COLUMN_KEYS = {1: "acc.ap", 2: "acc.rank", 3: "acc.play_count", 4: "acc.avg_acc", 5: "acc.skill_level"}
+    # 情報表の組の並び（左上から右へ、3 組で次の行）。全部表示のときは従来と同じ 2 行×3 組になる
+    _INFO_KEYS = ("info.id", "info.rank", "info.total_play_count",
+                  "info.pp", "info.avg_acc", "info.ranked_play_count")
+    _INFO_PAIRS_PER_ROW = 3
+    _INFO_ROW_HEIGHT = 22
+
+    def _layout_info_table(self, tbl: QTableWidget) -> None:
+        """情報表に、表示する組（項目名と値）だけを左上から詰めて並べる。全部隠したら表ごと隠す。"""
+        vis = getattr(self, "_display_vis", None) or display_settings.load_visibility()
+        shown = [key for key in self._INFO_KEYS if vis[key]]
+        tbl.setVisible(bool(shown))
+        pairs = self._info_pairs.get(tbl)
+        if not shown or pairs is None:
+            return
+        per_row = self._INFO_PAIRS_PER_ROW
+        rows = (len(shown) + per_row - 1) // per_row
+        tbl.clearContents()
+        tbl.clearSpans()
+        tbl.setRowCount(rows)
+        for r in range(rows):
+            tbl.setRowHeight(r, self._INFO_ROW_HEIGHT)
+        tbl.setFixedHeight(rows * self._INFO_ROW_HEIGHT + tbl.frameWidth() * 2 + 2)  # frame + grid分を加算
+        for i, key in enumerate(shown):
+            r, c = divmod(i, per_row)
+            label_item, value_item = pairs[key]
+            # clone() で作った項目を表に入れると、ウィンドウを消した後に PySide で落ちることがある。
+            # コピーコンストラクタで作った項目（普通に作った項目と同じ扱い）を入れる
+            tbl.setItem(r, c * 2, QTableWidgetItem(label_item))
+            tbl.setItem(r, c * 2 + 1, QTableWidgetItem(value_item))
+        used = min(per_row, len(shown)) * 2
+        for col in range(tbl.columnCount()):
+            tbl.setColumnHidden(col, col >= used)
+        tbl.resizeColumnsToContents()
+
+    def open_display_settings(self) -> None:
+        """表示設定のウィンドウを開く（OK で保存し、開いている Stats 画面・比較画面に反映する）。"""
+        try:
+            display_settings.open_display_settings(self)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, ui_text("Display Settings", "表示設定"), ui_text(
+                f"Failed to open display settings:\n{exc}", f"表示設定を開けませんでした:\n{exc}"))
 
     def _on_open_campaigns(self) -> None:
         """AccSaber の Campaigns ページをブラウザで開く。"""
@@ -3140,7 +3363,7 @@ class PlayerWindow(QMainWindow):
                     set_text(
                         status_label,
                         "Cancelling... (waiting for the current request to finish)",
-                        "キャンセル中...（今の通信が終わるのを待っています）",
+                        "キャンセル中...（現在の通信の完了を待機しています）",
                     )
                     _fit_progress_label()
                     cancel_button = dlg.findChild(QPushButton)
@@ -3342,7 +3565,7 @@ class PlayerWindow(QMainWindow):
         self._sync_theme_button()
         self._apply_header_control_style()
         _ver_color = _version_label_color()
-        self._ver_label.setStyleSheet(f"font-size: 12px; color: {_ver_color}; padding-right: 4px;")
+        self._ver_label.setStyleSheet(f"font-size: 12px; color: {_ver_color};")
         self._top_row.setSpacing(2)
         self._update_view()
 
@@ -3597,6 +3820,7 @@ class PlayerWindow(QMainWindow):
         self._acc_rl_badge_text.setVisible(True)
 
     def _set_steam_playtime(self, minutes: Optional[int]) -> None:
+        # 文字だけ変える。表示・非表示は表示設定（_apply_display_settings）に任せる
         if minutes is None:
             set_text(self._steam_playtime_label, "Steam playtime: -", "Steam プレイ時間: -")
             return
@@ -3622,6 +3846,7 @@ class PlayerWindow(QMainWindow):
         self._apply_events_frame()
         self.ss_info_table.clearContents()
         self.bl_info_table.clearContents()
+        self._info_pairs.clear()
         self.bl_pp_table.set_snapshots(None)
         self._ss_id_label.setText("")
         self._bl_id_label.setText("")
@@ -3832,27 +4057,24 @@ class PlayerWindow(QMainWindow):
             def _val(v: Optional[object]) -> QTableWidgetItem:
                 return QTableWidgetItem(str(v) if v is not None else "")
 
-            # 行0: ["ID" | ID値 | "Rank" | Rank値 | "Total" | Total値]
+            # 組（項目名, 値）を作り、表示設定で表示する組だけを _layout_info_table で左上から詰めて置く。
+            # 全部表示のときは 行0: ID | Rank | Total Play Count、行1: PP | Avg ACC | Ranked Play Count
             idLbl = _lbl("ID")
             # ラベルのサイズを変更
             idLbl.setSizeHint(QSize(40, 30))
             rankValItem = _val(rank_val)
             rankValItem.setSizeHint(QSize(110, 30))
-
-            tbl.setItem(0, 0, idLbl)
-            tbl.setItem(0, 1, _val(id_val))
-            tbl.setItem(0, 2, _lbl("Rank"))
-            tbl.setItem(0, 3, rankValItem)
-            tbl.setItem(0, 4, _lbl("Total Play Count"))
-            tbl.setItem(0, 5, QTableWidgetItem(f"{total_val:,}" if total_val is not None else ""))
-            # 行1: ["PP" | PP値 | "Avg ACC" | Avg ACC値 | "Ranked" | Ranked値]
-            tbl.setItem(1, 0, _lbl("PP"))
-            tbl.setItem(1, 1, _val(pp_val))
-            tbl.setItem(1, 2, _lbl("Avg ACC"))
-            tbl.setItem(1, 3, _val(acc_val))
-            tbl.setItem(1, 4, _lbl("Ranked Play Count"))
-            tbl.setItem(1, 5, _val(ranked_val))
-            tbl.resizeColumnsToContents()
+            self._info_pairs[tbl] = {
+                "info.id": (idLbl, _val(id_val)),
+                "info.rank": (_lbl("Rank"), rankValItem),
+                "info.total_play_count": (
+                    _lbl("Total Play Count"),
+                    QTableWidgetItem(f"{total_val:,}" if total_val is not None else "")),
+                "info.pp": (_lbl("PP"), _val(pp_val)),
+                "info.avg_acc": (_lbl("Avg ACC"), _val(acc_val)),
+                "info.ranked_play_count": (_lbl("Ranked Play Count"), _val(ranked_val)),
+            }
+            self._layout_info_table(tbl)
 
         _link_color = "#5aaaee" if is_dark() else "#0066cc"
         _link_style = f"color:{_link_color}; text-decoration:none; font-weight:bold;"
@@ -4378,10 +4600,10 @@ class PlayerWindow(QMainWindow):
             self.bl_star_table.setHorizontalHeaderItem(6, header_item)
         if show_lr:
             header_item.setText("Avg LR ACC(%)")
-            set_tooltip(header_item, "Click to return to the standard view", "クリックして通常表示に戻す")
+            set_tooltip(header_item, "Click to return to the standard view", "クリックすると、通常の表示に戻します")
         else:
             header_item.setText("Avg ACC(%)🔄")
-            set_tooltip(header_item, "Click to show left/right accuracy (L/R)", "クリックして左右精度(L/R)表示に切り替え")
+            set_tooltip(header_item, "Click to show left/right accuracy (L/R)", "クリックすると、左右の精度 (L/R) の表示に切り替えます")
 
         _lr_color = QColor("#3388FF") if is_dark() else QColor("#111199")
 

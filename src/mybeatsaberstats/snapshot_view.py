@@ -6,7 +6,7 @@ from typing import List, Optional
 from datetime import datetime, timezone
 import json
 import re
-from PySide6.QtCore import Qt, QTimer, QSize, QEvent
+from PySide6.QtCore import Qt, QTimer, QSize, QEvent, QPoint
 from PySide6.QtGui import QColor, QIcon, QPalette
 from .tooltips import COMPARE_TITLE, make_label, set_text, set_tooltip, set_window_title, term, ui_text
 from .numfmt import fmt, trunc, trunc_int
@@ -28,6 +28,8 @@ from .theme import (
     is_crystal,
 )
 from PySide6.QtWidgets import (
+    QSpacerItem,
+    QMessageBox,
     QAbstractItemView,
     QCheckBox,
     QComboBox,
@@ -47,6 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from .snapshot import Snapshot, SNAPSHOT_DIR, BASE_DIR, RESOURCES_DIR
+from . import display_settings
 from .fileio import atomic_write_text
 
 
@@ -394,7 +397,7 @@ class SnapshotCompareDialog(QDialog):
         self.button_latest_b = QPushButton(self)
         set_text(self.button_latest_b, *term("latest"))
         self.button_latest_b.setFixedWidth(80)
-        set_tooltip(self.button_latest_b, "Select latest snapshot for B", "B に最新のスナップショットを選択します")
+        set_tooltip(self.button_latest_b, "Select latest snapshot for B", "B 側で最新のスナップショットを選択します")
         top_grid.addWidget(self.button_latest_b, 1, 5)
 
         # Metric / SS / BL の表示切り替えトグルボタン（左から Metric, SS, BL の順）
@@ -403,50 +406,44 @@ class SnapshotCompareDialog(QDialog):
         self.btn_toggle_metric.setCheckable(True)
         self.btn_toggle_metric.setChecked(True)
         self.btn_toggle_metric.setFixedWidth(55)
-        set_tooltip(self.btn_toggle_metric, "Show or hide the Metric column", "Metric 列の表示/非表示")
+        set_tooltip(self.btn_toggle_metric, "Show or hide the Metric column", "Metric 列の表示・非表示を切り替えます")
         self.btn_toggle_metric.setStyleSheet(toggle_button_stylesheet())
-        top_grid.addWidget(self.btn_toggle_metric, 0, 7)
 
         self.btn_toggle_ss = QPushButton("ScoreSaber", self)
         self.btn_toggle_ss.setCheckable(True)
         self.btn_toggle_ss.setChecked(True)
         self.btn_toggle_ss.setFixedWidth(100)
-        set_tooltip(self.btn_toggle_ss, "Show or hide the ScoreSaber columns", "ScoreSaber 列の表示/非表示")
+        set_tooltip(self.btn_toggle_ss, "Show or hide the ScoreSaber columns", "ScoreSaber 列の表示・非表示を切り替えます")
         self.btn_toggle_ss.setIcon(self._icon_scoresaber)
         self.btn_toggle_ss.setIconSize(QSize(14, 14))
         self.btn_toggle_ss.setStyleSheet(toggle_button_stylesheet())
-        top_grid.addWidget(self.btn_toggle_ss, 0, 8)
 
         self.btn_toggle_bl = QPushButton("BeatLeader", self)
         self.btn_toggle_bl.setCheckable(True)
         self.btn_toggle_bl.setChecked(True)
         self.btn_toggle_bl.setFixedWidth(100)
-        set_tooltip(self.btn_toggle_bl, "Show or hide the BeatLeader columns", "BeatLeader 列の表示/非表示")
+        set_tooltip(self.btn_toggle_bl, "Show or hide the BeatLeader columns", "BeatLeader 列の表示・非表示を切り替えます")
         self.btn_toggle_bl.setIcon(self._icon_beatleader)
         self.btn_toggle_bl.setIconSize(QSize(14, 14))
         self.btn_toggle_bl.setStyleSheet(toggle_button_stylesheet())
-        top_grid.addWidget(self.btn_toggle_bl, 0, 9)
 
         self.btn_toggle_header = QPushButton(self)
         set_text(self.btn_toggle_header, "Header", "見出し")
         self.btn_toggle_header.setCheckable(True)
         self.btn_toggle_header.setChecked(False)  # デフォルト非表示
-        self.btn_toggle_header.setFixedWidth(65)
-        set_tooltip(self.btn_toggle_header, "Show or hide the table titles", "各テーブルのタイトルヘッダの表示/非表示")
+        self.btn_toggle_header.setMinimumWidth(65)
+        set_tooltip(self.btn_toggle_header, "Show or hide the table titles", "各表の見出しの表示・非表示を切り替えます")
         self.btn_toggle_header.setStyleSheet(toggle_button_stylesheet())
 
         self.btn_bl_below = QPushButton("BL⇨", self)
         self.btn_bl_below.setCheckable(False)
-        self.btn_bl_below.setFixedWidth(45)
+        self.btn_bl_below.setFixedWidth(60)  # 下の段の「全選択」と同じ幅
         set_tooltip(
             self.btn_bl_below,
             "Place BeatLeader below ScoreSaber or return to side-by-side",
-            "BeatLeaderをScoreSaberの下に配置する / 左右並びに戻す",
+            "BeatLeader を ScoreSaber の下に配置します（再度押すと、左右の並びに戻します）",
         )
         self.btn_bl_below.setStyleSheet(action_button_green_stylesheet())
-        top_grid.addWidget(self.btn_bl_below, 0, 10)
-
-        top_grid.addWidget(QLabel("  "), 0, 10 + 1)  # BL と AccSaber の間のスペーサ
 
         # AccSaber (旧 Reloaded) は常に RL データを表示する
         self._acc_mode: str = "RL"
@@ -460,10 +457,28 @@ class SnapshotCompareDialog(QDialog):
         set_tooltip(
             self.btn_acc_pos,
             "Move AccSaber between the left (⇦) and the bottom (⇩)",
-            "AccSaberの表示位置を左(⇦)/下(⇩)で切り替える",
+            "AccSaber の表示位置を、左 (⇦) と下 (⇩) で切り替えます",
         )
         self.btn_acc_pos.setStyleSheet(action_button_stylesheet())
-        top_grid.addWidget(self.btn_acc_pos, 0, 14)
+        # Metric〜BL⇨ と Acc⇩ を1つの横並びにまとめ、Acc⇩ を BL⇨ のすぐ右に置く
+        # （グリッドの列に置くと、下の段のチェック欄の幅で間が空く）
+        _toggle_container = QWidget(self)
+        _toggle_layout = QHBoxLayout(_toggle_container)
+        _toggle_layout.setContentsMargins(0, 0, 0, 0)
+        _toggle_layout.setSpacing(5)
+        for _btn in (self.btn_toggle_metric, self.btn_toggle_ss, self.btn_toggle_bl):
+            _toggle_layout.addWidget(_btn)
+        # BL⇨ の左端を下の段の「全選択」に揃える幅（表示後に _align_with_check_row で決める）
+        self._bl_gap = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        _toggle_layout.addSpacerItem(self._bl_gap)
+        _toggle_layout.addWidget(self.btn_bl_below)
+        # Acc⇩ の左端を下の段の「全解除」に揃える幅（表示後に _align_with_check_row で決める）
+        self._acc_gap = QSpacerItem(6, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        _toggle_layout.addSpacerItem(self._acc_gap)
+        _toggle_layout.addWidget(self.btn_acc_pos)
+        self._toggle_layout = _toggle_layout
+        _toggle_layout.addStretch(1)
+        top_grid.addWidget(_toggle_container, 0, 7, 1, 8)
         _chk_container = QWidget(self)
         _chk_layout = QHBoxLayout(_chk_container)
         _chk_layout.setContentsMargins(0, 0, 0, 0)
@@ -484,17 +499,33 @@ class SnapshotCompareDialog(QDialog):
         self.btn_chk_all = QPushButton(_chk_container)
         set_text(self.btn_chk_all, "All", "全選択")
         self.btn_chk_all.setFixedWidth(60)
-        set_tooltip(self.btn_chk_all, "Check all", "全チェック")
+        set_tooltip(self.btn_chk_all, "Check all", "すべての項目にチェックを付けます")
         self.btn_chk_all.clicked.connect(self._on_chk_all)
         self.btn_chk_none = QPushButton(_chk_container)
         set_text(self.btn_chk_none, "None", "全解除")
         self.btn_chk_none.setFixedWidth(60)
-        set_tooltip(self.btn_chk_none, "Uncheck all", "全解除")
+        set_tooltip(self.btn_chk_none, "Uncheck all", "すべての項目のチェックを外します")
         self.btn_chk_none.clicked.connect(self._on_chk_none)
+        # 表示設定（Stats 画面の「表示」ボタンと同じウィンドウ）。「見出し」の上の段に置く
+        self.btn_display_settings = QPushButton(self)
+        set_text(self.btn_display_settings, "🖥️ Display", "🖥️ 表示")
+        set_tooltip(
+            self.btn_display_settings,
+            "Choose which items to show on the Stats and Compare windows",
+            "Stats 画面と比較画面に表示する項目を選択します",
+        )
+        self.btn_display_settings.clicked.connect(self._on_open_display_settings)
+        self._all_gap = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        _chk_layout.addSpacerItem(self._all_gap)
         _chk_layout.addWidget(self.btn_chk_all)
+        # Acc⇩ のほうが右にあるときは、こちらを空けて「全解除」を揃える
+        self._none_gap = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        _chk_layout.addSpacerItem(self._none_gap)
         _chk_layout.addWidget(self.btn_chk_none)
+        self._chk_layout = _chk_layout
         _chk_layout.addStretch(1)
-        top_grid.addWidget(_chk_container, 1, 7, 1, 7)
+        top_grid.addWidget(_chk_container, 1, 7, 1, 8)
+        top_grid.addWidget(self.btn_display_settings, 0, 16)
 
         # ストレッチ列でHeaderボタンを右端に寄せる
         top_grid.setColumnStretch(15, 1)
@@ -503,22 +534,25 @@ class SnapshotCompareDialog(QDialog):
         # 行高 ▲▼ ボタン
         self.btn_row_height_up = QPushButton("▲", self)
         self.btn_row_height_up.setFixedWidth(28)
-        set_tooltip(self.btn_row_height_up, "Increase row height", "行の高さを大きくする")
+        set_tooltip(self.btn_row_height_up, "Increase row height", "行の高さを大きくします")
         self.btn_row_height_dn = QPushButton("▼", self)
         self.btn_row_height_dn.setFixedWidth(28)
-        set_tooltip(self.btn_row_height_dn, "Decrease row height", "行の高さを小さくする")
-        top_grid.addWidget(self.btn_row_height_up, 1, 17)
-        top_grid.addWidget(self.btn_row_height_dn, 1, 18)
+        set_tooltip(self.btn_row_height_dn, "Decrease row height", "行の高さを小さくします")
+        # Stats 画面と同じく、▲／▼を縦に並べ、デフォルトレイアウトは2段分の高さにする
+        top_grid.addWidget(self.btn_row_height_up, 0, 17)
+        top_grid.addWidget(self.btn_row_height_dn, 1, 17)
 
         self.btn_default_layout = QPushButton(self)
-        set_text(self.btn_default_layout, "Default Layout", "既定のレイアウト")
-        set_tooltip(self.btn_default_layout, "Reset the layout to its defaults", "レイアウトをデフォルトにリセットする")
-        top_grid.addWidget(self.btn_default_layout, 1, 19)
+        set_text(self.btn_default_layout, "Default\nLayout", "デフォルト\nレイアウト")
+        self.btn_default_layout.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        set_tooltip(self.btn_default_layout, "Reset the layout to its defaults", "レイアウトをデフォルトに戻します")
+        top_grid.addWidget(self.btn_default_layout, 0, 18, 2, 1)
 
         self._plain_header_buttons = [
             self.button_latest_b,
             self.btn_chk_all,
             self.btn_chk_none,
+            self.btn_display_settings,
             self.btn_row_height_up,
             self.btn_row_height_dn,
             self.btn_default_layout,
@@ -533,6 +567,7 @@ class SnapshotCompareDialog(QDialog):
             self.btn_acc_pos,
             self.btn_chk_all,
             self.btn_chk_none,
+            self.btn_display_settings,
             self.btn_row_height_up,
             self.btn_row_height_dn,
             self.btn_default_layout,
@@ -899,6 +934,14 @@ class SnapshotCompareDialog(QDialog):
         self._star_hsplitter.setSizes([392, 485])
         self._metric_vsplitter.setSizes([367, 436])
 
+        # 表示設定（Stats 画面と共通）をトグル・チェックに写す。初回は以前この画面が保存していた状態を引き継ぐ
+        self._display_vis = display_settings.load_visibility(legacy_compare_path=self._settings_path())
+        self._sync_controls_from_display_settings()
+        self._metric_row_keys: list = []
+        self._metric_groups: list = []
+        # AccSaber の左の表のグループ（開始行, 行数, ラベル）。表を作り直すたびに記録する
+        self._acc_row_groups: list = []
+
         self._load_snapshots()
         # Stats 画面から steam_id が渡されている場合はそちらを優先し、
         # そのプレイヤーについて「最後に選択していたスナップショット日付」を復元する。
@@ -910,9 +953,17 @@ class SnapshotCompareDialog(QDialog):
 
         # 設定ファイルが存在しない場合のデフォルト可視状態を保証する
         # （_restore_ui_state が呼ばれた場合は QTimer で上書きされる）
-        self._acc_cmp_container.setVisible(self._acc_position == "Bottom")
-        self._acc_metric_container.setVisible(self._acc_position == "Left")
+        _acc_vis = self._display_vis["svc.accsaber"]
+        self._acc_cmp_container.setVisible(_acc_vis and self._acc_position == "Bottom")
+        self._acc_metric_container.setVisible(_acc_vis and self._acc_position == "Left")
         self.btn_acc_pos.setText("Acc⇦" if self._acc_position == "Bottom" else "Acc⇩")
+        if not self._ui_state_restored:
+            # 設定ファイルが無いときも、表示設定の Metric/SS/BL と列を当てる
+            self._metric_cmp_container.setVisible(self.btn_toggle_metric.isChecked())
+            self._ss_cmp_container.setVisible(self.btn_toggle_ss.isChecked())
+            self._bl_cmp_container.setVisible(self.btn_toggle_bl.isChecked())
+            self._apply_star_col_visibility_inner()
+        self._apply_acc_column_visibility()
 
         self.combo_player_a.currentIndexChanged.connect(self._on_player_a_changed)
         self.combo_player_b.currentIndexChanged.connect(self._on_player_b_changed)
@@ -948,6 +999,8 @@ class SnapshotCompareDialog(QDialog):
         self._update_view2()
         if not self._ui_state_restored:
             QTimer.singleShot(0, self._apply_default_layout_initial_geometry)
+        # 表示設定のウィンドウ・Stats 画面で変えたら、開いているこの画面にもすぐ反映する
+        display_settings.add_listener(self._on_display_settings_changed)
 
     # -------------------- internal helpers --------------------
 
@@ -958,10 +1011,10 @@ class SnapshotCompareDialog(QDialog):
         header = self.bl_star_table.horizontalHeaderItem(9)
         header.setText("ΔAcc(L / R)🔄" if self._bl_acc_show_lr else "ΔAcc🔄")
         if self._bl_acc_show_lr:
-            set_tooltip(header, "Click to return to the standard view", "クリックして通常表示に戻す")
+            set_tooltip(header, "Click to return to the standard view", "クリックすると、通常の表示に戻します")
         else:
             set_tooltip(header, "Click to show the left/right accuracy difference (L/R)",
-                        "クリックして左右精度の差分(L/R)を表示")
+                        "クリックすると、左右の精度の差分 (L/R) を表示します")
         for row in range(self.bl_star_table.rowCount()):
             item = self.bl_star_table.item(row, 9)
             pair = item.data(Qt.ItemDataRole.UserRole) if item else None
@@ -1061,6 +1114,38 @@ class SnapshotCompareDialog(QDialog):
             self.combo_player_b.setCurrentIndex(default_index)
             self._reload_player_snapshots_for(self.combo_player_a, self.combo_a)
             self._reload_player_snapshots_for(self.combo_player_b, self.combo_b)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        QTimer.singleShot(0, self._align_with_check_row)
+
+    def _align_with_check_row(self) -> None:
+        """BL⇨・Acc⇩ の左端を、下の段の「全選択」「全解除」に揃える。
+
+        チェック欄の幅は言語・フォント・テーマで変わるため、表示後に実測して間の幅を決める。
+        スペーサーの幅を引いた位置を基準にするので、何度呼んでも同じ結果になる。
+        """
+        if not self.isVisible():
+            return
+
+        def x(widget):
+            return widget.mapTo(self, QPoint(0, 0)).x()
+
+        def width(gap):
+            return gap.sizeHint().width()
+
+        bl = x(self.btn_bl_below) - width(self._bl_gap)
+        acc = x(self.btn_acc_pos) - width(self._bl_gap) - width(self._acc_gap)
+        all_ = x(self.btn_chk_all) - width(self._all_gap)
+        none = x(self.btn_chk_none) - width(self._all_gap) - width(self._none_gap)
+        bl_gap, all_gap = max(0, all_ - bl), max(0, bl - all_)
+        acc, none = acc + bl_gap, none + all_gap
+        policy = (QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        for gap, value in ((self._bl_gap, bl_gap), (self._all_gap, all_gap),
+                           (self._acc_gap, max(0, none - acc)), (self._none_gap, max(0, acc - none))):
+            gap.changeSize(value, 0, *policy)
+        self._toggle_layout.invalidate()
+        self._chk_layout.invalidate()
 
     def _apply_plain_header_button_style(self) -> None:
         """比較画面ヘッダーのプレーンボタン余白をテーマ間で揃える。"""
@@ -1204,27 +1289,12 @@ class SnapshotCompareDialog(QDialog):
             self.btn_acc_pos.setText("Acc⇦" if acc_position == "Bottom" else "Acc⇩")
         if "ui_toggle_bl_below" in data:
             self._bl_below = bool(data["ui_toggle_bl_below"])
-        for btn, key in (
-            (self.btn_toggle_metric, "ui_toggle_metric"),
-            (self.btn_toggle_ss,     "ui_toggle_ss"),
-            (self.btn_toggle_bl,     "ui_toggle_bl"),
-            (self.btn_toggle_header, "ui_toggle_header"),
-        ):
-            if key in data:
-                btn.blockSignals(True)
-                btn.setChecked(bool(data[key]))
-                btn.blockSignals(False)
-        for chk, key in (
-            (self.chk_col_clear,  "ui_col_clear"),
-            (self.chk_col_fc,     "ui_col_fc"),
-            (self.chk_col_acc,    "ui_col_acc"),
-            (self.chk_col_pp,     "ui_col_pp"),
-            (self.chk_col_starpp, "ui_col_starpp"),
-        ):
-            if key in data:
-                chk.blockSignals(True)
-                chk.setChecked(bool(data[key]))
-                chk.blockSignals(False)
+        # Metric/SS/BL のトグルと Clear〜SPP のチェックは表示設定（settings.json）が正。
+        # ここ（snapshot_compare.json）からは読まない（初回だけ display_settings が引き継ぐ）
+        if "ui_toggle_header" in data:
+            self.btn_toggle_header.blockSignals(True)
+            self.btn_toggle_header.setChecked(bool(data["ui_toggle_header"]))
+            self.btn_toggle_header.blockSignals(False)
         # 可視性を一択適用
         self._metric_cmp_container.setVisible(self.btn_toggle_metric.isChecked())
         self._ss_cmp_container.setVisible(self.btn_toggle_ss.isChecked())
@@ -1314,9 +1384,10 @@ class SnapshotCompareDialog(QDialog):
 
             # UI 状態（トグルボタン・チェックボックス）を常に保存
             data["ui_acc_position"]   = self._acc_position
-            data["ui_toggle_metric"]  = self.btn_toggle_metric.isChecked()
-            data["ui_toggle_ss"]      = self.btn_toggle_ss.isChecked()
-            data["ui_toggle_bl"]      = self.btn_toggle_bl.isChecked()
+            # Metric/SS/BL のトグルと Clear〜SPP のチェックは表示設定（settings.json）に保存する。
+            # 二重に持って食い違わないよう、以前ここに保存していた値は消す
+            for _legacy_key in display_settings.LEGACY_COMPARE_KEYS:
+                data.pop(_legacy_key, None)
             data["ui_toggle_bl_below"] = self._bl_below
             data["ui_toggle_header"]       = self.btn_toggle_header.isChecked()
             data["ui_row_height"]          = self._row_height
@@ -1344,11 +1415,6 @@ class SnapshotCompareDialog(QDialog):
             # ウィンドウサイズを保存
             data["ui_window_width"]  = self.width()
             data["ui_window_height"] = self.height()
-            data["ui_col_clear"]      = self.chk_col_clear.isChecked()
-            data["ui_col_fc"]         = self.chk_col_fc.isChecked()
-            data["ui_col_acc"]        = self.chk_col_acc.isChecked()
-            data["ui_col_pp"]        = self.chk_col_pp.isChecked()
-            data["ui_col_starpp"]    = self.chk_col_starpp.isChecked()
 
             # スナップショット未選択の場合は UI 状態のみ保存して終了
             if snap_a is None and snap_b is None:
@@ -1527,7 +1593,8 @@ class SnapshotCompareDialog(QDialog):
             return t.horizontalHeader().length() > avail
 
         overheads = [overhead(t) for t in tables]
-        rows = sum(t.rowCount() for t in tables)
+        # 表示設定で隠した行は数えない（残りの行で表示領域を分け合う）
+        rows = sum(self._visible_row_count(t) for t in tables)
         readable = max(18, self.fontMetrics().height() + 2)
         # ▲▼で「元の高さ」に戻る判定に使う自動フィット高。手動中は行が大きくなって
         # 横スクロールバーが出るため、スクロールバー分を除いて毎回測り直す（ぶれない）。
@@ -1550,7 +1617,7 @@ class SnapshotCompareDialog(QDialog):
             t.verticalHeader().setDefaultSectionSize(h)
             if t.verticalScrollBarPolicy() != policy:
                 t.setVerticalScrollBarPolicy(policy)
-        heights = [t.rowCount() * h + extra for t, extra in zip(tables, overheads)]
+        heights = [self._visible_row_count(t) * h + extra for t, extra in zip(tables, overheads)]
         self._metric_vsplitter.setSizes(heights)
 
     def _left_auto_height(self, right: int) -> Optional[int]:
@@ -1603,18 +1670,8 @@ class SnapshotCompareDialog(QDialog):
     def _on_default_layout(self) -> None:
         """ボタン状態をリセットしてからレイアウトをデフォルト値に戻す。"""
         self._manual_row_height = False
-        # --- ボタン状態リセット（シグナルを一時ブロックして副作用を防ぐ） ---
-        for btn in (self.btn_toggle_metric, self.btn_toggle_ss, self.btn_toggle_bl):
-            btn.blockSignals(True)
-            btn.setChecked(True)
-            btn.blockSignals(False)
-
-        # --- チェックボックス全オン ---
-        for chk in (self.chk_col_clear, self.chk_col_fc, self.chk_col_acc, self.chk_col_pp, self.chk_col_starpp):
-            chk.blockSignals(True)
-            chk.setChecked(True)
-            chk.blockSignals(False)
-        self._apply_star_col_visibility()
+        # Metric/SS/BL のトグルと Clear〜SPP のチェックは表示設定なので、デフォルトレイアウトでは変えない
+        self._apply_star_col_visibility_inner()
 
         self._bl_below = True
         self.btn_bl_below.setText("BL⇨")
@@ -1625,10 +1682,10 @@ class SnapshotCompareDialog(QDialog):
         self._acc_position = "Left"
         self.btn_acc_pos.setText("Acc⇩")
 
-        # コンテナ表示状態を確定させる
-        self._metric_cmp_container.setVisible(True)
-        self._ss_cmp_container.setVisible(True)
-        self._bl_cmp_container.setVisible(True)
+        # コンテナ表示状態を確定させる（表示設定に従う）
+        self._metric_cmp_container.setVisible(self.btn_toggle_metric.isChecked())
+        self._ss_cmp_container.setVisible(self.btn_toggle_ss.isChecked())
+        self._bl_cmp_container.setVisible(self.btn_toggle_bl.isChecked())
 
         # --- サイズ・行高リセット ---
         self._row_height = self._DEFAULT_ROW_HEIGHT
@@ -1671,10 +1728,11 @@ class SnapshotCompareDialog(QDialog):
         self._save_last_selection()
 
     def _on_toggle_metric(self, checked: bool) -> None:
-        """Metric テーブルの表示/非表示を切り替える。"""
+        """Metric テーブルの表示/非表示を切り替える（表示設定に保存し、Stats 画面にも反映する）。"""
         self._metric_cmp_container.setVisible(checked)
         self._rebalance_splitter()
         self._save_last_selection()
+        display_settings.update_visibility({"svc.metric": checked})
 
     def _on_acc_position_toggle(self) -> None:
         """AccSaberの表示位置を左パネル⇔下パネルでトグルする。"""
@@ -1687,18 +1745,20 @@ class SnapshotCompareDialog(QDialog):
         self._save_last_selection()
 
     def _on_toggle_ss(self, checked: bool) -> None:
-        """ScoreSaber ★別テーブルの表示/非表示を切り替える。"""
+        """ScoreSaber ★別テーブルの表示/非表示を切り替える（表示設定に保存し、Stats 画面にも反映する）。"""
         self._ss_cmp_container.setVisible(checked)
         self._rebalance_splitter()
         self._sync_star_table_columns()
         self._save_last_selection()
+        display_settings.update_visibility({"svc.scoresaber": checked})
 
     def _on_toggle_bl(self, checked: bool) -> None:
-        """BeatLeader ★別テーブルの表示/非表示を切り替える。"""
+        """BeatLeader ★別テーブルの表示/非表示を切り替える（表示設定に保存し、Stats 画面にも反映する）。"""
         self._bl_cmp_container.setVisible(checked)
         self._rebalance_splitter()
         self._sync_star_table_columns()
         self._save_last_selection()
+        display_settings.update_visibility({"svc.beatleader": checked})
 
     def _on_toggle_header(self, checked: bool) -> None:
         """全テーブルのタイトルヘッダの表示/非表示を切り替える。"""
@@ -1721,20 +1781,181 @@ class SnapshotCompareDialog(QDialog):
         self._save_last_selection()
         super().closeEvent(event)
 
+    def _star_group_checks(self) -> dict:
+        """比較画面の列チェック → 表示設定の列群（display_settings.COMPARE_STAR_GROUPS）の名前。"""
+        return {
+            "clear": self.chk_col_clear,
+            "fc": self.chk_col_fc,
+            "acc": self.chk_col_acc,
+            "pp": self.chk_col_pp,
+            "spp": self.chk_col_starpp,
+        }
+
     def _apply_star_col_visibility(self, *_) -> None:
-        """Clear/FC/Acc/PP/SPP 列グループの表示/非表示を SS/BL 両テーブルに適用する。"""
-        self._save_last_selection()
+        """Clear/FC/Acc/PP/SPP のチェックを表示設定に保存し、SS/BL 両テーブルと Stats 画面に反映する。
+
+        Clear のチェックは Clears と Clear Rate の両方、FC のチェックは FC と FC Rate の両方を同じ値にする。
+        """
         self._apply_star_col_visibility_inner()
+        # チェックが今の設定と食い違う群だけ書く。触っていない群（Clear Rate だけ隠した、など）はそのまま残す
+        vis = display_settings.load_visibility()
+        changes = {}
+        for group, chk in self._star_group_checks().items():
+            keys = display_settings.COMPARE_STAR_GROUPS[group]
+            if chk.isChecked() != display_settings.any_visible(vis, keys):
+                for key in keys:
+                    changes[key] = chk.isChecked()
+        if changes:
+            display_settings.update_visibility(changes)
+
+    def _set_all_star_checks(self, checked: bool) -> None:
+        for chk in self._star_group_checks().values():
+            chk.blockSignals(True)
+            chk.setChecked(checked)
+            chk.blockSignals(False)
+        # 5 つのチェックをまとめて 1 回で保存する
+        self._apply_star_col_visibility()
 
     def _on_chk_all(self) -> None:
         """Clear/FC/Acc/PP/SPP すべてをチェックする。"""
-        for chk in (self.chk_col_clear, self.chk_col_fc, self.chk_col_acc, self.chk_col_pp, self.chk_col_starpp):
-            chk.setChecked(True)
+        self._set_all_star_checks(True)
 
     def _on_chk_none(self) -> None:
         """Clear/FC/Acc/PP/SPP すべてのチェックを外す。"""
-        for chk in (self.chk_col_clear, self.chk_col_fc, self.chk_col_acc, self.chk_col_pp, self.chk_col_starpp):
-            chk.setChecked(False)
+        self._set_all_star_checks(False)
+
+    # ---------------- 表示設定 ----------------
+
+    def _on_open_display_settings(self) -> None:
+        """表示設定のウィンドウを開く（OK で保存し、この画面と Stats 画面に反映する）。"""
+        try:
+            display_settings.open_display_settings(self)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, ui_text("Display Settings", "表示設定"), ui_text(
+                f"Failed to open display settings:\n{exc}", f"表示設定を開けませんでした:\n{exc}"))
+
+    def _sync_controls_from_display_settings(self) -> None:
+        """表示設定の値を Metric/SS/BL のトグルと Clear〜SPP のチェックに写す（シグナルは出さない）。"""
+        vis = self._display_vis
+        for btn, key in (
+            (self.btn_toggle_metric, "svc.metric"),
+            (self.btn_toggle_ss, "svc.scoresaber"),
+            (self.btn_toggle_bl, "svc.beatleader"),
+        ):
+            btn.blockSignals(True)
+            btn.setChecked(vis[key])
+            btn.blockSignals(False)
+        for group, chk in self._star_group_checks().items():
+            chk.blockSignals(True)
+            chk.setChecked(display_settings.any_visible(vis, display_settings.COMPARE_STAR_GROUPS[group]))
+            chk.blockSignals(False)
+
+    def _on_display_settings_changed(self) -> None:
+        """表示設定が保存されたら、この画面のトグル・チェック・列・行・枠に当て直す。"""
+        if not self.isVisible():
+            # 閉じた比較画面（親の Stats 画面が持ち続ける）は何もしない。次に開くときに読み直す
+            return
+        old = self._display_vis
+        self._display_vis = display_settings.load_visibility()
+        self._sync_controls_from_display_settings()
+        vis = self._display_vis
+        if (old["svc.metric"], old["svc.scoresaber"], old["svc.beatleader"]) != (
+                vis["svc.metric"], vis["svc.scoresaber"], vis["svc.beatleader"]):
+            self._metric_cmp_container.setVisible(vis["svc.metric"])
+            self._ss_cmp_container.setVisible(vis["svc.scoresaber"])
+            self._bl_cmp_container.setVisible(vis["svc.beatleader"])
+            self._rebalance_splitter()
+        if old["svc.accsaber"] != vis["svc.accsaber"]:
+            self._apply_acc_position()
+        self._apply_star_col_visibility_inner()
+        self._apply_acc_column_visibility()
+        self._apply_row_visibility()
+        self._fit_comparison_tables()
+
+    # AccSaber 比較グリッドの列（A / B / Δ）と、左の AccSaber 表のグループ名 → 表示設定のキー
+    _ACC_CMP_COLUMN_KEYS = {
+        "acc.ap": (1, 2, 3), "acc.rank": (4, 5, 6), "acc.play_count": (7, 8, 9),
+        "acc.avg_acc": (10, 11, 12), "acc.skill_level": (13, 14, 15),
+    }
+    _ACC_GROUP_KEYS = {
+        "AP": "acc.ap", "Rank": "acc.rank", "Play Count": "acc.play_count",
+        "Avg Acc": "acc.avg_acc", "Skill Level": "acc.skill_level",
+    }
+    # Metric 表の行の名前（[SS]/[BL] を除いたもの）→ 表示設定のキー。SS と BL の同じ行は同じキー
+    _METRIC_ROW_KEYS = {
+        "PP": "metric.pp", "Rank": "metric.rank", "Avg Ranked Acc": "metric.avg_ranked_acc",
+        "Total Play Count": "metric.total_play_count", "Ranked Play Count": "metric.ranked_play_count",
+        "Prestige": "metric.prestige", "Acc PP": "metric.acc_pp", "Tech PP": "metric.tech_pp",
+        "Pass PP": "metric.pass_pp", "Steam playtime": "metric.steam_playtime",
+        "Steam プレイ時間": "metric.steam_playtime",
+    }
+
+    def _apply_acc_column_visibility(self) -> None:
+        """AccSaber の列（AP・Rank・Play Count・Avg Acc・Skill Level）を比較グリッドの列と左の表の行に当てる。"""
+        vis = self._display_vis
+        for key, cols in self._ACC_CMP_COLUMN_KEYS.items():
+            for col in cols:
+                self.acc_cmp_table.setColumnHidden(col, not vis[key])
+        for start, count, label in self._acc_row_groups:
+            if start + count > self.table_acc.rowCount():
+                continue
+            key = self._ACC_GROUP_KEYS.get(label)
+            hidden = key is not None and not vis[key]
+            for r in range(start, start + count):
+                self.table_acc.setRowHidden(r, hidden)
+            if count > 1:
+                # 行を全部隠したグループのまとまり（ラベルのセル）が残ると、隣の行に重なって描かれるため外す。
+                # 1×1 に 1×1 を指定すると Qt が警告を出すので、変わるときだけ指定する
+                want = 1 if hidden else count
+                if self.table_acc.rowSpan(start, 0) != want:
+                    self.table_acc.setSpan(start, 0, want, 1)
+
+    def _capture_row_layout(self) -> None:
+        """Metric 表を作り直した直後に、行ごとのキーとアイコンのグループ（行のまとまり）を覚える。"""
+        keys = []
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, 1)
+            keys.append(self._METRIC_ROW_KEYS.get(item.text()) if item is not None else None)
+        self._metric_row_keys = keys
+        groups = []
+        r = 0
+        while r < self.table.rowCount():
+            span = self.table.rowSpan(r, 0)
+            item = self.table.item(r, 0)
+            if span > 1 and item is not None:
+                # [開始行, 行数, アイコンのセル, 今アイコンを置いている行]
+                # clone() は PySide で後に落ちることがあるため、コピーコンストラクタで写す
+                groups.append([r, span, QTableWidgetItem(item), r])
+                r += span
+            else:
+                r += 1
+        self._metric_groups = groups
+
+    def _apply_row_visibility(self) -> None:
+        """Metric 表の行を表示設定に合わせて隠す。グループの先頭行を隠したら、アイコンを最初の表示行へ移す。"""
+        vis = self._display_vis
+        for r, key in enumerate(self._metric_row_keys):
+            if r < self.table.rowCount():
+                self.table.setRowHidden(r, key is not None and not vis[key])
+        for group in self._metric_groups:
+            start, count, icon_item, anchor = group
+            if anchor < self.table.rowCount() and self.table.rowSpan(anchor, 0) > 1:
+                self.table.setSpan(anchor, 0, 1, 1)  # 今のまとまりを外す
+            shown = [r for r in range(start, start + count) if not self.table.isRowHidden(r)]
+            first = shown[0] if shown else start
+            if first != anchor:
+                blank = QTableWidgetItem("")
+                blank.setBackground(label_cell_color())
+                self.table.setItem(anchor, 0, blank)
+            self.table.setItem(first, 0, QTableWidgetItem(icon_item))
+            # 全部隠したグループはまとめない（まとまりが残ると隣の行に重なって描かれる）
+            if shown and start + count - first > 1:
+                self.table.setSpan(first, 0, start + count - first, 1)
+            group[3] = first
+
+    @staticmethod
+    def _visible_row_count(table: QTableWidget) -> int:
+        return sum(1 for r in range(table.rowCount()) if not table.isRowHidden(r))
 
     def _apply_star_col_visibility_inner(self) -> None:
         """Clear/FC/Acc/PP/SPP 列グループの表示/非表示を実際に適用する。"""
@@ -1798,8 +2019,10 @@ class SnapshotCompareDialog(QDialog):
         - Left モード: 左側リスト (_acc_metric_container) を表示、右下グリッド (_acc_cmp_container) を非表示
         - Bottom モード: 右下グリッド (_acc_cmp_container) を表示、左側リスト (_acc_metric_container) を非表示
         """
-        show_metric = (self._acc_position == "Left")
-        show_cmp = (self._acc_position == "Bottom")
+        # 表示設定で AccSaber を隠しているときは、左・下のどちらも出さない（残りの表に高さを渡す）
+        acc_vis = self._display_vis["svc.accsaber"]
+        show_metric = acc_vis and (self._acc_position == "Left")
+        show_cmp = acc_vis and (self._acc_position == "Bottom")
         self._acc_metric_container.setVisible(show_metric)
         self._acc_cmp_container.setVisible(show_cmp)
 
@@ -1960,6 +2183,9 @@ class SnapshotCompareDialog(QDialog):
         self.table_acc.setRowCount(0)
         self.ss_star_table.setRowCount(0)
         self.bl_star_table.setRowCount(0)
+        self._metric_row_keys = []
+        self._metric_groups = []
+        self._acc_row_groups = []
         # setRowCount(0) で垂直ヘッダの設定がリセットされるため再適用する
         self._apply_row_height()
         # AccSaber 比較グリッドのデータをクリア
@@ -2440,6 +2666,7 @@ class SnapshotCompareDialog(QDialog):
             self.table_acc.setItem(start_row, 0, _gi)
             if count > 1:
                 self.table_acc.setSpan(start_row, 0, count, 1)
+            self._acc_row_groups.append((start_row, count, group_text))
 
         # AccSaber 行: self.table_acc に出力 (row_acc = 0 から)
         row_acc = 0
@@ -3244,4 +3471,8 @@ class SnapshotCompareDialog(QDialog):
             self.table.setColumnWidth(col, max(previous_width, self.table.columnWidth(col)))
         # チェックボックスで設定された列の表示/非表示を再適用
         self._apply_star_col_visibility_inner()
+        # 表示設定の行・列（Metric 表の行、AccSaber の列）を当てる
+        self._capture_row_layout()
+        self._apply_row_visibility()
+        self._apply_acc_column_visibility()
         self._fit_comparison_tables()

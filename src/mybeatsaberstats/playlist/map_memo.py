@@ -361,7 +361,8 @@ def _tag_name(token: str) -> str:
 
 
 def count_lines(text: str) -> int:
-    return normalize_newlines(text).count("\n") + 1
+    from .memo_markup import display_text
+    return display_text(normalize_newlines(text)).count("\n") + 1
 
 
 # ── 書き込み ───────────────────────────────────────────────────────────────

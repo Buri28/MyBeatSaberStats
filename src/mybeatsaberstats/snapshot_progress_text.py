@@ -23,6 +23,8 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
          "ScoreSaber のランクマップを更新中...（全件）"),
         (r"Updating ScoreSaber Ranked Maps \(last fetch: (?P<at>[^)]+)\)\.\.\.",
          "ScoreSaber のランクマップを更新中...（前回の取得: {at}）"),
+        (r"Updating ScoreSaber reweight history \((?P<page>[^)]+)\)\.\.\.",
+         "ScoreSaber のリウェイトの履歴を更新中...（{page}）"),
         (r"Skipping ScoreSaber Ranked Maps\.\.\.", "ScoreSaber のランクマップの取得を省略..."),
         (r"Updating BeatLeader Ranked Maps \((?P<pct>\d+)%, page (?P<page>[^)]+)\)\.\.\.",
          "BeatLeader のランクマップを更新中...（{pct}%、ページ {page}）"),
@@ -46,11 +48,11 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
          "AccSaber Reloaded のプレイヤースコアを取得中..."),
         (r"Collecting (?P<svc>ScoreSaber|BeatLeader) star stats\.\.\.", "{svc} の★別統計を集計中..."),
         (r"Skipping (?P<svc>ScoreSaber|BeatLeader) star stats\.\.\.", "{svc} の★別統計の集計を省略..."),
-        (r"Recollecting (?P<svc>ScoreSaber|BeatLeader) star stats\.\.\.", "{svc} の★別統計を集計し直し中..."),
+        (r"Recollecting (?P<svc>ScoreSaber|BeatLeader) star stats\.\.\.", "{svc} の★別統計を再集計中..."),
         (r"Reconciling (?P<svc>ScoreSaber|BeatLeader) ranked maps \(page (?P<page>[^)]+)\)\.\.\.",
-         "PP を合わせるため {svc} のランクマップを取り直し中...（ページ {page}）"),
+         "PP を一致させるため、{svc} のランクマップを再取得中...（ページ {page}）"),
         (r"Reconciling (?P<svc>ScoreSaber|BeatLeader) player scores \(page (?P<page>[^)]+)\)\.\.\.",
-         "PP を合わせるため {svc} のプレイヤースコアを取り直し中...（ページ {page}）"),
+         "PP を一致させるため、{svc} のプレイヤースコアを再取得中...（ページ {page}）"),
         (r"Saving snapshot\.\.\.", "スナップショットを保存中..."),
         (r"Done: (?P<name>.+)", "完了: {name}"),
         # ── BeatLeader の★別統計（collector/beatleader.py の _step） ──
@@ -77,7 +79,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"Done", "完了"),
         # ── 進捗ダイアログに並べる警告のうち、決まった文のもの ──
         (r"(?P<svc>ScoreSaber|BeatLeader) PP reconcile: failed to refetch all scores\.",
-         "{svc} の PP 照合: スコアを全部取り直せませんでした。"),
+         "{svc} の PP 照合: スコアの再取得を完了できませんでした。"),
         (r"BeatLeader star stats: failed to collect during snapshot\.",
          "BeatLeader の★別統計: スナップショットの取得中に集計できませんでした。"),
         (r"Playlist Export All is checked, but no enabled batch items were found\.",
@@ -85,41 +87,41 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         # ── プレイヤースコアの取得の警告（collector/beatleader.py・collector/scoresaber.py の _warn） ──
         (r"BeatLeader player scores: page (?P<page>\d+) could not be recovered during snapshot; "
          r"next snapshot will refetch only that range\.",
-         "BeatLeader のプレイヤースコア: ページ {page} をスナップショット中に取り直せませんでした。"
-         "次のスナップショットでその範囲だけ取り直します。"),
+         "BeatLeader のプレイヤースコア: ページ {page} をスナップショットの取得中に再取得できませんでした。"
+         "次のスナップショットで、その範囲のみを再取得します。"),
         (r"(?P<svc>ScoreSaber|BeatLeader) player scores: page (?P<page>\d+) could not be fetched "
          r"\((?P<cause>.*)\); using existing cache for this snapshot; (?P<next>.+)",
          "{svc} のプレイヤースコア: ページ {page} を取得できませんでした（{cause}）。"
-         "今回は保存済みのスコアを使います。{next}"),
+         "今回は保存済みのスコアを使用します。{next}"),
         (r"BeatLeader player scores: page (?P<page>\d+) fetch failed; "
          r"will retry failed pages during BeatLeader star stats\.",
-         "BeatLeader のプレイヤースコア: ページ {page} の取得に失敗しました。BeatLeader の★別統計の集計で取り直します。"),
+         "BeatLeader のプレイヤースコア: ページ {page} の取得に失敗しました。BeatLeader の★別統計の集計時に再取得します。"),
         (r"BeatLeader player scores: rate limited \(HTTP 429\); "
          r"stopped fetching and will retry the remaining pages later\.",
-         "BeatLeader のプレイヤースコア: 取得の回数制限（HTTP 429）にかかったため、取得を止めました。"
-         "残りのページは後で取り直します。"),
+         "BeatLeader のプレイヤースコア: 取得の回数制限（HTTP 429）に達したため、取得を中止しました。"
+         "残りのページは後で再取得します。"),
         (r"BeatLeader player scores: (?P<n>\d+) pages failed in a row; Fetch ALL stopped\. "
          r"Failed pages will be retried later; select Fetch ALL again to refetch all pages\.",
-         "BeatLeader のプレイヤースコア: {n} ページ続けて失敗したため、「すべて取得」を止めました。"
-         "失敗したページは後で取り直します。全ページを取り直すには、もう一度「すべて取得」を選んでください。"),
+         "BeatLeader のプレイヤースコア: {n} ページ続けて失敗したため、「すべて取得（全履歴）」を中止しました。"
+         "失敗したページは後で再取得します。すべてのページを再取得するには、再度「すべて取得（全履歴）」をオンにして取得してください。"),
         (r"BeatLeader player scores: (?P<n>\d+) pages failed in a row; "
          r"stopped fetching and will retry the remaining pages later\.",
-         "BeatLeader のプレイヤースコア: {n} ページ続けて失敗したため、取得を止めました。残りのページは後で取り直します。"),
+         "BeatLeader のプレイヤースコア: {n} ページ続けて失敗したため、取得を中止しました。残りのページは後で再取得します。"),
         (r"ScoreSaber player scores: the unfetched range from the previous snapshot could not be fetched "
          r"\((?P<cause>.*)\); the next snapshot will refetch only that range\.",
-         "ScoreSaber のプレイヤースコア: 前回のスナップショットで取れなかった範囲を取得できませんでした（{cause}）。"
-         "次のスナップショットでその範囲だけ取り直します。"),
+         "ScoreSaber のプレイヤースコア: 前回のスナップショットで取得できなかった範囲を、今回も取得できませんでした（{cause}）。"
+         "次のスナップショットで、その範囲のみを再取得します。"),
     )
 ]
 
 # 上の {next} に入る、次の回の動き
 _NEXT_STEPS: dict[str, str] = {
     "Fetch ALL did not run; select it again to refetch all pages.":
-        "「すべて取得」は行われませんでした。全ページを取り直すには、もう一度選んでください。",
+        "「すべて取得（全履歴）」は実行されませんでした。すべてのページを再取得するには、再度オンにして取得してください。",
     "Fetch ALL stopped; select it again to refetch the remaining pages.":
-        "「すべて取得」は途中で止まりました。残りのページを取り直すには、もう一度選んでください。",
+        "「すべて取得（全履歴）」は途中で中断されました。残りのページを再取得するには、再度オンにして取得してください。",
     "the next snapshot will refetch only the unfetched range.":
-        "次のスナップショットで、取れなかった範囲だけ取り直します。",
+        "次のスナップショットで、取得できなかった範囲のみを再取得します。",
     "the next snapshot will fetch new scores as usual.":
         "次のスナップショットでは、いつもどおり新しいスコアを取得します。",
 }

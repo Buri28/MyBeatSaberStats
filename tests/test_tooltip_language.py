@@ -218,11 +218,11 @@ def test_button_labels_follow_saved_language(app, tmp_path, monkeypatch):
         localize_button_box(box)
         try:
             assert window.compare_button.text() == "🔍 Compare"
-            assert window.btn_default_layout.text() == "Default Layout"
+            assert window.btn_default_layout.text() == "Default\nLayout"
             save_language(window, "ja")
             assert window.compare_button.text() == "🔍 比較"
             assert window.settings_button.text() == "⚙ 設定"
-            assert window.btn_default_layout.text() == "既定のレイアウト"
+            assert window.btn_default_layout.text() == "デフォルト\nレイアウト"
             # ほかの画面と表記を揃えて、ボタンの名前も日本語にする（幅は文字に合わせて広げる）
             assert window.maps_button.text() == "🗺 マップ"
             assert window.snapshot_button.text() == "📷 スナップショット"

@@ -1410,8 +1410,8 @@ def _get_beatleader_player_scores(
         if recovered_pages:
             ok_pages = sorted(p for p in set(requested_pages) if p in page_items)
             _warn(
-                f"BeatLeaderスコア取得: 未回収ページ {sorted(set(recovered_pages))} を★統計の取得時に取り直しました"
-                f"（読んだページ {len(ok_pages)}/{page_meta['max_pages'] or '?'}: {_compact_pages(ok_pages) or 'なし'}）。"
+                f"BeatLeaderスコア取得: 未回収ページ {sorted(set(recovered_pages))} を★統計の取得時に再取得しました"
+                f"（読み込んだページ {len(ok_pages)}/{page_meta['max_pages'] or '?'}: {_compact_pages(ok_pages) or 'なし'}）。"
             )
         if scores_by_lb_id:
             # 取りこぼした範囲を取り直しただけで、差分取得を済ませたことにはならないので fetched_at は変えない
@@ -1607,22 +1607,22 @@ def _get_beatleader_player_scores(
         max_pages_text = page_meta["max_pages"] or "?"
         api_total = page_meta["total"]
         count_text = f"キャッシュ {len(scores_by_lb_id)} 件 / API {api_total if api_total is not None else '?'} 件"
-        pages_text = f"読んだページ {len(read_pages)}/{max_pages_text}: {_compact_pages(read_pages) or 'なし'}"
+        pages_text = f"読み込んだページ {len(read_pages)}/{max_pages_text}: {_compact_pages(read_pages) or 'なし'}"
         if failed_read:
-            pages_text += f"、取れなかったページ {_compact_pages(failed_read)}"
+            pages_text += f"、取得できなかったページ {_compact_pages(failed_read)}"
         if remaining:
             rest_pages = sorted({p for r in remaining for p in _range_pages(r)})
             _warn(
-                f"BeatLeaderスコア取得: 前回の未回収ページ {prev_pages} のうち {rest_pages} を取り直せませんでした"
-                f"（{pages_text}。{count_text}）。このあと★統計の取得時と次回に、その範囲だけ取り直します。"
+                f"BeatLeaderスコア取得: 前回の未回収ページ {prev_pages} のうち {rest_pages} を再取得できませんでした"
+                f"（{pages_text}。{count_text}）。この後の★統計の取得時と次回に、その範囲のみを再取得します。"
             )
         else:
             if extra_pages:
-                how = f"うち取り直し {_compact_pages(extra_pages)}、範囲のスコア {recovered_items} 件"
+                how = f"うち再取得 {_compact_pages(extra_pages)}、範囲のスコア {recovered_items} 件"
             else:
-                how = "差分取得で読んだページだけで埋まりました"
+                how = "差分取得で読み込んだページのみで補完しました"
             _warn(
-                f"BeatLeaderスコア取得: 前回の未回収ページ {prev_pages} を取り直しました"
+                f"BeatLeaderスコア取得: 前回の未回収ページ {prev_pages} を再取得しました"
                 f"（{pages_text}。{how}。{count_text}）。"
             )
 

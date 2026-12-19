@@ -1,0 +1,271 @@
+"""ScoreSaber のリウェイトの履歴（いつ・どの譜面の★が・いくつからいくつになったか）の保存と参照。
+
+★の更新（ss_reweights.apply_scoresaber_reweights）とは独立した記録で、cache/HISTORY_FILE_NAME に保存する。
+★の更新が読まなかったページ（全件取得より前の月・全体リウェイト）も含めて、wiki のすべてのページを 1 回ずつ読む。
+
+- index / index_checked_at / index_ok：一覧ページの内容と、読もうとした日時。★の更新と合わせて 1 日 1 回までしか読まない。
+- pages：読み取ったページ（日付と、曲名・難易度・譜面作者・旧★・新★の行）。1 ページごとに保存するため、
+  途中で失敗・キャンセルしても、次回は未取得のページだけを読む。
+- failed：読めなかったページ。次回は後回しにし、続けて失敗したページは 1 日 1 回だけ読み直す。
+- charts：pages を SS ランク譜面キャッシュと照合した結果（譜面ハッシュ → モード → 難易度 → [日付, 旧★, 新★] の列）。
+  画面はこれだけを読む。一致が 0 件・複数の行は入れない。
+"""
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+from . import ss_reweights as sr
+
+HISTORY_FILE_NAME = "scoresaber_reweight_history.json"
+DIFFICULTY_ORDER = ("Easy", "Normal", "Hard", "Expert", "Expert+")
+_DIFFICULTY_NAMES = {1: "Easy", 3: "Normal", 5: "Hard", 7: "Expert", 9: "Expert+"}
+_ROW_KEYS = ("name", "difficulty", "mapper", "old", "new")
+
+
+def _dict(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+class ReweightHistory:
+    """履歴ファイルの読み書き。書き込みに失敗しても例外は出さず、ログだけ残す。"""
+
+    def __init__(self, cache_dir: Path, now: Optional[datetime] = None) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.path = self.cache_dir / HISTORY_FILE_NAME
+        self.now = now or datetime.now(timezone.utc)
+        self.data = sr._read_json(self.path)
+
+    def _write(self, fn: Callable[[dict], None]) -> bool:
+        def _fn(data: dict) -> None:
+            fn(data)
+            self.data = data
+        try:
+            sr._update_state(self.path, _fn, compact=True)
+            return True
+        except OSError as exc:
+            sr._log(f"履歴を保存できませんでした（{exc}）")
+            return False
+
+    def _recent(self, value: object) -> bool:
+        when = sr._parse_dt(value)
+        return when is not None and timedelta(0) <= self.now - when < timedelta(hours=sr.INDEX_INTERVAL_HOURS)
+
+    # ---- 一覧ページ
+
+    @property
+    def index(self) -> list[dict]:
+        """最後に読めた一覧（いつ読んだものでも）。"""
+        pages = self.data.get("index")
+        return [p for p in pages if isinstance(p, dict) and p.get("slug") and p.get("url")] if isinstance(pages, list) else []
+
+    def recent_index(self) -> Optional[list[dict]]:
+        """1 日以内に読めた一覧。無ければ None。"""
+        return (self.index or None) if self.data.get("index_ok") and self._recent(self.data.get("index_checked_at")) else None
+
+    def index_failed_recently(self) -> bool:
+        return not self.data.get("index_ok") and self._recent(self.data.get("index_checked_at"))
+
+    def record_index(self, pages: Optional[list[dict]]) -> None:
+        """一覧を読んだ結果を残す。読めなかったとき（None）は、前の一覧を残したまま日時だけ進める。"""
+        def _fn(data: dict) -> None:
+            data["index_checked_at"] = sr._iso(self.now)
+            data["index_ok"] = pages is not None
+            if pages is not None:
+                data["index"] = pages
+        self._write(_fn)
+
+    def may_read_index(self) -> bool:
+        """★の更新が読んだ分も含めて、1 日以内に一覧を読もうとしていなければ True。"""
+        state = sr._read_json(self.cache_dir / sr.STATE_FILE_NAME)
+        return not self._recent(self.data.get("index_checked_at")) and not self._recent(state.get("index_checked_at"))
+
+    # ---- 月ごとのページ
+
+    @property
+    def pages(self) -> dict:
+        return _dict(self.data.get("pages"))
+
+    def page(self, slug: str) -> Optional[dict]:
+        """読み取り済みのページを parse_page と同じ形で返す。無い・読み直す必要があるときは None。"""
+        page = _dict(self.pages.get(slug))
+        if not page or page.get("recheck"):
+            return None
+        try:
+            return {"title": page["title"], "date": date.fromisoformat(page["date"]), "global": bool(page["global"]),
+                    "rows": [dict(zip(_ROW_KEYS, row, strict=True)) for row in page["rows"]]}
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def add_page(self, slug: str, parsed: dict) -> bool:
+        def _fn(data: dict) -> None:
+            data["pages"] = {**_dict(data.get("pages")), slug: {
+                "at": sr._iso(self.now), "title": parsed["title"], "date": parsed["date"].isoformat(),
+                "global": parsed["global"], "rows": [[row[k] for k in _ROW_KEYS] for row in parsed["rows"]],
+            }}
+            data["failed"] = {k: v for k, v in _dict(data.get("failed")).items() if k != slug}
+        return self._write(_fn)
+
+    def mark_recheck(self, slug: str) -> None:
+        """★の更新が SS 未反映で持ち越したページ。次回は保存分を使わずに wiki から読み直す。"""
+        def _fn(data: dict) -> None:
+            page = _dict(data.get("pages")).get(slug)
+            if isinstance(page, dict):
+                page["recheck"] = True
+        self._write(_fn)
+
+    def record_failure(self, slug: str) -> None:
+        def _fn(data: dict) -> None:
+            failed = _dict(data.get("failed"))
+            count = _dict(failed.get(slug)).get("count")
+            failed[slug] = {"at": sr._iso(self.now), "count": (count if isinstance(count, int) else 0) + 1}
+            data["failed"] = failed
+        self._write(_fn)
+
+    def missing_pages(self) -> list[dict]:
+        """まだ読んでいないページ。前に失敗したページは最後に回し、2 回以上失敗したページは 1 日空ける。"""
+        failed = _dict(self.data.get("failed"))
+        todo = []
+        for page in self.index:
+            slug = page["slug"]
+            fail = _dict(failed.get(slug))
+            if slug in self.pages or (fail.get("count", 0) >= 2 and self._recent(fail.get("at"))):
+                continue
+            todo.append(page)
+        return sorted(todo, key=lambda p: p["slug"] in failed)
+
+    def set_charts(self, charts: dict) -> None:
+        if charts != self.data.get("charts"):
+            self._write(lambda data: data.__setitem__("charts", charts))
+
+
+# ---------------------------------------------------------------- 照合
+
+def match_rows(pages: dict, leaderboards: dict) -> tuple[dict, dict]:
+    """全ページの行をランク譜面キャッシュと照合する。(charts, {"rows", "matched", "none", "multiple"})。
+
+    1 行ごとに全譜面を調べないよう、難易度と曲名で候補を絞ってから ss_reweights.find_candidates で判定する。
+    """
+    by_name: dict[tuple, dict] = {}
+    for lb_id, lb in leaderboards.items():
+        if not isinstance(lb, dict):
+            continue
+        name = _DIFFICULTY_NAMES.get(_dict(lb.get("difficulty")).get("difficulty"))
+        song, sub = sr._norm(lb.get("songName")), sr._norm(lb.get("songSubName"))
+        for title in {song, f"{song} {sub}".strip()}:
+            by_name.setdefault((name, title), {})[lb_id] = lb
+    charts: dict = {}
+    counts = {"rows": 0, "matched": 0, "none": 0, "multiple": 0}
+    for page in sorted(pages.values(), key=lambda p: str(_dict(p).get("date"))):
+        for values in _dict(page).get("rows") or []:
+            row = dict(zip(_ROW_KEYS, values))
+            number = sr._DIFFICULTY_NUMBERS.get(sr._norm(row.get("difficulty")).replace(" ", ""))
+            name = _DIFFICULTY_NAMES.get(number)
+            found = sr.find_candidates(row, by_name.get((name, sr._norm(row.get("name"))), {}))
+            counts["rows"] += 1
+            if len(found) > 1:
+                counts["multiple"] += 1
+                continue
+            lb = leaderboards[found[0]] if found else {}
+            mode = str(_dict(lb.get("difficulty")).get("gameMode") or "").removeprefix("Solo")
+            song_hash = str(lb.get("songHash") or "").upper()
+            if not (song_hash and mode and row["old"] and row["new"]) or _ranked_after(lb, page["date"]):
+                counts["none"] += 1
+                continue
+            counts["matched"] += 1
+            charts.setdefault(song_hash, {}).setdefault(mode, {}).setdefault(name, []).append(
+                [page["date"], row["old"], row["new"]])
+    return charts, counts
+
+
+def _ranked_after(lb: dict, page_date: str) -> bool:
+    """リウェイトより後にランクになった譜面か（同名の別バージョンの記録を付けないため。時差の分 1 日の余裕を持つ）。"""
+    try:
+        ranked = date.fromisoformat(str(lb.get("rankedDate"))[:10])
+    except ValueError:
+        return False
+    return ranked > date.fromisoformat(page_date) + timedelta(days=1)
+
+
+# ---------------------------------------------------------------- 取得（Snapshot から呼ぶ）
+
+def update_reweight_history(
+    session,
+    history: ReweightHistory,
+    progress: Optional[Callable[[int, int], None]] = None,
+) -> dict:
+    """未取得のページを読み、ランク譜面キャッシュと照合し直す。失敗しても例外は出さない（キャンセルだけは出す）。"""
+    summary: dict = {"status": "done", "fetched": 0}
+    try:
+        if history.may_read_index():
+            index = None
+            try:
+                index = sr.parse_index(sr._fetch_text(session, sr.REWEIGHTS_INDEX_URL))
+            except Exception as exc:  # noqa: BLE001
+                sr._rethrow_if_cancelled(exc)
+                sr._log(f"履歴: 一覧ページを読めませんでした（{exc}）")
+            history.record_index(index)
+        todo = history.missing_pages()
+        for i, page in enumerate(todo, start=1):
+            if progress is not None:
+                progress(i, len(todo))
+            try:
+                parsed = sr.parse_page(sr._fetch_text(session, page["url"]))
+                if not parsed["rows"]:
+                    raise sr.ReweightParseError("reweight page has no rows")
+            except Exception as exc:  # noqa: BLE001
+                sr._rethrow_if_cancelled(exc)
+                history.record_failure(page["slug"])
+                sr._log(f"履歴: {page['slug']} を読めませんでした（{exc}）。残り {len(todo) - i + 1} ページは次回に回します")
+                summary["status"] = "page_failed"
+                break
+            if not history.add_page(page["slug"], parsed):
+                summary["status"] = "save_failed"
+                break
+            summary["fetched"] += 1
+        leaderboards = _dict(sr._read_json(history.cache_dir / "scoresaber_ranked_maps.json").get("leaderboards"))
+        if history.pages and leaderboards:
+            charts, counts = match_rows(history.pages, leaderboards)
+            history.set_charts(charts)
+            summary.update(counts)
+            sr._log(f"履歴: {len(history.pages)} ページ・{counts['rows']} 行のうち、一致 {counts['matched']} / "
+                    f"対象外 {counts['none'] + counts['multiple']}（一致なし {counts['none']}・複数に一致 {counts['multiple']}）")
+        return summary
+    except Exception as exc:  # noqa: BLE001
+        sr._rethrow_if_cancelled(exc)
+        sr._log(f"履歴の更新に失敗しました（{exc}）")
+        summary["status"] = "error"
+        return summary
+
+
+# ---------------------------------------------------------------- 参照（画面から呼ぶ。通信しない）
+
+_loaded: tuple = (None, {})
+
+
+def chart_history(cache_dir: Path, song_hash: str, mode: str) -> dict[str, list]:
+    """譜面ハッシュとモードで引いた {難易度: [[日付, 旧★, 新★], …]}（Easy → Expert+ の順）。記録が無ければ {}。"""
+    global _loaded
+    path = Path(cache_dir) / HISTORY_FILE_NAME
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if _loaded[0] != key:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            _loaded = (key, _dict(_dict(data).get("charts")))
+    except (OSError, ValueError):
+        return {}
+    chart = _dict(_dict(_loaded[1].get((song_hash or "").upper())).get(mode))
+    return {name: chart[name] for name in DIFFICULTY_ORDER if chart.get(name)}
+
+
+def star_chain(events: list) -> list[str]:
+    """★の推移（小数 2 桁）。前回の新★と次回の旧★が同じなら 1 つにまとめ、違えば両方を並べる。"""
+    chain: list[str] = []
+    for _, old, new in events:
+        if not chain or chain[-1] != f"{old:.2f}":
+            chain.append(f"{old:.2f}")
+        chain.append(f"{new:.2f}")
+    return chain

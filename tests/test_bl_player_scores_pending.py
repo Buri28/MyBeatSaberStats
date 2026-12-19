@@ -198,7 +198,7 @@ def test_page1_down_in_backfill_marks_top_range_and_next_run_reads_only_that_ran
     assert read_cache(cache_dir)["failed_pages"] == []
     assert status2["complete"] is True
     assert len(out) == 2500
-    assert len(warnings2) == 1 and "取り直しました" in warnings2[0] and "読んだページ 3/25: 1-3" in warnings2[0], warnings2
+    assert len(warnings2) == 1 and "再取得しました" in warnings2[0] and "読み込んだページ 3/25: 1-3" in warnings2[0], warnings2
 
 
 def test_api_urls_use_beatleader_com():
@@ -251,8 +251,8 @@ def test_legacy_page1_mark_is_cleared_by_diff_fetch_only(cache_dir):
     assert status["complete"] is True
     assert len(out) == 2505
     assert len(warnings) == 1, warnings
-    assert "前回の未回収ページ [1] を取り直しました" in warnings[0]
-    assert "読んだページ 2/26: 1-2。差分取得で読んだページだけで埋まりました" in warnings[0]
+    assert "前回の未回収ページ [1] を再取得しました" in warnings[0]
+    assert "読み込んだページ 2/26: 1-2。差分取得で読み込んだページのみで補完しました" in warnings[0]
     assert "全ページ" not in warnings[0]
     # 次の回は普段どおり page 1 だけ・メッセージなし
     hc.forget_memoized(None)
@@ -296,8 +296,8 @@ def test_deep_mark_refetches_only_shifted_pages(cache_dir):
     assert saved["failed_pages"] == [] and saved["failed_ranges"] == []
     assert status["complete"] is True
     assert len(warnings) == 1, warnings
-    assert "前回の未回収ページ [12] を取り直しました" in warnings[0]
-    assert "読んだページ 5/27: 1-3, 13-14。うち取り直し 13-14" in warnings[0]
+    assert "前回の未回収ページ [12] を再取得しました" in warnings[0]
+    assert "読み込んだページ 5/27: 1-3, 13-14。うち再取得 13-14" in warnings[0]
     assert "範囲のスコア" in warnings[0] and "キャッシュ 2650 件 / API 2650 件" in warnings[0]
 
 
@@ -310,7 +310,7 @@ def test_deep_mark_is_recovered_in_retry_pass_without_page1(cache_dir):
     assert ids(missing) <= ids(out)
     assert read_cache(cache_dir)["failed_ranges"] == []
     assert status["complete"] is True
-    assert len(warnings) == 1 and "[12] を★統計の取得時に取り直しました" in warnings[0], warnings
+    assert len(warnings) == 1 and "[12] を★統計の取得時に再取得しました" in warnings[0], warnings
 
 
 def test_deep_mark_unrecoverable_keeps_mark(cache_dir):
@@ -324,9 +324,9 @@ def test_deep_mark_unrecoverable_keeps_mark(cache_dir):
     assert saved["failed_ranges"][0]["newer_ts"] == int(api.items[1099 + 150]["timeset"])
     assert status["complete"] is False
     assert not ids(missing) <= ids(out)
-    assert any("取り直せませんでした" in w and "その範囲だけ取り直します" in w and "取れなかったページ" in w
+    assert any("再取得できませんでした" in w and "その範囲のみを再取得します" in w and "取得できなかったページ" in w
                for w in warnings), warnings
-    assert not any("取り直しました" in w for w in warnings)
+    assert not any("再取得しました" in w for w in warnings)
 
 
 def test_partially_recovered_range_is_narrowed(cache_dir):
@@ -359,7 +359,7 @@ def test_legacy_deep_mark_without_range(cache_dir):
     assert sorted(set(api.score_pages)) == [1, 10, 11, 12, 13, 14, 15], api.score_pages
     assert ids(missing) <= ids(out)
     assert read_cache(cache_dir)["failed_ranges"] == [] and status["complete"] is True
-    assert any("[12] を取り直しました" in w for w in warnings), warnings
+    assert any("[12] を再取得しました" in w for w in warnings), warnings
 
 
 def test_consecutive_failures_in_backfill_keep_bounded_range(cache_dir):
@@ -433,7 +433,7 @@ def test_legacy_long_run_of_marks_does_not_read_all_pages(cache_dir):
     _out, warnings, status = run(api)
     assert len(set(api.score_pages)) <= 4, api.score_pages
     assert read_cache(cache_dir)["failed_ranges"] == [] and status["complete"] is True
-    assert any("取り直しました" in w for w in warnings), warnings
+    assert any("再取得しました" in w for w in warnings), warnings
 
 
 def test_legacy_marks_from_page1_to_end_do_not_read_all_pages(cache_dir):

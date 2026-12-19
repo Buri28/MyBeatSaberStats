@@ -41,6 +41,7 @@ from .beatleader import (
 from ..beatleader import BeatLeaderPlayer, fetch_player as fetch_bl_player
 from ..beatleader import BASE_URL as _BL_API_BASE_URL
 from .map_store import MapStore
+from ..ss_reweight_history import ReweightHistory, update_reweight_history
 from ..ss_reweights import apply_scoresaber_reweights
 from ..ranked_seed import import_ranked_seed
 
@@ -985,6 +986,7 @@ def _create_snapshot_for_steam_id(
             bl_ranked_bg = None
 
     if options.fetch_ss_ranked_maps:
+        ss_reweight_history = ReweightHistory(CACHE_DIR)
         try:
             _ss_ranked_cache_path = CACHE_DIR / "scoresaber_ranked_maps.json"
             _ss_ranked_before_ids = _load_scoresaber_ranked_ids(_ss_ranked_cache_path)
@@ -1017,7 +1019,7 @@ def _create_snapshot_for_steam_id(
             _step(0.02, f"Updating ScoreSaber Ranked Maps (last fetch: {fetch_label})...")
             try:
                 # 差分取得の窓より古い譜面の★のリウェイトを、wiki の月例リウェイトのページで拾う（1 日 1 回まで。失敗しても続ける）
-                apply_scoresaber_reweights(session, CACHE_DIR)
+                apply_scoresaber_reweights(session, CACHE_DIR, history=ss_reweight_history)
             except Exception as exc:  # noqa: BLE001
                 _rethrow_if_cancelled(exc)
                 print(f"SS reweight: 処理に失敗しました（{exc}）")
@@ -1030,6 +1032,11 @@ def _create_snapshot_for_steam_id(
         except Exception as exc:  # noqa: BLE001
             _rethrow_if_cancelled(exc)
             pass
+        # リウェイトの履歴（譜面の詳細欄・メモ用）。初回だけ過去のすべてのページを読む。上の結果によらず行い、失敗しても続ける
+        update_reweight_history(
+            session, ss_reweight_history,
+            progress=lambda page, total: _step(0.05, f"Updating ScoreSaber reweight history ({page}/{total})..."),
+        )
     else:
         print("2. ScoreSaber Ranked Maps 取得スキップ（オプションが無効）")
         _step(0.05, "Skipping ScoreSaber Ranked Maps...")

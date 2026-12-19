@@ -34,38 +34,38 @@ CASES = [
     ("Fetching AccSaber Reloaded ranks...", "AccSaber Reloaded のランクを取得中..."),
     ("Collecting BeatLeader star stats: aggregating 1,200/3,456", "BeatLeader の★別統計を集計中: 1,200/3,456"),
     ("Reconciling ScoreSaber player scores (page 3/?)...",
-     "PP を合わせるため ScoreSaber のプレイヤースコアを取り直し中...（ページ 3/?）"),
+     "PP を一致させるため、ScoreSaber のプレイヤースコアを再取得中...（ページ 3/?）"),
     ("Done: 76561198000000000_2026-12-04T07-23-08Z.json", "完了: 76561198000000000_2026-12-04T07-23-08Z.json"),
     ("Exporting: AccSaber True ★10-12...", "出力中: AccSaber True ★10-12..."),
     ("Loading BeatSaver: Curated (7 days)...", "BeatSaver から読み込み中: Curated (7 days)..."),
     ("Updating BeatSaver metadata... 5/120", "BeatSaver のマップ情報を更新中... 5/120"),
     ("Done", "完了"),
-    ("BeatLeader PP reconcile: failed to refetch all scores.", "BeatLeader の PP 照合: スコアを全部取り直せませんでした。"),
+    ("BeatLeader PP reconcile: failed to refetch all scores.", "BeatLeader の PP 照合: スコアの再取得を完了できませんでした。"),
     # 値の入る警告（collector/beatleader.py・collector/scoresaber.py の _warn）
     ("BeatLeader player scores: page 12 fetch failed; will retry failed pages during BeatLeader star stats.",
-     "BeatLeader のプレイヤースコア: ページ 12 の取得に失敗しました。BeatLeader の★別統計の集計で取り直します。"),
+     "BeatLeader のプレイヤースコア: ページ 12 の取得に失敗しました。BeatLeader の★別統計の集計時に再取得します。"),
     ("BeatLeader player scores: page 3 could not be recovered during snapshot; next snapshot will refetch only that range.",
-     "BeatLeader のプレイヤースコア: ページ 3 をスナップショット中に取り直せませんでした。次のスナップショットでその範囲だけ取り直します。"),
+     "BeatLeader のプレイヤースコア: ページ 3 をスナップショットの取得中に再取得できませんでした。次のスナップショットで、その範囲のみを再取得します。"),
     ("ScoreSaber player scores: page 1 could not be fetched (HTTP 503 (Service Unavailable)); "
      "using existing cache for this snapshot; the next snapshot will refetch only the unfetched range.",
      "ScoreSaber のプレイヤースコア: ページ 1 を取得できませんでした（HTTP 503 (Service Unavailable)）。"
-     "今回は保存済みのスコアを使います。次のスナップショットで、取れなかった範囲だけ取り直します。"),
+     "今回は保存済みのスコアを使用します。次のスナップショットで、取得できなかった範囲のみを再取得します。"),
     ("BeatLeader player scores: page 1 could not be fetched (timeout); using existing cache for this snapshot; "
      "Fetch ALL did not run; select it again to refetch all pages.",
-     "BeatLeader のプレイヤースコア: ページ 1 を取得できませんでした（timeout）。今回は保存済みのスコアを使います。"
-     "「すべて取得」は行われませんでした。全ページを取り直すには、もう一度選んでください。"),
+     "BeatLeader のプレイヤースコア: ページ 1 を取得できませんでした（timeout）。今回は保存済みのスコアを使用します。"
+     "「すべて取得（全履歴）」は実行されませんでした。すべてのページを再取得するには、再度オンにして取得してください。"),
     ("BeatLeader player scores: rate limited (HTTP 429); stopped fetching and will retry the remaining pages later.",
-     "BeatLeader のプレイヤースコア: 取得の回数制限（HTTP 429）にかかったため、取得を止めました。残りのページは後で取り直します。"),
+     "BeatLeader のプレイヤースコア: 取得の回数制限（HTTP 429）に達したため、取得を中止しました。残りのページは後で再取得します。"),
     ("BeatLeader player scores: 3 pages failed in a row; Fetch ALL stopped. Failed pages will be retried later; "
      "select Fetch ALL again to refetch all pages.",
-     "BeatLeader のプレイヤースコア: 3 ページ続けて失敗したため、「すべて取得」を止めました。"
-     "失敗したページは後で取り直します。全ページを取り直すには、もう一度「すべて取得」を選んでください。"),
+     "BeatLeader のプレイヤースコア: 3 ページ続けて失敗したため、「すべて取得（全履歴）」を中止しました。"
+     "失敗したページは後で再取得します。すべてのページを再取得するには、再度「すべて取得（全履歴）」をオンにして取得してください。"),
     ("BeatLeader player scores: 3 pages failed in a row; stopped fetching and will retry the remaining pages later.",
-     "BeatLeader のプレイヤースコア: 3 ページ続けて失敗したため、取得を止めました。残りのページは後で取り直します。"),
+     "BeatLeader のプレイヤースコア: 3 ページ続けて失敗したため、取得を中止しました。残りのページは後で再取得します。"),
     ("ScoreSaber player scores: the unfetched range from the previous snapshot could not be fetched (unknown error); "
      "the next snapshot will refetch only that range.",
-     "ScoreSaber のプレイヤースコア: 前回のスナップショットで取れなかった範囲を取得できませんでした（unknown error）。"
-     "次のスナップショットでその範囲だけ取り直します。"),
+     "ScoreSaber のプレイヤースコア: 前回のスナップショットで取得できなかった範囲を、今回も取得できませんでした（unknown error）。"
+     "次のスナップショットで、その範囲のみを再取得します。"),
 ]
 
 
@@ -236,7 +236,7 @@ def test_progress_dialog_in_english(app, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("language", "cancelling"), [
-    ("ja", "キャンセル中...（今の通信が終わるのを待っています）"),
+    ("ja", "キャンセル中...（現在の通信の完了を待機しています）"),
     ("en", "Cancelling... (waiting for the current request to finish)"),
 ])
 def test_progress_dialog_cancel(app, tmp_path, monkeypatch, language, cancelling):

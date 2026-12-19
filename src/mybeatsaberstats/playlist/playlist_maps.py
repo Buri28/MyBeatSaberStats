@@ -290,7 +290,7 @@ def load_bplist_maps(
     bl_replay_idx = _build_bl_replay_hash_index(bl_scores_raw)
     bl_leaderboard_idx = _build_bl_leaderboard_hash_index(bl_scores_raw)
 
-    def _make_open_entry(song_name: str, song_hash: str, diff_name: str, mode: str) -> MapEntry:
+    def _make_open_entry(song_name: str, song_hash: str, diff_name: str, mode: str, known=False) -> MapEntry:
         """ranked 索引に無い譜面を、cache 済みスコアで補完しつつ MapEntry 化する。"""
         key = (song_hash, mode, diff_name)
         ss_match = ss_score_idx.get(key)
@@ -334,6 +334,7 @@ def load_bplist_maps(
             player_rank=rank,
             leaderboard_id=bl_leaderboard_id,
             source="open",
+            memo_chart_known=known,
             player_mods=mods,
             score_source=score_source,
             duration_seconds=0,
@@ -387,7 +388,8 @@ def load_bplist_maps(
             if key in idx:
                 entries.append(idx[key])
             else:
-                entries.append(_make_open_entry(song_name, song_hash, diff_name, characteristic))
+                known = bool(diff.get("characteristic") and (diff.get("name") or diff.get("difficulty")))
+                entries.append(_make_open_entry(song_name, song_hash, diff_name, characteristic, known))
     _assign_key(pending_start, pending_key)
 
     return _enrich_entries_with_beatsaver_cache(entries)
@@ -645,6 +647,7 @@ def _load_beatsaver_maps(
                     player_rank=votes,
                     leaderboard_id=bl_leaderboard_id,
                     source="beatsaver",
+                    memo_chart_known=bool(version.get("diffs") and diff.get("characteristic") and diff.get("difficulty")),
                     score_source=score_source,
                     duration_seconds=duration_seconds,
                     played_at_ts=played_at_ts,

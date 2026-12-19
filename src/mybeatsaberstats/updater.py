@@ -54,11 +54,11 @@ from .tooltips import make_label, set_placeholder, set_text, set_tooltip, set_wi
 
 import requests
 from PySide6.QtCore import QObject, QThread, Signal, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QTextDocument
 from PySide6.QtWidgets import QApplication
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QProgressBar, QTextEdit, QMessageBox,
+    QProgressBar, QTextBrowser, QTextEdit, QMessageBox,
     QListWidget, QListWidgetItem, QLineEdit, QCheckBox, QWidget,
 )
 
@@ -277,6 +277,204 @@ def _load_managed_internal_roots() -> tuple[str, ...]:
 #  バージョン管理
 # ------------------------------------------------------------------ #
 
+
+# GitHub の本文の画像（<img src="..."> と ![alt](url)、リンク付きの [![alt](img)](url)）。
+# Qt はネットから画像を取らず壊れた記号になるため、ブラウザで開くリンクに置き換える
+_IMG_TITLE = r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?"""
+# alt は長さを抑える（閉じない [ が大量にある本文で、正規表現が長さの2乗の時間をかけないように）
+_ALT = r"[^\]]{0,500}"
+_RELEASE_IMAGE_RE = re.compile(
+    # リンク付き画像 [![alt](img)](url) / [<img ...>](url) は、外側のリンク先を開く
+    r"""\[\s*(?:!\[(?P<lalt>""" + _ALT + r""")\]\(\s*<?[^)\s>]+>?""" + _IMG_TITLE + r"""\s*\)|(?P<limg><img\b[^>]*>))\s*\]"""
+    r"""\(\s*<?(?P<target>[^)\s>]+)>?\s*\)"""
+    r"""|(?P<img><img\b[^>]*>)"""
+    r"""|!\[(?P<alt>""" + _ALT + r""")\]\(\s*<?(?P<url>[^)\s>]+)>?""" + _IMG_TITLE + r"""\s*\)"""
+    # 参照形式 ![alt][ref] / ![alt][] / ![alt]（参照先は本文の [ref]: url）
+    r"""|!\[(?P<ralt>""" + _ALT + r""")\](?:\[(?P<ref>""" + _ALT + r""")\])?""",
+    re.IGNORECASE,
+)
+# data-src などの属性を src と取り違えないよう、前が文字・ハイフンでない名前だけを拾う
+_IMG_ATTR_RE = re.compile(r"""(?<![\w-])(src|alt)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+# 参照定義 [ref]: url "title"。リンク先とタイトルの後に文字が続く行（[Note]: 説明文 など）は定義ではない
+_REF_DEF_RE = re.compile(
+    r"""^ {0,3}\[([^\]]+)\]:\s*(?:<([^>\s]*)>|(\S+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$"""
+)
+# CommonMark のフェンス（` か ~ が 3 つ以上。` のフェンスの情報文字列に ` は入らない）。
+# リストの中の字下げや、引用（>）の中のフェンスも拾う
+_FENCE_RE = re.compile(r"^(?P<prefix>[ \t>]*?)(`{3,}(?!.*`)|~{3,})(.*)$")
+_LIST_RE = re.compile(r"^[ \t]*(?:[-*+]|(?P<num>\d{1,9})[.)])(?:[ \t]|$)")
+# 見出し・区切り線（この直後の字下げ行は段落の続きではなく、コードブロックになる）
+_BLOCK_END_RE = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$)")
+
+
+def _ref_definitions(src: list[str]) -> tuple[dict[str, str], set[int]]:
+    """参照定義（段落の途中には書けない）を集め、定義の行番号も返す。"""
+    refs: dict[str, str] = {}
+    rows: set[int] = set()
+    for i, line in enumerate(src):
+        d = _REF_DEF_RE.match(line)
+        prev = src[i - 1] if i else ""
+        # 空行・別の定義・見出し・区切り線・フェンスの終わりの直後に書ける（段落の途中には書けない）
+        if d and (not prev.strip(" \t") or i - 1 in rows or _BLOCK_END_RE.match(prev) or _FENCE_RE.match(prev)):
+            refs.setdefault(d.group(1).strip().lower(), d.group(2) if d.group(2) is not None else d.group(3))
+            rows.add(i)
+    return refs, rows
+
+
+def _img_attrs(tag: str | None) -> dict[str, str]:
+    if not tag:
+        return {}
+    attrs: dict[str, str] = {}
+    for m in _IMG_ATTR_RE.finditer(tag):
+        attrs.setdefault(m.group(1).lower(), next(g for g in m.groups()[1:] if g is not None))
+    return attrs
+
+
+def _image_link(match: "re.Match[str]", refs: dict[str, str] | None = None) -> str:
+    attrs = _img_attrs(match.group("limg") or match.group("img"))
+    if match.group("ralt") is not None:
+        key = (match.group("ref") or match.group("ralt") or "").strip().lower()
+        url = (refs or {}).get(key)
+        if not url:
+            return match.group(0)  # 参照先が無ければ画像ではない
+    elif match.group("img") is not None:
+        url = attrs.get("src")
+        if not url:
+            return match.group(0)
+    else:
+        url = match.group("target") or match.group("url")
+    alt = (match.group("lalt") or match.group("alt") or match.group("ralt") or attrs.get("alt") or "").strip()
+    label = alt if alt and alt.lower() != "image" else ui_text("Image", "画像")
+    return f"[🖼 {label}]({url})"
+
+
+# CommonMark のインラインコード：` の並びと、同じ長さの次の ` の並びの間（行をまたいでもよい）
+_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)")
+
+
+def _replace_images(text: str, refs: dict[str, str] | None = None) -> str:
+    """インラインコード（`...`）の外にある画像だけを置き換える。"""
+    out, pos = [], 0
+    for m in _CODE_SPAN_RE.finditer(text):
+        out.append(_RELEASE_IMAGE_RE.sub(lambda i: _image_link(i, refs), text[pos:m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(_RELEASE_IMAGE_RE.sub(lambda i: _image_link(i, refs), text[pos:]))
+    return "".join(out)
+
+
+def _replace_images_by_paragraph(src: list[str], refs: dict[str, str]) -> list[str]:
+    """空行で区切った段落ごとに画像を置き換え、行ごとに返す（行をまたぐインラインコードの中は変えない）。"""
+    out: list[str] = []
+    para: list[str] = []
+    for line in src + [""]:
+        if line.strip(" \t"):
+            para.append(line)
+            continue
+        if para:
+            replaced = _replace_images("\n".join(para), refs).split("\n")
+            # 置き換えで行の数が変わったら（画像の記法が行をまたいだとき）、行ごとに置き換える
+            out += replaced if len(replaced) == len(para) else [_replace_images(p, refs) for p in para]
+            para = []
+        out.append(line)
+    return out[:-1]
+
+
+def _ends_with_hard_break(line: str) -> bool:
+    """行末が明示的な改行（半角スペース2つか、エスケープされていない \\）か。"""
+    if line.endswith("  "):
+        return True
+    n = len(line) - len(line.rstrip("\\"))
+    return n % 2 == 1
+
+
+def _normalize_markdown(text: str) -> str:
+    """GitHub のリリースノートの Markdown を、GitHub と同じ改行で Qt に表示できる形にする。
+
+    GitHub のリリースノート（Issue・コメントと同じ）は、段落の中の普通の改行も改行として表示する
+    （v0.9.1 の本文とリリースページの HTML の <br> で確認）。Qt の setMarkdown は CommonMark どおり
+    普通の改行を空白でつなぐため、行末に半角スペース2つ（明示的な改行）を足す。
+    行末がすでに \\ か半角スペース2つの行、空行の前の行、フェンスのコードブロックの中は変えない。
+    画像はブラウザで開くリンクにする（コードの中は変えない）。CRLF は LF に揃える。
+    """
+    src = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    refs, def_rows = _ref_definitions(src)
+    lines: list[str] = []
+    keep: list[bool] = []  # 行末を変えない行（コード・参照定義）
+    fence = None  # (文字, 長さ, 引用の中か)
+    in_list = False     # リストの項目の中か（字下げした行は項目の続き）
+    indented = False    # 字下げ（4 文字以上）のコードブロックの中か
+    after_block = True  # 直前が段落の途中でない（空行・見出し・区切り線・フェンスの終わり・先頭）
+    images = _replace_images_by_paragraph(src, refs)
+    for i, (line, with_links) in enumerate(zip(src, images)):
+        # Markdown の空白は半角スペースとタブだけ（全角スペースは文字として扱われる）
+        blank = not line.strip(" \t")
+        indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip(" "))
+        m = _FENCE_RE.match(line)
+        if fence is not None and fence[2] and not line.lstrip(" \t").startswith(">"):
+            fence = None  # 引用が終わるとフェンスも閉じる
+        if fence is None and m and not indented:
+            fence = (m.group(2)[0], len(m.group(2)), ">" in m.group("prefix"))
+            lines.append(line); keep.append(True)
+            continue
+        if fence is not None:
+            if m and m.group(2)[0] == fence[0] and len(m.group(2)) >= fence[1] and not m.group(3).strip():
+                fence = None
+                after_block = True
+            lines.append(line); keep.append(True)
+            continue
+        if indented and (blank or indent >= 4):
+            lines.append(line); keep.append(True)
+            continue
+        indented = False
+        if not blank and indent >= 4 and not in_list and after_block:
+            # 段落の途中でない 4 文字以上の字下げはコードブロック（リストの中は項目の続き）
+            indented = True
+            lines.append(line); keep.append(True)
+            continue
+        lst = _LIST_RE.match(line)
+        # 段落の途中では、1 以外の番号のリストは始まらない（「2024. 」のような文）
+        if lst and (in_list or after_block or lst.group("num") in (None, "1")):
+            in_list = True
+        elif not blank and indent == 0 and after_block:
+            in_list = False  # 空行の後の字下げの無い行でリストが終わる
+        after_block = blank or bool(_BLOCK_END_RE.match(line))
+        replaced = with_links
+        if (replaced != line and indent == 0 and not in_list
+                and not _RELEASE_IMAGE_RE.sub("", line).strip(" \t")):
+            # 字下げの無い画像だけの行は前後を空けて段落にする（<img> の行は HTML として次の表まで飲み込むため）。
+            # 次の行が字下げした続きの行なら、後ろは空けない（空けるとコードブロックになる）
+            nxt = src[i + 1] if i + 1 < len(src) else ""
+            tail = [""] if not nxt.startswith(("    ", "\t")) else []
+            lines += ["", replaced] + tail; keep += [False, False] + [False] * len(tail)
+            after_block = bool(tail)
+        else:
+            lines.append(replaced); keep.append(i in def_rows or bool(_BLOCK_END_RE.match(line)))
+    out = []
+    for i, line in enumerate(lines):
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if (not keep[i] and line.strip(" \t") and nxt.strip(" \t")
+                and not _ends_with_hard_break(line)):
+            line += "  "
+        out.append(line)
+    return "\n".join(out)
+
+
+
+def _open_release_link(url: QUrl, base: QUrl) -> None:
+    """リリースノートのリンクをブラウザで開く。http(s) 以外は開かない。"""
+    if url.isRelative() and base.isValid():
+        url = base.resolved(url)
+    if url.scheme() in ("https", "http") and url.host():
+        QDesktopServices.openUrl(url)
+
+
+def release_notes_html(text: str) -> str:
+    """リリースノート（GitHub の Markdown）をツールチップ用の HTML にする。"""
+    doc = QTextDocument()
+    doc.setMarkdown(_normalize_markdown(text))
+    return doc.toHtml()
+
 def get_current_version(install_dir: Path | None = None) -> str | None:
     """version.json から現在インストール済みのバージョン文字列を読む。
     例: '1.0.0'  (先頭の 'v' は除去して格納)
@@ -462,7 +660,7 @@ def _verify_release_bytes(source: str, content: bytes) -> None:
             ui_text(
                 "The downloaded update package is corrupted or has been replaced. "
                 f"(SHA-256 mismatch: expected={expected} actual={actual})",
-                "ダウンロードした更新パッケージが壊れているか、別のものに置き換わっています。"
+                "ダウンロードした更新パッケージが壊れているか、別のものに置き換えられています。"
                 f"（sha256 不一致: expected={expected} actual={actual}）",
             )
         )
@@ -1309,7 +1507,7 @@ class ReleaseTagPickerDialog(QDialog):
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, release.tag_name)
             if release.body:
-                item.setToolTip(release.body[:1000])
+                item.setToolTip(release_notes_html(release.body[:1000]))
             self._list.addItem(item)
             if first_item is None:
                 first_item = item
@@ -1437,10 +1635,14 @@ class UpdateDialog(QDialog):
             release_row.addStretch()
             layout.addLayout(release_row)
         if has_notes:
-            notes = QTextEdit()
-            notes.setReadOnly(True)
+            # GitHub の本文は Markdown。行末の \ の改行やリンクをそのまま見せる
+            notes = QTextBrowser()
+            # 欄の中では移動しない（相対リンクで中身が消えるため）。リンクはブラウザで開き、
+            # 相対リンクはリリースページを基準にする
+            notes.setOpenLinks(False)
+            notes.anchorClicked.connect(lambda url: _open_release_link(url, release_url))
             notes.setMaximumHeight(150)
-            notes.setPlainText(info.release_notes)
+            notes.setMarkdown(_normalize_markdown(info.release_notes))
             layout.addWidget(notes)
 
         # 進捗表示
@@ -1732,9 +1934,9 @@ class StartupUpdateChecker:
             self._button.setEnabled(True)
             if info.files:
                 set_tooltip(self._button, "You have the latest version. Click to download resources again.",
-                            "最新版です。クリックでリソースを再取得できます")
+                            "最新バージョンです。クリックすると、リソースを再取得できます")
             else:
-                set_tooltip(self._button, "You have the latest version", "最新版です")
+                set_tooltip(self._button, "You have the latest version", "最新バージョンです")
         self._thread = None
 
     def _set_update_emphasis(self, available: bool) -> None:

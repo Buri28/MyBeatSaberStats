@@ -1,4 +1,4 @@
-"""Playlist / Maps 画面の「既定のレイアウト」が作業領域（タスクバーを除く範囲）に収まるかの確認。
+"""Playlist / Maps 画面の「デフォルトレイアウト」が作業領域（タスクバーを除く範囲）に収まるかの確認。
 
 設定・画面の保存値はすべてテスト用で、通信もしない。
 """
@@ -112,8 +112,10 @@ def test_tinyhonyakurouter_install_button_fits_in_japanese(win, monkeypatch, tmp
     assert install.isVisible() and settings.isVisible()
     assert install.text() == "自動翻訳(THR)を導入"
     assert install.width() >= install.sizeHint().width()
-    assert install.geometry().right() < settings.geometry().left()
-    assert settings.geometry().right() < win._mtran_status_buttons.width()
+    # 欄が狭いときは縦に積むため、並びは問わず重ならずに収まることを見る
+    assert not install.geometry().intersects(settings.geometry())
+    for b in (install, settings):
+        assert b.geometry().right() < win._mtran_status_buttons.width()
 
 
 def test_first_open_without_saved_state_has_no_extra_space(win):
@@ -123,7 +125,7 @@ def test_first_open_without_saved_state_has_no_extra_space(win):
 
 
 def test_default_layout_while_maximized_restores_normal(win, monkeypatch):
-    """最大化中に既定のレイアウトを押すと、最大化を解いて作業領域に収まる大きさにする。"""
+    """最大化中にデフォルトレイアウトを押すと、最大化を解いて作業領域に収まる大きさにする。"""
     avail = QRect(0, 0, 1707, 912)
     monkeypatch.setattr(QScreen, "availableGeometry", lambda self: QRect(avail))
     win.showMaximized()
@@ -133,3 +135,44 @@ def test_default_layout_while_maximized_restores_normal(win, monkeypatch):
     assert not win.isMaximized()
     _, extra_h = _frame_extra(win)
     assert win.height() + extra_h <= avail.height()
+
+
+@pytest.mark.parametrize("state", ["install", "mtran"])
+def test_translation_status_fits_in_narrow_preview(win, monkeypatch, tmp_path, state):
+    """既定の幅（右側 333。説明の欄は幅 147）で説明の欄が狭くても、翻訳の状態の文とボタンが重ならず、ボタンの文字も切れない。"""
+    from mybeatsaberstats import tooltips
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(tooltips, "_language", "ja")
+    win._on_default_layout()
+    # 実画面（150%）の既定の幅で測った説明の欄の幅。テスト環境はフォントが違い、右側をここまで狭められない
+    win._preview_text_col.setMaximumWidth(147)
+    QTest.qWait(50)
+    assert win._preview_text_col.width() == 147
+    if state == "install":
+        win._mtran_settings = pv.mtran.MTranSettings(backend=pv.mtran.TINYHONYAKUROUTER_BACKEND)
+        win._set_mtran_status(pv.tinyhonyakurouter_client.NOT_RUNNING, failed=True)
+    else:
+        win._set_mtran_status(
+            "MTran の翻訳に失敗しました: Connection refused (http://127.0.0.1:9/translate) "
+            "サーバーが起動しているか設定を確認してください",
+            failed=True,
+        )
+    QTest.qWait(50)
+    col = win._preview_text_col
+    meta, label, buttons = win._preview_meta_text, win._mtran_status_label, win._mtran_status_buttons
+    install, settings = win._btn_mtran_retry, win._btn_mtran_settings
+    if state == "install":
+        assert install.text() == "自動翻訳(THR)を導入"
+        # 横に並べると入らない幅（この確認が狭い幅で行われていること）
+        assert col.width() < install.sizeHint().width() + settings.sizeHint().width()
+    for b in (install, settings):
+        assert b.width() >= b.sizeHint().width()
+        assert b.geometry().right() < buttons.width()
+    assert not install.geometry().intersects(settings.geometry())
+    assert meta.height() >= meta.minimumHeight()
+    assert meta.geometry().bottom() < label.geometry().top()
+    assert label.geometry().bottom() < buttons.geometry().top()
+    assert buttons.geometry().bottom() <= col.height()
+    # 状態の文が折り返しに必要な高さを持ち、下の行が欠けていない
+    assert label.height() >= label.heightForWidth(label.width())

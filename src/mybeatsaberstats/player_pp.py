@@ -74,7 +74,7 @@ class PlayerPPPanel(QTableWidget):
                 f"Weighted BeatLeader {label} across all maps. The bar shows the ratio to the official "
                 f"Skill Triangle reference ({limit:,}), which is a display scale.",
                 f"BeatLeader 全体の加重 {label}。バーの長さは公式 Skill Triangle の基準値"
-                f"（{limit:,}）に対する割合（取れる PP の上限ではありません）",
+                f"（{limit:,}）に対する割合です。取得できる PP の上限ではありません",
             )
             self.setItem(row, 1, item)
 
@@ -99,7 +99,7 @@ class PlayerPPTable(QTableWidget):
         set_tooltip(
             self,
             "BeatLeader PP breakdown across all maps (weighted player totals, separate from totals by star rating)",
-            "BeatLeader 全体 PP 内訳（プレイヤー全体の加重合計・★別集計とは別）",
+            "BeatLeader の全体の PP の内訳（プレイヤー全体の加重合計。★別の集計とは別です）",
         )
         self.set_snapshots(None)
 

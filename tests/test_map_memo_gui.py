@@ -175,7 +175,7 @@ def test_button_states(win):
         views[b.entry.song_name] = (b.view[0], b.isEnabled(), b.toolTip())
     assert not t.isColumnHidden(pv._COL_MEMO)
     has, on, tip = views["Song 001"]
-    assert has and on and "&lt;b&gt;bold&lt;/b&gt; &amp; line1\nline2" in tip
+    assert has and on and "<b>bold</b> &amp; line1<br>line2" in tip and "&lt;b&gt;" not in tip
     assert views["Song 002"][:2] == (False, True) and views["Song 003"][:2] == (False, True)
     assert views["Song 004"][:2] == (True, True) and "2 memo files" in views["Song 004"][2]
     assert views["Song 005"][:2] == (True, True) and "not a valid memo" in views["Song 005"][2]
@@ -609,7 +609,7 @@ def test_tooltip_language_updates_existing_rows(win, monkeypatch):
     assert delete.toolTip() == "Delete(Del)"
     try:
         apply_tooltip_language("ja")
-        assert "メモ(m)" in memo.toolTip() and "&lt;b&gt;日本語 &amp; English&lt;/b&gt;" in memo.toolTip()
+        assert "メモ(m)" in memo.toolTip() and "<b>日本語 &amp; English</b>" in memo.toolTip()
         assert "2 件" in duplicate.toolTip() and "(second &amp; original).json" in duplicate.toolTip()
         assert "ダウンロード (Enter)" in download.toolTip()
         assert delete.toolTip() == "削除(Del)"
@@ -875,3 +875,60 @@ def test_list_shortcuts_other_cases(win, monkeypatch):
     win._table.selectRow(0)
     _press_all(win, meta, (Qt.Key.Key_Return, Qt.Key.Key_Delete))
     assert calls == []
+
+
+def test_list_shortcuts_after_row_button(win, monkeypatch):
+    """行のボタン（メモ・DL・Del）を押した後でも、Enter / Delete が一覧の操作になる。"""
+    fill(win, [entry(1), entry(2)], maps=True)
+    win._table.selectRow(0)
+    calls = _record(win, monkeypatch)
+    current = {"w": None}
+    fake_app(monkeypatch, win, lambda: current["w"])
+    for col in (pv._COL_MEMO, pv._COL_ONECLICK, pv._COL_DELETE):
+        b = win._table.cellWidget(0, col).findChild(pv.QPushButton)
+        # 押してもフォーカスを取らない
+        assert b.focusPolicy() == Qt.FocusPolicy.NoFocus
+        # 何かの理由でフォーカスがあっても、一覧の操作として扱う
+        calls.clear()
+        current["w"] = b
+        _press_all(win, b, (Qt.Key.Key_Return, Qt.Key.Key_Delete))
+        assert calls == ["enter", "delete"]
+    for b in (win._btn_download_selected, win._btn_mapper_top, win._inline_progress_cancel,
+              win._btn_row_height_up, win._btn_row_height_dn, win._btn_scroll_top, win._btn_scroll_bottom):
+        assert b.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+
+
+def test_arrow_keys_in_text_box_move_focus_to_list(win, monkeypatch):
+    """テキストボックスで ↑↓ により一覧を動かしたら、テキストボックスのフォーカスを外す。"""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QLineEdit
+
+    fill(win, [entry(1), entry(2), entry(3)], maps=True)
+    win._table.selectRow(0)
+    edit = QLineEdit(win)
+    edit.setFocus()
+    calls = _record(win, monkeypatch)
+    current = {"w": edit}
+    popup = {"w": None}
+    fake_app(monkeypatch, win, lambda: current["w"], popup)
+    cleared = []
+    monkeypatch.setattr(edit, "clearFocus", lambda: cleared.append(True))
+
+    def press(key):
+        return win.eventFilter(current["w"], QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier))
+
+    # 右クリックメニューを開いている間は、↑↓ をメニューに渡す
+    from PySide6.QtWidgets import QMenu
+    popup["w"] = QMenu(win)
+    assert press(Qt.Key.Key_Down) is False and win._table.currentRow() == 0 and cleared == []
+    popup["w"] = None
+
+    # 入力欄にカーソルがあるうちは、Enter / Delete / M は入力欄のもの
+    for key in (Qt.Key.Key_Return, Qt.Key.Key_Delete, Qt.Key.Key_M):
+        assert press(key) is False
+    assert calls == [] and cleared == []
+    # ↓ で一覧を動かすと、入力欄のフォーカスを外す
+    assert press(Qt.Key.Key_Down) is True and win._table.currentRow() == 1
+    assert cleared == [True]

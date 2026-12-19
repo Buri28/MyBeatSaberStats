@@ -1523,7 +1523,7 @@ def _get_scoresaber_player_scores(
         print(f"ScoreSaberスコア取得: 読んだページ {_compact_pages(ok_pages) or 'なし'} / {page_meta['max_pages'] or '?'}")
     if filled:
         _warn(
-            f"ScoreSaberスコア取得: 前回の取りこぼしを取り直しました（読んだページ {len(ok_pages)}/"
+            f"ScoreSaberスコア取得: 前回の取りこぼしを再取得しました（読み込んだページ {len(ok_pages)}/"
             f"{page_meta['max_pages'] or '?'}: {_compact_pages(ok_pages) or 'なし'}。"
             f"キャッシュ {len(scores_by_lb_id)} 件 / API {page_meta['total'] if page_meta['total'] is not None else '?'} 件）。"
         )
