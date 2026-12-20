@@ -3,11 +3,11 @@
 ★の更新（ss_reweights.apply_scoresaber_reweights）とは独立した記録で、cache/HISTORY_FILE_NAME に保存する。
 ★の更新が読まなかったページ（全件取得より前の月・全体リウェイト）も含めて、wiki のすべてのページを 1 回ずつ読む。
 
-- index / index_checked_at / index_ok：一覧ページの内容と、読もうとした日時。★の更新と合わせて 1 日 1 回までしか読まない。
+- index / index_checked_at / index_ok：一覧ページの内容と取得を試みた日時。履歴の初回取得後は★の更新と合わせて 1 日 1 回まで。
 - pages：読み取ったページ（日付と、曲名・難易度・譜面作者・旧★・新★の行）。1 ページごとに保存するため、
   途中で失敗・キャンセルしても、次回は未取得のページだけを読む。
 - failed：読めなかったページ。次回は後回しにし、続けて失敗したページは 1 日 1 回だけ読み直す。
-- charts：pages を SS ランク譜面キャッシュと照合した結果（譜面ハッシュ → モード → 難易度 → [日付, 旧★, 新★] の列）。
+- charts：pages を SS ランク譜面キャッシュ（PPv2・PPv3）と照合した結果（譜面ハッシュ → モード → 難易度 → [日付, 旧★, 新★] の列）。
   画面はこれだけを読む。一致が 0 件・複数の行は入れない。
 """
 from __future__ import annotations
@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import ss_reweights as sr
+from .ss_realm import REALM_PPV2, REALM_PPV3, realm_cache_dir
 
 HISTORY_FILE_NAME = "scoresaber_reweight_history.json"
 DIFFICULTY_ORDER = ("Easy", "Normal", "Hard", "Expert", "Expert+")
@@ -78,7 +79,10 @@ class ReweightHistory:
         self._write(_fn)
 
     def may_read_index(self) -> bool:
-        """★の更新が読んだ分も含めて、1 日以内に一覧を読もうとしていなければ True。"""
+        """履歴の初回は、旧バージョンや同梱データにある★の更新日時にかかわらず一覧を取得する。"""
+        # ★の更新日時だけでは過去のページを特定できない。履歴側の取得失敗も試行に含める。
+        if not self.data.get("index_checked_at"):
+            return True
         state = sr._read_json(self.cache_dir / sr.STATE_FILE_NAME)
         return not self._recent(self.data.get("index_checked_at")) and not self._recent(state.get("index_checked_at"))
 
@@ -206,6 +210,7 @@ def update_reweight_history(
             except Exception as exc:  # noqa: BLE001
                 sr._rethrow_if_cancelled(exc)
                 sr._log(f"履歴: 一覧ページを読めませんでした（{exc}）")
+                summary["status"] = "index_failed"
             history.record_index(index)
         todo = history.missing_pages()
         for i, page in enumerate(todo, start=1):
@@ -225,7 +230,11 @@ def update_reweight_history(
                 summary["status"] = "save_failed"
                 break
             summary["fetched"] += 1
-        leaderboards = _dict(sr._read_json(history.cache_dir / "scoresaber_ranked_maps.json").get("leaderboards"))
+        # PPv3 だけを取得する人は PPv2 の一覧が無い・古いことがあるため、PPv3 の一覧で補う（id・ハッシュ・ランク日は共通）
+        leaderboards: dict = {}
+        for realm in (REALM_PPV3, REALM_PPV2):
+            path = realm_cache_dir(history.cache_dir, realm) / "scoresaber_ranked_maps.json"
+            leaderboards.update(_dict(sr._read_json(path).get("leaderboards")))
         if history.pages and leaderboards:
             charts, counts = match_rows(history.pages, leaderboards)
             history.set_charts(charts)
@@ -245,8 +254,8 @@ def update_reweight_history(
 _loaded: tuple = (None, {})
 
 
-def chart_history(cache_dir: Path, song_hash: str, mode: str) -> dict[str, list]:
-    """譜面ハッシュとモードで引いた {難易度: [[日付, 旧★, 新★], …]}（Easy → Expert+ の順）。記録が無ければ {}。"""
+def load_charts(cache_dir: Path) -> dict:
+    """一覧では更新時に一度だけファイルを確認し、全行で同じ索引を参照する。"""
     global _loaded
     path = Path(cache_dir) / HISTORY_FILE_NAME
     try:
@@ -257,8 +266,28 @@ def chart_history(cache_dir: Path, song_hash: str, mode: str) -> dict[str, list]
             _loaded = (key, _dict(_dict(data).get("charts")))
     except (OSError, ValueError):
         return {}
-    chart = _dict(_dict(_loaded[1].get((song_hash or "").upper())).get(mode))
-    return {name: chart[name] for name in DIFFICULTY_ORDER if chart.get(name)}
+    return _loaded[1]
+
+
+def lookup_chart(charts: dict, song_hash: str, mode: str) -> dict[str, list]:
+    chart = _dict(_dict(charts.get((song_hash or "").upper())).get(mode))
+    # 一部の履歴が壊れていても、その行の表示で一覧全体の描画を中断しない。
+    result = {}
+    for name in DIFFICULTY_ORDER:
+        rows = chart.get(name)
+        if not isinstance(rows, list):
+            continue
+        valid = [row for row in rows if isinstance(row, list) and len(row) == 3
+                 and isinstance(row[0], str) and isinstance(row[1], (int, float))
+                 and isinstance(row[2], (int, float))]
+        if valid:
+            result[name] = valid
+    return result
+
+
+def chart_history(cache_dir: Path, song_hash: str, mode: str) -> dict[str, list]:
+    """譜面ハッシュとモードで引いた {難易度: [[日付, 旧★, 新★], …]}（Easy → Expert+ の順）。記録が無ければ {}。"""
+    return lookup_chart(load_charts(cache_dir), song_hash, mode)
 
 
 def star_chain(events: list) -> list[str]:

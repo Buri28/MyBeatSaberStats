@@ -144,13 +144,22 @@ def test_cancel_keeps_pages_and_resumes(tmp_path):
     assert _urls(again) == [_url(GLOBAL), _url("2026/October-2026")]
 
 
-def test_index_is_read_at_most_once_a_day(tmp_path):
-    # 以前のバージョンが 1 時間前に一覧を読んでいれば、24 時間たつまで読まない
+@pytest.mark.parametrize("history_only", [False, True])
+def test_first_history_ignores_recent_legacy_check(tmp_path, history_only):
+    # 旧バージョンの★更新から 1 時間後でも、履歴は初回のスナップショットで取得する。
     checked = sr._iso(NOW - timedelta(hours=1))
-    cache = _setup(tmp_path, [], state={"index_checked_at": checked})
+    # 翌月の新しい★も反映済みとし、譜面別の再取得が不要な状態で一覧の通信回数を確認する。
+    cache = _setup(tmp_path, [_song(14.0)], state={"index_checked_at": checked})
     session = _session(PAGES)
-    _run(session, cache)
-    assert session.calls == []
+    if history_only:  # PPv3 のみ
+        rh.update_reweight_history(session, rh.ReweightHistory(cache, NOW))
+    else:
+        applied, _ = _run(session, cache)
+        assert applied["status"] == "checked_recently"
+    assert sorted(_urls(session)) == sorted([sr.REWEIGHTS_INDEX_URL, *map(_url, PAGES)])
+    assert rh.chart_history(cache, "H1", "Standard")["Hard"][-1][1:] == [13.0, 13.1]
+    assert _read(cache, sr.STATE_FILE_NAME) == {"index_checked_at": checked}
+    # ★の更新の期限を迎えても、直近の履歴の一覧を再利用する。
     _run(session, cache, NOW + timedelta(hours=23))
     assert _urls(session).count(sr.REWEIGHTS_INDEX_URL) == 1
     _run(session, cache, NOW + timedelta(hours=40))
@@ -159,6 +168,17 @@ def test_index_is_read_at_most_once_a_day(tmp_path):
     later = _session({**PAGES, DEC: _html("Monthly Reweight - 13 December 2026", ("Song", "Hard", "M", "13.10", "14"))})
     _run(later, cache, NOW + timedelta(hours=48))
     assert _urls(later) == [sr.REWEIGHTS_INDEX_URL, _url(DEC)]
+
+
+def test_initial_history_failure_with_recent_legacy_check(tmp_path):
+    cache = _setup(tmp_path, [], state={"index_checked_at": sr._iso(NOW - timedelta(hours=1))})
+    session = _session(PAGES, index="<html></html>")
+    assert _run(session, cache)[1]["status"] == "index_failed"
+    _run(session, cache, NOW + timedelta(hours=23))
+    assert _urls(session) == [sr.REWEIGHTS_INDEX_URL]
+    retry = _session(PAGES)
+    _run(retry, cache, NOW + timedelta(hours=24))
+    assert _urls(retry).count(sr.REWEIGHTS_INDEX_URL) == 1
 
 
 def test_index_failure_counts_for_both(tmp_path):
@@ -236,7 +256,7 @@ def test_collector_updates_history_after_ranked_list_failure(tmp_path, monkeypat
     from unittest import mock
     from mybeatsaberstats.collector import collector as col
     monkeypatch.setattr(col, "CACHE_DIR", tmp_path)
-    monkeypatch.setattr(col, "import_ranked_seed", lambda *a: None)
+    monkeypatch.setattr(col, "import_ranked_seed", lambda *a, **kw: None)
     monkeypatch.setattr(col, "apply_scoresaber_reweights", lambda *a, **k: None)
     monkeypatch.setattr(col, "_get_scoresaber_leaderboards_ranked", mock.Mock(side_effect=OSError("down")))
     messages = []
@@ -246,7 +266,7 @@ def test_collector_updates_history_after_ranked_list_failure(tmp_path, monkeypat
         raise RuntimeError("SNAPSHOT_CANCELLED")
 
     monkeypatch.setattr(col, "update_reweight_history", _update)
-    options = col.SnapshotOptions(fetch_bl_ranked_maps=False)
+    options = col.SnapshotOptions(fetch_bl_ranked_maps=False, ss_mode="ppv2")
     with pytest.raises(RuntimeError, match="SNAPSHOT_CANCELLED"):
         col._create_snapshot_for_steam_id("1", session=mock.Mock(), options=options,
                                           progress=lambda text, frac: messages.append(text))
@@ -269,7 +289,7 @@ def test_panel_wraps_and_hides():
     assert panel.isHidden()
     long = [[f"2026-0{i}-01", 10 + i, 10.5 + i] for i in range(1, 8)]
     panel.set_events({"Hard": long, "Expert+": [["2026-12-13", 13.55, 14.94]]})
-    assert panel._title.text() == "Reweights (last 2026-12-13)"
+    assert panel._title.text() == "PPv2.9 reweights (last 2026-12-13)"
     assert [x.text() for x in panel._labels[::2]] == ["Hard", "Expert+"]
     assert panel._labels[3].text().replace("\u00a0", " ") == "⭐13.55 → ⭐14.94"
     assert panel._labels[0].toolTip().splitlines()[0] == "2026-01-01  ⭐11.00 → ⭐11.50"

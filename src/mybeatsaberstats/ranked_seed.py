@@ -193,6 +193,7 @@ def import_ranked_seed(
     cache_dir: Optional[Path] = None,
     seed_dir: Optional[Path] = None,
     log_dir: Optional[Path] = None,
+    *, include_scoresaber: bool = True,
 ) -> dict[str, str]:
     """同梱分を取り込む。戻り値は {service: 結果}。例外は出さない（キャンセルだけは出す）。"""
     cache_dir = Path(cache_dir) if cache_dir is not None else BASE_DIR / "cache"
@@ -210,6 +211,8 @@ def import_ranked_seed(
         _log(f"同梱分の {TRAVERSAL_FILE_NAME} を読めないので取り込みません（{exc}）", log_dir)
         return {service: "seed_broken" for service in LIST_FILE_NAMES}
     for service in LIST_FILE_NAMES:
+        if service == "scoresaber" and not include_scoresaber:
+            continue
         try:
             with _IMPORT_LOCK:
                 results[service] = _import_service(service, seed_dir, cache_dir, seed_traversal, log_dir)

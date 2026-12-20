@@ -114,6 +114,40 @@ def test_memo_width_matches_dl(win):
     fresh.deleteLater()
 
 
+@pytest.mark.parametrize("maps", [False, True])
+def test_reweight_badge_preserves_memo_and_width(win, tmp_path, monkeypatch, maps):
+    from mybeatsaberstats.ss_reweight_history import HISTORY_FILE_NAME
+    monkeypatch.setattr(pv, "_CACHE_DIR", tmp_path)
+    put(win, 1, "Practice")
+    other = entry(1)
+    other.mode = "OneSaber"
+    fill(win, [entry(1), entry(2), other, entry(3)], maps=maps)
+    table = win._table
+    buttons = [button(table, i) for i in range(4)]
+    previous = [b.icon().cacheKey() for b in buttons]
+    path = tmp_path / HISTORY_FILE_NAME
+    changes = {"Standard": {"Hard": [["2026-12-13", 7.2, 8.09]]}}
+    path.write_text(json.dumps({"charts": {h(1): changes, h(2): changes,
+                                           h(3): {"Standard": {"Hard": [["bad"]]}}}}))
+    win._refresh_memo_index()
+    assert table.columnWidth(pv._COL_MEMO) == 46
+    for b, old in zip(buttons, previous):
+        marked = b.entry.mode == "Standard" and b.entry.song_hash in (h(1), h(2))
+        assert b.width() == 34
+        assert (b.icon().cacheKey() != old) == marked
+        assert ("7.20 → ★8.09" in b.toolTip()) == marked
+        assert b.view[0] == (b.entry.song_hash == h(1))
+        assert ("Practice" in b.toolTip()) == b.view[0]
+    put(win, 1, pv.reweight_lines(changes["Standard"]))
+    win._refresh_memo_index()
+    saved = next(b for b in buttons if b.entry.song_hash == h(1) and b.entry.mode == "Standard")
+    assert "8.09" in saved.toolTip() and "PPv2.9" not in saved.toolTip()
+    assert saved.icon().cacheKey() == pv._memo_icon(True, pv.is_dark(), True).cacheKey()
+    path.unlink()
+    win._refresh_memo_index()
+    assert [b.icon().cacheKey() for b in buttons] == previous
+
+
 def test_sort_arrow_avoids_memo_text(win):
     header = win._snapshot_table.horizontalHeader()
     style = pv._SwapSortArrowStyle()

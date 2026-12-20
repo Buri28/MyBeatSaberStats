@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from .. import ss_realm
 from ..modifiers import classify_play, format_modifiers
 from ..playlist_view import (
     MapEntry,
@@ -144,17 +145,50 @@ def _file_signature(*paths: Path) -> Tuple[Tuple[str, bool, int, int], ...]:
     return tuple(signature)
 
 
+def snapshot_data_signature(steam_id: Optional[str]) -> Tuple[Tuple[str, bool, int, int], ...]:
+    """スナップショット取得で更新され、Snapshot の一覧の内容を決めるファイルの署名を返す。
+
+    どの取得元の一覧にも全サービスの列があるため、取得元によらず全サービスのファイルを含める。
+    ScoreSaber は PPv2 / PPv3 の両方を含める（PP の方式を切り替えても署名は変わらない）。
+    """
+    ss_dirs = [ss_realm.mode_cache_dir(_CACHE_DIR, mode) for mode in ss_realm.MODES]
+    paths = [folder / "scoresaber_ranked_maps.json" for folder in ss_dirs]
+    paths += [
+        ss_realm.mode_cache_dir(_CACHE_DIR, ss_realm.PPV3) / "fetch_state.json",
+        _CACHE_DIR / "beatleader_ranked_maps.json",
+        _CACHE_DIR / "accsaber_reloaded_maps.json",
+    ]
+    if steam_id:
+        paths += [folder / f"scoresaber_player_scores_{steam_id}.json" for folder in ss_dirs]
+        paths += [
+            _CACHE_DIR / f"beatleader_player_scores_{steam_id}.json",
+            _CACHE_DIR / f"accsaber_reloaded_player_scores_{steam_id}.json",
+        ]
+    return _file_signature(*paths)
+
+
 def _clone_entries(entries: List[MapEntry]) -> List[MapEntry]:
     """MapEntry 配列を dataclass replace で複製する。"""
     return [replace(entry) for entry in entries]
 
 
-def load_ss_maps(steam_id: Optional[str] = None, filter_stars: bool = True) -> List[MapEntry]:
-    """ScoreSaber ranked map cache を読み込み、必要なら player score を反映する。"""
-    path = _CACHE_DIR / "scoresaber_ranked_maps.json"
+def load_ss_maps(
+    steam_id: Optional[str] = None,
+    filter_stars: bool = True,
+    mode: Optional[str] = None,
+) -> List[MapEntry]:
+    """ScoreSaber ranked map cache を読み込み、必要なら player score を反映する。
+
+    mode は PP の方式（ss_realm.PPV2 / PPV3）。省略時は Stats 画面の選択に従う。
+    """
+    mode = mode or ss_realm.load_mode()
+    if mode == ss_realm.PPV3 and ss_realm.ppv3_cache_missing(_CACHE_DIR, steam_id):
+        return []
+    ss_cache_dir = ss_realm.mode_cache_dir(_CACHE_DIR, mode)
+    path = ss_cache_dir / "scoresaber_ranked_maps.json"
     if not path.exists():
         return []
-    ss_player_path = _CACHE_DIR / f"scoresaber_player_scores_{steam_id}.json" if steam_id else Path()
+    ss_player_path = ss_cache_dir / f"scoresaber_player_scores_{steam_id}.json" if steam_id else Path()
     bl_ranked_path = _CACHE_DIR / "beatleader_ranked_maps.json"
     bl_player_path = _CACHE_DIR / f"beatleader_player_scores_{steam_id}.json" if steam_id else Path()
     cache_key = (
@@ -237,7 +271,7 @@ def load_ss_maps(steam_id: Optional[str] = None, filter_stars: bool = True) -> L
             player_rank=rank,
             leaderboard_id=lb_id_str,
             source="scoresaber",
-            memo_chart_known=bool(diff_info.get("gameMode") and (diff_raw or diff_num)),
+            memo_chart_known=bool(diff_info.get("gameMode")),
             player_mods=mods,
             full_combo=_fc,
             score_source="SS",
@@ -322,7 +356,7 @@ def load_bl_maps(steam_id: Optional[str] = None) -> List[MapEntry]:
             player_rank=rank,
             leaderboard_id=map_id,
             source="beatleader",
-            memo_chart_known=bool(diff.get("difficultyName") and diff.get("modeName")),
+            memo_chart_known=bool(diff.get("modeName")),
             player_mods=mods,
             full_combo=_fc,
             score_source="BL",
@@ -451,15 +485,22 @@ def _build_bl_leaderboard_hash_index(bl_scores: Dict[str, dict]) -> Dict[Tuple[s
     return idx
 
 
-def _load_cached_player_score_dicts(steam_id: Optional[str]) -> Tuple[Dict[str, dict], Dict[str, dict]]:
-    """指定 steam_id の ScoreSaber / BeatLeader player score cache を読み込む。"""
+def _load_cached_player_score_dicts(
+    steam_id: Optional[str],
+    mode: str = ss_realm.PPV2,
+) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+    """指定 steam_id の ScoreSaber / BeatLeader player score cache を読み込む。
+
+    PPv3 のスコアはランク譜面の分しか無いため、プレイ状況の判定（マップ検索・プレイリストを開く）には PPv2 を使用する。
+    """
     ss_scores_raw: Dict[str, dict] = {}
     bl_scores_raw: Dict[str, dict] = {}
     if not steam_id:
         return ss_scores_raw, bl_scores_raw
 
-    ss_path = _CACHE_DIR / f"scoresaber_player_scores_{steam_id}.json"
-    if ss_path.exists():
+    ss_path = ss_realm.mode_cache_dir(_CACHE_DIR, mode) / f"scoresaber_player_scores_{steam_id}.json"
+    ss_ready = mode != ss_realm.PPV3 or not ss_realm.ppv3_cache_missing(_CACHE_DIR, steam_id)
+    if ss_ready and ss_path.exists():
         try:
             ss_data = json.loads(ss_path.read_text(encoding="utf-8"))
             ss_scores_raw = ss_data.get("scores", {})
@@ -660,7 +701,10 @@ def _apply_entry_snapshot_service_field(entry: MapEntry, service_entry: MapEntry
         entry.rl_played_at_ts = service_entry.played_at_ts
 
 
-def _load_snapshot_service_entries_from_cache(steam_id: Optional[str]) -> Dict[str, List[MapEntry]]:
+def _load_snapshot_service_entries_from_cache(
+    steam_id: Optional[str],
+    mode: Optional[str] = None,
+) -> Dict[str, List[MapEntry]]:
     """Snapshot 比較用に各サービスの cached entries 一覧を読み込む。"""
     service_entries: Dict[str, List[MapEntry]] = {
         "scoresaber": [],
@@ -669,7 +713,7 @@ def _load_snapshot_service_entries_from_cache(steam_id: Optional[str]) -> Dict[s
         "accsaber_reloaded": [],
     }
     try:
-        service_entries["scoresaber"] = load_ss_maps(steam_id)
+        service_entries["scoresaber"] = load_ss_maps(steam_id, mode=mode)
     except Exception:
         service_entries["scoresaber"] = []
     try:
@@ -689,13 +733,39 @@ def _load_snapshot_service_entries_from_cache(steam_id: Optional[str]) -> Dict[s
     return service_entries
 
 
-def _refresh_snapshot_entries_service_columns(entries: List[MapEntry], steam_id: Optional[str]) -> None:
-    """Snapshot entries にサービス別列値を再構築して埋め直す。"""
+def rebuild_ss_entries(entries: List[MapEntry], steam_id: Optional[str], mode: str) -> List[MapEntry]:
+    """ScoreSaber のランク情報で開いたプレイリストを、曲順を保ったまま mode の★・PP に置き換える。
+
+    mode の譜面一覧に無い譜面は、ランク譜面ではない行（source="open"）として残す。
+    """
+    index = _build_ss_hash_index(load_ss_maps(steam_id, mode=mode))
+    rebuilt: List[MapEntry] = []
+    for entry in entries:
+        key = ((entry.song_hash or "").upper(), entry.mode or "Standard", entry.difficulty or "")
+        found = index.get(key)
+        if found is not None:
+            rebuilt.append(replace(found))
+        elif entry.source == "scoresaber":
+            rebuilt.append(replace(
+                entry, source="open", stars=0.0, max_pp=0.0, player_pp=0.0, player_rank=0, leaderboard_id="",
+            ))
+        else:
+            rebuilt.append(entry)
+    return rebuilt
+
+
+def _refresh_snapshot_entries_service_columns(
+    entries: List[MapEntry],
+    steam_id: Optional[str],
+    mode: Optional[str] = None,
+) -> None:
+    """Snapshot entries にサービス別列値を再構築して埋め直す（ScoreSaber の列は mode の方式）。"""
     if not entries:
         return
 
-    service_entries = _load_snapshot_service_entries_from_cache(steam_id)
-    ss_scores_raw, bl_scores_raw = _load_cached_player_score_dicts(steam_id)
+    mode = mode or ss_realm.load_mode()
+    service_entries = _load_snapshot_service_entries_from_cache(steam_id, mode)
+    ss_scores_raw, bl_scores_raw = _load_cached_player_score_dicts(steam_id, mode)
     service_indices = {
         service: {
             ((item.song_hash or "").upper(), item.mode or "Standard", item.difficulty or ""): item

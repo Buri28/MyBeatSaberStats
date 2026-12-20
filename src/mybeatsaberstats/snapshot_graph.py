@@ -5,7 +5,7 @@ from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import QDate, QRect, QSize, Qt
+from PySide6.QtCore import QDate, QEvent, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -20,10 +20,13 @@ from PySide6.QtWidgets import (
     QListView,
     QPushButton,
     QVBoxLayout,
+    QToolTip,
     QWidget,
 )
 
-from .tooltips import GRAPH_TITLE, make_label, set_text, set_tooltip, set_window_title, term
+from .tooltips import GRAPH_TITLE, SPP_TOOLTIP, make_label, set_text, set_tooltip, set_window_title, term, ui_text
+from . import ss_realm
+from .numfmt import fmt
 from .snapshot import Snapshot, BASE_DIR
 from .fileio import atomic_write_text
 
@@ -54,6 +57,11 @@ _STAR_METRIC_KINDS_BL_ONLY: List[Tuple[str, str, bool]] = [
     ("avg_acc_left", "Avg ACC Left", False),
     ("avg_acc_right", "Avg ACC Right", False),
 ]
+
+
+def _is_spp(key: Optional[str]) -> bool:
+    """グラフ項目の key が★別の SPP か（"star_ss_10_spp" など）。"""
+    return bool(key) and key.endswith("_spp")
 
 
 def _star_stat_value(s, kind: str) -> Optional[float]:
@@ -91,9 +99,13 @@ def _star_stat_value(s, kind: str) -> Optional[float]:
 
 
 def _get_star_metric_value(snap: Snapshot, key: str, service: str) -> Optional[float]:
-    """key 形式 "star_{ss|bl}_{star}_{kind}" の★別統計をグラフ用に取り出す。"""
+    """key 形式 "star_{ss|ss3|bl}_{star}_{kind}" の★別統計をグラフ用に取り出す。ss3 は ScoreSaber PPv3。"""
 
-    stats = snap.star_stats if service == "ss" else snap.beatleader_star_stats
+    stats = {
+        "ss": snap.star_stats,
+        "ss3": snap.scoresaber_v3_star_stats,
+        "bl": snap.beatleader_star_stats,
+    }[service]
     if not stats:
         return None
 
@@ -130,6 +142,8 @@ def _get_metric_value(snap: Snapshot, key: str) -> Optional[float]:
 
     if key.startswith("star_ss_"):
         return _get_ss_star_metric_value(snap, key)
+    if key.startswith("star_ss3_"):
+        return _get_star_metric_value(snap, key, "ss3")
     if key.startswith("star_bl_"):
         return _get_bl_star_metric_value(snap, key)
     if key == "steam_playtime_hours":
@@ -147,20 +161,51 @@ def _get_metric_value(snap: Snapshot, key: str) -> Optional[float]:
         return None
 
 
-def _parse_snapshot_datetime(snap: Snapshot) -> datetime:
-    """Snapshot の taken_at(ISO8601) を UTC datetime に変換する。"""
+_JST = timezone(timedelta(hours=9))
+#: PPv3 の提供開始日（JST）。これより前の記録は、切り替えの判定に使用しない
+_PPV3_START = date(2026, 12, 20)
+_V3_KEYS = {old: new for old, new in ss_realm.SNAPSHOT_FIELDS.values() if old != "star_stats"}
+_LEGACY = "legacy_"
 
-    t_str = snap.taken_at
-    try:
-        if t_str.endswith("Z"):
-            t_str = t_str[:-1]
-            dt_utc = datetime.fromisoformat(t_str).replace(tzinfo=timezone.utc)
-        else:
-            dt_utc = datetime.fromisoformat(t_str).replace(tzinfo=timezone.utc)
-    except Exception:  # noqa: BLE001
-        # 解析に失敗した場合は現在時刻でフォールバック
-        dt_utc = datetime.now(timezone.utc)
-    return dt_utc
+
+def _parse_snapshot_datetime(snap: Snapshot) -> datetime:
+    dt = datetime.fromisoformat(snap.taken_at.replace("Z", "+00:00"))
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(_JST)
+
+
+def _midnight(day: date) -> datetime:
+    return datetime.combine(day, datetime.min.time(), _JST)
+
+
+def _switch_time(timeline: list[tuple[datetime, Snapshot]]) -> Optional[datetime]:
+    """提供開始日以降で最初に PPv3 の値を取得した日時。一度も取得していなければ None（PPv2.9 のまま表示する）。"""
+    start = _midnight(_PPV3_START)
+    return next(
+        (dt for dt, snap in timeline if dt >= start and ss_realm.has_snapshot_data(snap, ss_realm.PPV3)), None,
+    )
+
+
+def _series(timeline: list[tuple[datetime, Snapshot]], key: str, start: date, end: date,
+            switch: Optional[datetime]) -> tuple[list[tuple[datetime, float]], dict[datetime, str]]:
+    """日ごとの最後の有効値を使用する。切り替え日（switch の日）は、切り替え前の最後の PPv2.9 の値も残す。"""
+    legacy = key.startswith(_LEGACY)
+    key = key.removeprefix(_LEGACY)
+    separate = key in _V3_KEYS or key.startswith("star_ss_")
+    new_key = _V3_KEYS.get(key, key.replace("star_ss_", "star_ss3_", 1))
+    daily = {}
+    for dt, snap in timeline:
+        day = dt.date()
+        if not start <= day <= end:
+            continue
+        use_v3 = separate and not legacy and switch is not None and dt >= switch
+        value = _get_metric_value(snap, new_key if use_v3 else key)
+        if value is None:
+            continue
+        when = dt if separate and not legacy and switch is not None and day == switch.date() else _midnight(day)
+        daily[day, use_v3] = (when, value, ss_realm.PPV3 if use_v3 else ss_realm.PPV2)
+    points = [(dt, value) for dt, value, _ in daily.values()]
+    sources = {dt: ss_realm.LABELS[mode] for dt, _, mode in daily.values()} if separate else {}
+    return points, sources
 
 
 class LineChartWidget(QWidget):
@@ -175,6 +220,10 @@ class LineChartWidget(QWidget):
         self._y_as_int: bool = False
         self._y_inverted: bool = False
         self._color: QColor = QColor(0, 120, 215)  # 既定は Windows 系アクセントに近い青
+        self._switch: Optional[datetime] = None
+        self._sources: dict[datetime, str] = {}
+        self._hover_points: list[tuple[int, int, str]] = []
+        self.setMouseTracking(True)
         self.setMinimumHeight(180)
         self.setMinimumWidth(260)
 
@@ -185,7 +234,12 @@ class LineChartWidget(QWidget):
         t_min: Optional[datetime] = None,
         t_max: Optional[datetime] = None,
         y_as_int: bool = False,
+        sources: Optional[dict[datetime, str]] = None,
+        switch: Optional[datetime] = None,
     ) -> None:
+        self._switch = switch
+        self._sources = sources or {}
+        self._hover_points.clear()
         self._points = sorted(points, key=lambda p: p[0])
         self._label = label
         self._t_min_explicit = t_min
@@ -202,6 +256,22 @@ class LineChartWidget(QWidget):
         if color.isValid():
             self._color = QColor(color)
             self.update()
+
+    def event(self, event) -> bool:
+        # 点の情報（mouseMoveEvent）を表示中は、ウィジェットのツールチップで置き換えない
+        if event.type() == QEvent.Type.ToolTip and self._hover_points:
+            return True
+        return super().event(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._hover_points:
+            x = event.position().x()
+            y = event.position().y()
+            _, _, tip = min(self._hover_points, key=lambda p: (p[0] - x)**2 + (p[1] - y)**2)
+            if self.toolTip():
+                tip = f"{tip}\n{self.toolTip()}"
+            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+        super().mouseMoveEvent(event)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         """QWidget.paintEvent のオーバーライド。折れ線グラフを描画する。"""
@@ -220,7 +290,7 @@ class LineChartWidget(QWidget):
 
         margin_left = 60
         margin_right = 20
-        margin_top = 20
+        margin_top = painter.fontMetrics().height() + 12 if self._sources else 20
         margin_bottom = 40
 
         area = QRect(
@@ -244,6 +314,9 @@ class LineChartWidget(QWidget):
 
         if t_max == t_min:
             t_max = t_min + 1.0
+        if not self._y_as_int and v_max - v_min < 0.04:
+            # 表示精度より小さい PP の丸め誤差を大きな変化として描かない。
+            v_max = v_min + 0.04
         if v_max == v_min:
             # すべて同じ値の場合は少しレンジを広げて表示する
             v_max = v_min + 1.0
@@ -270,8 +343,11 @@ class LineChartWidget(QWidget):
         font.setPointSize(max(6, font.pointSize() - 1))
         painter.setFont(font)
 
-        for i in range(5):
-            frac = i / 4.0
+        # ACC の小さな変化でも各目盛りを区別できるようにする。
+        divisions = max(1, min(4, int(v_max - v_min))) if self._y_as_int else 4
+        precision = 2 if (v_max - v_min) / divisions < 0.1 else 1
+        for i in range(divisions + 1):
+            frac = i / divisions
             # 反転時は frac の対応する画面 Y 位置を反転させる
             if self._y_inverted:
                 frac_screen = 1.0 - frac
@@ -286,7 +362,7 @@ class LineChartWidget(QWidget):
             if self._y_as_int:
                 text = str(int(round(v)))
             else:
-                text = f"{v:.1f}"
+                text = f"{v:.{precision}f}"
             painter.setPen(text_pen)
             painter.drawText(2, y + 4, text)
 
@@ -294,9 +370,9 @@ class LineChartWidget(QWidget):
         # グラフ幅に応じて 5〜10 本程度になるよう、きりの良い間隔を自動選択する
         x_positions: List[float] = []
         d_start = (self._t_min_explicit.date() if self._t_min_explicit is not None
-                   else datetime.fromtimestamp(t_min).astimezone().date())
+                   else datetime.fromtimestamp(t_min).astimezone(_JST).date())
         d_end = (self._t_max_explicit.date() if self._t_max_explicit is not None
-                 else datetime.fromtimestamp(t_max).astimezone().date())
+                 else datetime.fromtimestamp(t_max).astimezone(_JST).date())
         span_days = max(1, (d_end - d_start).days)
 
         # 目盛りの最大本数はグラフ幅 ÷ 55px 程度を上限とする
@@ -311,23 +387,27 @@ class LineChartWidget(QWidget):
 
         cur = d_start
         while cur <= d_end:
-            dt_tick = datetime(cur.year, cur.month, cur.day, 0, 0, 0)
+            dt_tick = _midnight(cur)
             x_positions.append(dt_tick.timestamp())
             cur += timedelta(days=interval_days)
         # 末尾が d_end と離れている場合は終端を追加
-        dt_end_ts = datetime(d_end.year, d_end.month, d_end.day, 0, 0, 0).timestamp()
+        dt_end_ts = _midnight(d_end).timestamp()
         if not x_positions or abs(x_positions[-1] - dt_end_ts) > interval_days * 86400 * 0.5:
             x_positions.append(dt_end_ts)
 
         for t in x_positions:
             x = map_x(t)
-            dt = datetime.fromtimestamp(t).astimezone()
+            dt = datetime.fromtimestamp(t).astimezone(_JST)
             text = dt.strftime("%m-%d")
             painter.setPen(tick_pen)
             painter.drawLine(x, area.bottom(), x, area.bottom() + 4)
             painter.setPen(text_pen)
             painter.drawText(x - 20, area.bottom() + 16, 40, 16, Qt.AlignmentFlag.AlignHCenter, text)
 
+        if self._switch is not None:
+            marker_x = map_x(self._switch.timestamp())
+            painter.setPen(QPen(QColor("#df7823"), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(marker_x, area.top(), marker_x, area.bottom())
         # 折れ線（データそのままを直線で結ぶ）
         line_pen = QPen(self._color)
         line_pen.setWidth(2)
@@ -335,9 +415,16 @@ class LineChartWidget(QWidget):
 
         last_x: Optional[int] = None
         last_y: Optional[int] = None
+        self._hover_points.clear()
         for dt_val, v in self._points:
             x = map_x(dt_val.timestamp())
             y = map_y(v)
+            source = self._sources.get(dt_val)
+            if source:
+                value = fmt(v, 0 if self._y_as_int else 2, comma=True)
+                # 切り替え日の点だけは取得した時刻に置かれている
+                stamp = dt_val.strftime("%Y-%m-%d" if dt_val == _midnight(dt_val.date()) else "%Y-%m-%d %H:%M JST")
+                self._hover_points.append((x, y, f"{stamp}  {source}  {value}"))
             if last_x is not None and last_y is not None:
                 painter.drawLine(last_x, last_y, x, y)
             last_x, last_y = x, y
@@ -358,7 +445,7 @@ class LineChartWidget(QWidget):
                 margin_left,
                 4,
                 max(10, self.width() - margin_left - margin_right),
-                margin_top + 12,
+                margin_top - 10 if self._sources else margin_top + 12,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
                 self._label,
             )
@@ -419,7 +506,14 @@ class SnapshotGraphDialog(QDialog):
         self.resize(1240, 700)
 
         self._snapshots = list(snapshots)
-        self._snapshots.sort(key=lambda s: s.taken_at)
+        self._timeline = []
+        for snap in self._snapshots:
+            try:
+                self._timeline.append((_parse_snapshot_datetime(snap), snap))
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                continue
+        self._timeline.sort(key=lambda pair: pair[0])
+        self._switch = _switch_time(self._timeline)
 
         layout = QVBoxLayout(self)
 
@@ -504,7 +598,7 @@ class SnapshotGraphDialog(QDialog):
     def _on_to_latest_clicked(self) -> None:
         """To 日付を今日に設定する。"""
 
-        self.to_date.setDate(QDate.currentDate())
+        self.to_date.setDate(QDate(datetime.now(_JST).date()))
 
     # --- 設定保存/復元 ---
 
@@ -513,16 +607,14 @@ class SnapshotGraphDialog(QDialog):
         return BASE_DIR / "cache" / "snapshot_graph.json"
 
     def _init_dates(self) -> None:
-        if not self._snapshots:
-            today = QDate.currentDate()
+        if not self._timeline:
+            today = QDate(datetime.now(_JST).date())
             self.from_date.setDate(today)
             self.to_date.setDate(today)
             return
 
-        # 日付はローカル時刻で数える（目盛りもローカル時刻の %m-%d で描いている）
-        dt_list = [_parse_snapshot_datetime(s).astimezone() for s in self._snapshots]
-        d_min = min(dt_list).date()
-        d_max = max(dt_list).date()
+        d_min = self._timeline[0][0].date()
+        d_max = self._timeline[-1][0].date()
 
         self.from_date.setDate(QDate(d_min.year, d_min.month, d_min.day))
         self.to_date.setDate(QDate(d_max.year, d_max.month, d_max.day))
@@ -583,6 +675,8 @@ class SnapshotGraphDialog(QDialog):
             if not isinstance(g, dict):
                 continue
             key = g.get("metric_key")
+            if isinstance(key, str):
+                key = key.replace("scoresaber_v3_", "scoresaber_", 1).replace("star_ss3_", "star_ss_", 1)
             if not isinstance(key, str) or key not in metric_keys:
                 continue
             inverted = bool(g.get("inverted", False))
@@ -603,6 +697,12 @@ class SnapshotGraphDialog(QDialog):
             _MetricDef("scoresaber_average_ranked_acc", "ScoreSaber Avg Ranked ACC", is_int=False),
             _MetricDef("scoresaber_total_play_count", "ScoreSaber Total Play Count", is_int=True),
             _MetricDef("scoresaber_ranked_play_count", "ScoreSaber Ranked Play Count", is_int=True),
+        ]
+        metrics += [
+            _MetricDef(_LEGACY + m.key, m.label.replace("ScoreSaber ", "ScoreSaber PPv2.9 "), m.is_int)
+            for m in metrics if m.key in _V3_KEYS
+        ]
+        metrics += [
             _MetricDef("beatleader_pp", "BeatLeader PP", is_int=False),
             _MetricDef("beatleader_pass_pp", "BeatLeader Pass PP", is_int=False),
             _MetricDef("beatleader_acc_pp", "BeatLeader Acc PP", is_int=False),
@@ -649,18 +749,13 @@ class SnapshotGraphDialog(QDialog):
         ]
 
         # Stats(ScoreSaber 側) の★別統計（_STAR_METRIC_KINDS の項目）
-        star_values_ss: List[int] = []
-        seen_stars_ss = set()
-        for snap in self._snapshots:
-            for s in snap.star_stats:
-                if s.star not in seen_stars_ss:
-                    seen_stars_ss.add(s.star)
-                    star_values_ss.append(s.star)
-
-        star_values_ss.sort()
-        for star in star_values_ss:
-            for kind, kind_label, is_int in _STAR_METRIC_KINDS:
-                metrics.append(_MetricDef(f"star_ss_{star}_{kind}", f"SS★{star} {kind_label}", is_int=is_int))
+        old_stars = {s.star for snap in self._snapshots for s in snap.star_stats}
+        stars = old_stars | {s.star for snap in self._snapshots for s in snap.scoresaber_v3_star_stats}
+        for prefix, label, values in (("", "SS", stars), (_LEGACY, "SS PPv2.9", old_stars)):
+            for star in sorted(values):
+                for kind, kind_label, is_int in _STAR_METRIC_KINDS:
+                    metrics.append(_MetricDef(f"{prefix}star_ss_{star}_{kind}",
+                                              f"{label}★{star} {kind_label}", is_int))
 
         # Stats(BeatLeader 側) の★別統計（_STAR_METRIC_KINDS ＋ 左右の Avg ACC）
         star_values_bl: List[int] = []
@@ -706,7 +801,7 @@ class SnapshotGraphDialog(QDialog):
             w.set_date_range(d_from_py, d_to_py)
 
     def _add_graph(self) -> None:
-        self._add_graph_internal(metric_key=None)
+        self._add_graph_internal(metric_key="scoresaber_pp")
 
     def _add_graph_internal(
         self,
@@ -717,7 +812,6 @@ class SnapshotGraphDialog(QDialog):
         item = QListWidgetItem(self.list_widget)
         widget = _GraphItemWidget(
             self,
-            self._snapshots,
             self._metric_defs,
             initial_metric_key=metric_key,
             initial_inverted=inverted,
@@ -846,7 +940,6 @@ class _GraphItemWidget(QWidget):
     def __init__(
         self,
         dialog: SnapshotGraphDialog,
-        snapshots: List[Snapshot],
         metric_defs: List[_MetricDef],
         initial_metric_key: Optional[str] = None,
         initial_inverted: bool = False,
@@ -854,7 +947,6 @@ class _GraphItemWidget(QWidget):
     ) -> None:
         super().__init__(dialog)
         self._dialog = dialog
-        self._snapshots = list(snapshots)
         self._metric_defs = list(metric_defs)
         self._d_from: Optional[date] = None
         self._d_to: Optional[date] = None
@@ -877,6 +969,13 @@ class _GraphItemWidget(QWidget):
         self.metric_combo.setMaxVisibleItems(24)
         for m in self._metric_defs:
             self.metric_combo.addItem(m.label, userData=m.key)
+            if _is_spp(m.key):
+                self.metric_combo.setItemData(
+                    self.metric_combo.count() - 1, ui_text(*SPP_TOOLTIP), Qt.ItemDataRole.ToolTipRole)
+        # 一覧のスクロールバーが長い項目名に重ならない幅を確保する。
+        view = self.metric_combo.view()
+        text_width = max(view.fontMetrics().horizontalAdvance(m.label) for m in self._metric_defs)
+        view.setMinimumWidth(text_width + view.verticalScrollBar().sizeHint().width() + 24)
         top_row.addWidget(self.metric_combo, 1)
 
         self._invert_btn = QPushButton("↕", self)
@@ -969,6 +1068,9 @@ class _GraphItemWidget(QWidget):
 
     def _update_chart(self) -> None:
         key = self._current_metric_key()
+        texts = SPP_TOOLTIP if _is_spp(key) else ("", "")
+        for target in (self.metric_combo, self.chart):
+            set_tooltip(target, *texts)
         if not key or self._d_from is None or self._d_to is None:
             self.chart.set_data([], "")
             return
@@ -976,38 +1078,20 @@ class _GraphItemWidget(QWidget):
         d_from_py = self._d_from
         d_to_py = self._d_to
 
-        # 日単位で 1 点に集約する（同じ日のスナップショットが複数ある場合は「その日の最後の値」を採用）
-        day_values: dict[date, float] = {}
-        for snap in self._snapshots:
-            # UTC の日付で数えると、日本時間 0〜9 時のスナップショットが前の日の点になる。ローカル時刻の日付で数える。
-            d = _parse_snapshot_datetime(snap).astimezone().date()
-            if not (d_from_py <= d <= d_to_py):
-                continue
-
-            v = _get_metric_value(snap, key)
-            if v is None:
-                continue
-
-            # 同じ日付が複数ある場合は、後に来た（より新しい）値で上書きする
-            day_values[d] = v
-
-        points: List[Tuple[datetime, float]] = []
-        for d, v in sorted(day_values.items(), key=lambda item: item[0]):
-            dt_plot = datetime(d.year, d.month, d.day, 0, 0, 0)
-            points.append((dt_plot, v))
-
+        points, sources = _series(self._dialog._timeline, key, d_from_py, d_to_py, self._dialog._switch)
         metric_def = next((m for m in self._metric_defs if m.key == key), None)
         label = metric_def.label if metric_def is not None else key
+        switch = self._dialog._switch if len(set(sources.values())) > 1 else None
+        if switch is not None:
+            label = f"PPv2.9 → PPv3  ({switch:%Y-%m-%d} JST)"
         y_as_int = bool(metric_def is not None and metric_def.is_int)
 
         if not points:
             self.chart.set_data([], label, y_as_int=y_as_int)
             return
 
-        # X 軸は From 日の 00:00 〜 「最後のデータ日」の 00:00 をカバーする
-        # （最後のデータ日が一番右端に来るようにする）
-        last_date = points[-1][0].date()
-        t_min = datetime(d_from_py.year, d_from_py.month, d_from_py.day, 0, 0, 0)
-        t_max = datetime(last_date.year, last_date.month, last_date.day, 0, 0, 0)
+        t_min = _midnight(d_from_py)
+        t_max = points[-1][0]
 
-        self.chart.set_data(points, label, t_min=t_min, t_max=t_max, y_as_int=y_as_int)
+        self.chart.set_data(points, label, t_min=t_min, t_max=t_max, y_as_int=y_as_int,
+                            sources=sources, switch=switch)

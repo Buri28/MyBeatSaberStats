@@ -16,6 +16,9 @@ from mybeatsaberstats.snapshot_graph import (
     _get_metric_value,
 )
 
+pytestmark = pytest.mark.usefixtures("release_qt_dialogs")
+
+
 # グラフに出さない Snapshot の数値項目と理由
 _NOT_GRAPHED = {
     # ランク譜面・マイルストーンの総数で、プレイヤーの記録ではない
@@ -69,7 +72,7 @@ def test_every_numeric_snapshot_field_is_a_graph_metric(app, isolated_graph_sett
     dlg = SnapshotGraphDialog(None, [_snap()])
     try:
         keys = {m.key for m in dlg._metric_defs}
-        missing = [n for n in _numeric_snapshot_fields() if n not in keys and n not in _NOT_GRAPHED]
+        missing = [n for n in _numeric_snapshot_fields() if n.replace("scoresaber_v3_", "scoresaber_") not in keys and n not in _NOT_GRAPHED]
         assert missing == []
         assert "steam_playtime_hours" in keys
     finally:
@@ -86,7 +89,9 @@ def test_existing_metric_keys_are_kept(app, isolated_graph_settings):
                   "star_ss_10_clear_count", "star_ss_10_clear_rate", "star_ss_10_avg_acc",
                   "star_bl_10_clear_count", "star_bl_10_clear_rate", "star_bl_10_avg_acc"):
             assert k in keys
-        # 何も保存していないときの最初のグラフは今までどおり ScoreSaber PP
+        # 新規のグラフは標準の時系列を使う。
+        assert dlg._graph_widgets()[0]._current_metric_key() == "scoresaber_pp"
+        dlg._rebuild_graphs([{"metric_key": "scoresaber_pp"}])
         assert dlg._graph_widgets()[0]._current_metric_key() == "scoresaber_pp"
     finally:
         dlg.deleteLater()
@@ -182,6 +187,7 @@ def test_saved_new_metric_survives_reopen(app, isolated_graph_settings):
     assert idx >= 0
     w.metric_combo.setCurrentIndex(idx)
     dlg.done(0)
+    dlg.deleteLater()
     saved = json.loads(isolated_graph_settings.read_text(encoding="utf-8"))
     assert saved["graphs"][0]["metric_key"] == "star_bl_7_avg_acc_left"
     dlg2 = SnapshotGraphDialog(None, [snap])
@@ -190,3 +196,90 @@ def test_saved_new_metric_survives_reopen(app, isolated_graph_settings):
     finally:
         dlg.deleteLater()
         dlg2.deleteLater()
+
+
+def test_ppv3_star_history_uses_one_source_per_snapshot(app, isolated_graph_settings):
+    from mybeatsaberstats import ss_realm
+
+    snaps = [
+        _snap("2026-12-19T10:00:00Z", star_stats=[_stat(5, clear_count=15)]),
+        _snap("2026-12-19T11:00:00Z", star_stats=[_stat(5, clear_count=20)]),
+        _snap("2026-12-20T10:00:00Z", star_stats=[_stat(5, clear_count=30)],
+              scoresaber_v3_pp=0, scoresaber_v3_fetch_status="partial"),
+        _snap("2026-12-21T10:00:00Z", star_stats=[_stat(5, clear_count=40)],
+              scoresaber_v3_star_stats=[_stat(5, clear_count=50)]),
+    ]
+    dlg = SnapshotGraphDialog(None, snaps)
+    try:
+        panel = dlg._graph_widgets()[0]
+        for kind, _, _ in _STAR_METRIC_KINDS:
+            combo = panel.metric_combo
+            combo.setCurrentIndex(combo.findData(f"star_ss_5_{kind}"))
+            expected = [_get_metric_value(snaps[1], f"star_ss_5_{kind}"),
+                        _get_metric_value(snaps[3], f"star_ss3_5_{kind}")]
+            assert [v for _, v in panel.chart._points] == expected
+            assert list(panel.chart._sources.values()) == ["PPv2.9", "PPv3"]
+        ss_realm.save_include_ppv2(False)
+        assert list(panel.chart._sources.values()) == ["PPv2.9", "PPv3"]
+        ss_realm.save_mode(ss_realm.PPV2)
+        ss_realm.save_include_ppv2(True)
+        assert list(panel.chart._sources.values()) == ["PPv2.9", "PPv3"]
+    finally:
+        dlg.deleteLater()
+
+
+def test_transition_and_saved_layout(app, isolated_graph_settings):
+    from mybeatsaberstats import ss_realm
+
+    fields = [pair for name, pair in ss_realm.SNAPSHOT_FIELDS.items() if name != "star_stats"]
+    def record(time, old, new=None):
+        values = {k: v for a, b in fields for k, v in ((a, old), (b, new))}
+        return _snap(time, **values, star_stats=[_stat(4)], scoresaber_v3_star_stats=[_stat(7)] if new else [])
+
+    snaps = [
+        record("2026-12-19T14:59:59Z", 1, 90),
+        record("2026-12-20T00:00:00+09:00", 2),
+        record("2026-12-19T16:00:00Z", 3),
+        record("2026-12-19T16:00:00Z", 4, 40),
+        record("2026-12-19T17:00:00Z", 5),
+        record("2026-12-21T01:00:00Z", 6),
+        record("2026-12-22T01:00:00Z", 7, 70),
+        record("bad date", 99, 99),
+    ]
+    isolated_graph_settings.write_text(json.dumps({"graphs": [
+        {"metric_key": key, "color": "#112233", "inverted": True}
+        for key in [b for a, b in fields] + ["star_ss3_7_fc_count"]]}))
+    dlg = SnapshotGraphDialog(None, snaps[::-1])
+    keys = [m.key for m in dlg._metric_defs]
+    assert len(keys) == len(set(keys))
+    assert not any(k.startswith(("star_ss3_", "scoresaber_v3_")) for k in keys)
+    assert "legacy_scoresaber_total_play_count" not in keys
+    assert "legacy_star_ss_4_fc_count" in keys and "legacy_star_ss_7_fc_count" not in keys
+    widgets = dlg._graph_widgets()
+    assert widgets[-1]._current_metric_key() == "star_ss_7_fc_count"
+    for w, (key, _) in zip(widgets, fields):
+        assert w._current_metric_key() == key
+        assert [(d.day, v) for d, v in w.chart._points] == [(19, 1), (20, 2), (20, 40), (22, 70)]
+        assert list(w.chart._sources.values()) == ["PPv2.9", "PPv2.9", "PPv3", "PPv3"]
+        assert w.metric_combo.findData("legacy_" + key) >= 0
+    dlg.done(0)
+    dlg.deleteLater()
+    saved = json.loads(isolated_graph_settings.read_text())["graphs"]
+    assert saved[0] == {"metric_key": "scoresaber_pp", "color": "#112233", "inverted": True}
+
+
+def test_marker_uses_first_acquisition_even_if_metric_missing(app, isolated_graph_settings):
+    snaps = [
+        _snap("2026-12-19T16:00:00Z", scoresaber_pp=1),
+        _snap("2026-12-19T17:00:00Z", scoresaber_v3_rank_global=9, scoresaber_pp=2),
+        _snap("2026-12-19T19:00:00Z", scoresaber_v3_pp=3),
+        _snap("2026-12-19T21:00:00Z", scoresaber_v3_pp=4),
+    ]
+    dlg = SnapshotGraphDialog(None, snaps)
+    chart = dlg._graph_widgets()[0].chart
+    assert [v for dt, v in chart._points] == [1, 4]
+    chart.grab()
+    assert "01:00 JST  PPv2.9" in chart._hover_points[0][2]
+    assert "06:00 JST  PPv3" in chart._hover_points[1][2]
+    assert chart._switch.isoformat() == "2026-12-20T02:00:00+09:00"
+    dlg.deleteLater()

@@ -25,6 +25,8 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
          "ScoreSaber のランクマップを更新中...（前回の取得: {at}）"),
         (r"Updating ScoreSaber reweight history \((?P<page>[^)]+)\)\.\.\.",
          "ScoreSaber のリウェイトの履歴を更新中...（{page}）"),
+        (r"ScoreSaber reweight history could not be updated to the end\.",
+         "ScoreSaber のリウェイトの履歴を最後まで更新できませんでした。"),
         (r"Skipping ScoreSaber Ranked Maps\.\.\.", "ScoreSaber のランクマップの取得を省略..."),
         (r"Updating BeatLeader Ranked Maps \((?P<pct>\d+)%, page (?P<page>[^)]+)\)\.\.\.",
          "BeatLeader のランクマップを更新中...（{pct}%、ページ {page}）"),
@@ -33,26 +35,51 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"Loading player index\.\.\.", "プレイヤーの一覧を読み込み中..."),
         (r"Fetching player from ScoreSaber / BeatLeader\.\.\.",
          "ScoreSaber / BeatLeader からプレイヤーを取得中..."),
-        (r"Fetching (?P<svc>ScoreSaber|BeatLeader) player scores \(last fetch: (?P<at>[^,]+), page (?P<page>[^)]+)\)\.\.\.",
+        (r"Fetching (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) player scores \(last fetch: (?P<at>[^,]+), page (?P<page>[^)]+)\)\.\.\.",
          "{svc} のプレイヤースコアを取得中...（前回の取得: {at}、ページ {page}）"),
-        (r"Fetching (?P<svc>ScoreSaber|BeatLeader) player scores \(page (?P<page>[^)]+)\)\.\.\.",
+        (r"Fetching (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) player scores \(page (?P<page>[^)]+)\)\.\.\.",
          "{svc} のプレイヤースコアを取得中...（ページ {page}）"),
-        (r"Fetching (?P<svc>ScoreSaber|BeatLeader) player stats\.\.\.",
+        (r"Fetching (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) player stats\.\.\.",
          "{svc} のプレイヤー統計を取得中..."),
-        (r"Skipping (?P<svc>ScoreSaber|BeatLeader) player data\.\.\.",
+        (r"Skipping (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) player data\.\.\.",
          "{svc} のプレイヤーデータの取得を省略..."),
         (r"Fetching AccSaber Reloaded ranks\.\.\.", "AccSaber Reloaded のランクを取得中..."),
         (r"Fetching AccSaber Reloaded map data for playlist cache\.\.\.",
          "プレイリスト用に AccSaber Reloaded のマップデータを取得中..."),
         (r"Fetching AccSaber Reloaded player scores for cache\.\.\.",
          "AccSaber Reloaded のプレイヤースコアを取得中..."),
-        (r"Collecting (?P<svc>ScoreSaber|BeatLeader) star stats\.\.\.", "{svc} の★別統計を集計中..."),
-        (r"Skipping (?P<svc>ScoreSaber|BeatLeader) star stats\.\.\.", "{svc} の★別統計の集計を省略..."),
-        (r"Recollecting (?P<svc>ScoreSaber|BeatLeader) star stats\.\.\.", "{svc} の★別統計を再集計中..."),
-        (r"Reconciling (?P<svc>ScoreSaber|BeatLeader) ranked maps \(page (?P<page>[^)]+)\)\.\.\.",
+        (r"Collecting (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) star stats\.\.\.", "{svc} の★別統計を集計中..."),
+        (r"Skipping (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) star stats\.\.\.", "{svc} の★別統計の集計を省略..."),
+        (r"Recollecting (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) star stats\.\.\.", "{svc} の★別統計を再集計中..."),
+        (r"Reconciling (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) ranked maps \(page (?P<page>[^)]+)\)\.\.\.",
          "PP を一致させるため、{svc} のランクマップを再取得中...（ページ {page}）"),
-        (r"Reconciling (?P<svc>ScoreSaber|BeatLeader) player scores \(page (?P<page>[^)]+)\)\.\.\.",
+        (r"Reconciling (?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) player scores \(page (?P<page>[^)]+)\)\.\.\.",
          "PP を一致させるため、{svc} のプレイヤースコアを再取得中...（ページ {page}）"),
+        # ScoreSaber PPv3（collector/scoresaber_v3.py）
+        (r"Updating ScoreSaber PPv3 ranked maps \(page (?P<page>[^)]+)\)\.\.\.",
+         "ScoreSaber PPv3 のランクマップを更新中...（ページ {page}）"),
+        (r"ScoreSaber PPv3 player stats could not be fetched \((?P<cause>.*)\)\.",
+         "ScoreSaber PPv3 のプレイヤー統計を取得できませんでした（{cause}）。"),
+        (r"ScoreSaber PPv3 ranked maps could not be fetched to the end\.",
+         "ScoreSaber PPv3 のランクマップを最後まで取得できませんでした。"),
+        (r"ScoreSaber PPv3 player scores could not be fetched to the end\.",
+         "ScoreSaber PPv3 のプレイヤースコアを最後まで取得できませんでした。"),
+        (r"ScoreSaber PPv3 player scores could not be verified \(missing play count\)\.",
+         "ScoreSaber PPv3 のプレイ数を取得できなかったため、スコアの件数を確認できませんでした。"),
+        (r"ScoreSaber PPv3 player scores do not match the profile \(scores: (?P<cached>\d+), profile: (?P<total>\d+)\)\.",
+         "ScoreSaber PPv3 のスコアの件数（{cached}）が、プロフィールのプレイ数（{total}）と一致しません。"),
+        (r"ScoreSaber PPv3 player scores do not match the profile \(scores: (?P<cached>\d+), profile: (?P<total>\d+)\)\. "
+         r"The PP totals match, so the fetched scores are used\.",
+         "ScoreSaber PPv3 のスコアの件数（{cached}）が、プロフィールのプレイ数（{total}）と一致しません。"
+         "PP の合計は一致しているため、取得したスコアを使用します。"),
+        (r"(?P<svc>ScoreSaber PPv(?:3|2\.9)) player scores could not be updated \((?P<cause>.*)\)\.",
+         "{svc} のプレイヤースコアを更新できませんでした（{cause}）。"),
+        (r"ScoreSaber PPv2\.9 ranked maps could not be fetched to the end; star stats could not be created\.",
+         "ScoreSaber PPv2.9 のランクマップを最後まで取得できなかったため、★別統計を作成できませんでした。"),
+        (r"ScoreSaber PPv2\.9 player scores could not be fetched to the end; star stats could not be created\.",
+         "ScoreSaber PPv2.9 のプレイヤースコアを最後まで取得できなかったため、★別統計を作成できませんでした。"),
+        (r"ScoreSaber PPv3 star stats could not be collected \((?P<cause>.*)\)\.",
+         "ScoreSaber PPv3 の★別統計を集計できませんでした（{cause}）。"),
         (r"Saving snapshot\.\.\.", "スナップショットを保存中..."),
         (r"Done: (?P<name>.+)", "完了: {name}"),
         # ── BeatLeader の★別統計（collector/beatleader.py の _step） ──
@@ -78,7 +105,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"Exporting: (?P<label>.+)\.\.\.", "出力中: {label}..."),
         (r"Done", "完了"),
         # ── 進捗ダイアログに並べる警告のうち、決まった文のもの ──
-        (r"(?P<svc>ScoreSaber|BeatLeader) PP reconcile: failed to refetch all scores\.",
+        (r"(?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) PP reconcile: failed to refetch all scores\.",
          "{svc} の PP 照合: スコアの再取得を完了できませんでした。"),
         (r"BeatLeader star stats: failed to collect during snapshot\.",
          "BeatLeader の★別統計: スナップショットの取得中に集計できませんでした。"),
@@ -89,7 +116,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
          r"next snapshot will refetch only that range\.",
          "BeatLeader のプレイヤースコア: ページ {page} をスナップショットの取得中に再取得できませんでした。"
          "次のスナップショットで、その範囲のみを再取得します。"),
-        (r"(?P<svc>ScoreSaber|BeatLeader) player scores: page (?P<page>\d+) could not be fetched "
+        (r"(?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?|BeatLeader) player scores: page (?P<page>\d+) could not be fetched "
          r"\((?P<cause>.*)\); using existing cache for this snapshot; (?P<next>.+)",
          "{svc} のプレイヤースコア: ページ {page} を取得できませんでした（{cause}）。"
          "今回は保存済みのスコアを使用します。{next}"),
@@ -107,9 +134,9 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"BeatLeader player scores: (?P<n>\d+) pages failed in a row; "
          r"stopped fetching and will retry the remaining pages later\.",
          "BeatLeader のプレイヤースコア: {n} ページ続けて失敗したため、取得を中止しました。残りのページは後で再取得します。"),
-        (r"ScoreSaber player scores: the unfetched range from the previous snapshot could not be fetched "
+        (r"(?P<svc>ScoreSaber(?: PPv(?:3|2\.9))?) player scores: the unfetched range from the previous snapshot could not be fetched "
          r"\((?P<cause>.*)\); the next snapshot will refetch only that range\.",
-         "ScoreSaber のプレイヤースコア: 前回のスナップショットで取得できなかった範囲を、今回も取得できませんでした（{cause}）。"
+         "{svc} のプレイヤースコア: 前回のスナップショットで取得できなかった範囲を、今回も取得できませんでした（{cause}）。"
          "次のスナップショットで、その範囲のみを再取得します。"),
     )
 ]
@@ -122,6 +149,8 @@ _NEXT_STEPS: dict[str, str] = {
         "「すべて取得（全履歴）」は途中で中断されました。残りのページを再取得するには、再度オンにして取得してください。",
     "the next snapshot will refetch only the unfetched range.":
         "次のスナップショットで、取得できなかった範囲のみを再取得します。",
+    "the next snapshot will refetch all pages.":
+        "次のスナップショットで、すべてのページを再取得します。",
     "the next snapshot will fetch new scores as usual.":
         "次のスナップショットでは、いつもどおり新しいスコアを取得します。",
 }

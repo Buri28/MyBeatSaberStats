@@ -1,4 +1,7 @@
-"""譜面の詳細欄に出す ScoreSaber のリウェイトの推移。記録がある譜面だけに表示する。"""
+"""譜面の詳細欄に出す ScoreSaber のリウェイトの推移。記録がある譜面だけに表示する。
+
+記録は PPv2.9 の★だけなので、PPv3 を選択していても PPv2.9 と明記する。
+"""
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QGridLayout, QLabel, QSizePolicy, QWidget
 
@@ -52,7 +55,7 @@ class ReweightPanel(QWidget):
                     self._labels.append(label)
             if events:
                 last = max(change[0] for changes in events.values() for change in changes)
-                set_text(self._title, f"Reweights (last {last})", f"リウェイト（最終 {last}）")
+                set_text(self._title, f"PPv2.9 reweights (last {last})", f"PPv2.9 のリウェイト（最終 {last}）")
         self.setVisible(bool(events))
         self._fit()
 

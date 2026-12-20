@@ -260,6 +260,7 @@ def load_bplist_maps(
     service: str,
     steam_id: Optional[str] = None,
     on_progress: Optional[Callable[[int, int, str], None]] = None,
+    ss_mode: Optional[str] = None,
 ) -> List[MapEntry]:
     """.bplist / .json を読み込み、既存 ranked 情報と突き合わせて MapEntry 化する。"""
     try:
@@ -270,7 +271,7 @@ def load_bplist_maps(
     songs = bplist.get("songs") or bplist.get("Songs") or []
 
     if service == "scoresaber":
-        ranked = load_ss_maps(steam_id)
+        ranked = load_ss_maps(steam_id, mode=ss_mode)
         idx = _build_ss_hash_index(ranked)
     elif service == "beatleader":
         ranked = load_bl_maps(steam_id)
@@ -388,7 +389,7 @@ def load_bplist_maps(
             if key in idx:
                 entries.append(idx[key])
             else:
-                known = bool(diff.get("characteristic") and (diff.get("name") or diff.get("difficulty")))
+                known = bool(diff.get("characteristic"))
                 entries.append(_make_open_entry(song_name, song_hash, diff_name, characteristic, known))
     _assign_key(pending_start, pending_key)
 
@@ -647,7 +648,7 @@ def _load_beatsaver_maps(
                     player_rank=votes,
                     leaderboard_id=bl_leaderboard_id,
                     source="beatsaver",
-                    memo_chart_known=bool(version.get("diffs") and diff.get("characteristic") and diff.get("difficulty")),
+                    memo_chart_known=bool(version.get("diffs") and diff.get("characteristic")),
                     score_source=score_source,
                     duration_seconds=duration_seconds,
                     played_at_ts=played_at_ts,

@@ -21,6 +21,7 @@ from ..ranked_sync import (
 )
 from ..modifiers import classify_play
 from ..http_client import get_memoized, retry_backoff_seconds
+from ..ss_realm import PPV3_CACHE_DIR_NAME, REALM_PPV2, realm_cache_dir, realm_session
 
 CACHE_DIR = BASE_DIR / "cache"
 
@@ -40,6 +41,13 @@ _MAX_PAGES_GUARD = 1000
 #: 429 / 503 は PoliteSession が Retry-After に従って既にリトライしているので、ここでは重ねない。
 _PAGE_FETCH_ATTEMPTS = 3
 _RETRYABLE_STATUS = frozenset({500, 502, 504})
+
+
+def _full_traversal_state(realm: int) -> Path:
+    """全件取り直しの記録のファイル。PPv3 は cache/scoresaber_r2/ 側に分ける。"""
+    if realm == REALM_PPV2:
+        return _RANKED_FULL_TRAVERSAL_STATE
+    return realm_cache_dir(CACHE_DIR, realm) / "ranked_full_traversal.json"
 
 
 def _until_str(value: datetime) -> str:
@@ -141,6 +149,8 @@ def _save_cached_ranked_maps(
     try:
         atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
+        if path.parent.name == PPV3_CACHE_DIR_NAME:
+            raise
         return
 
 # 初回取得（遡る基準が無い）が途中で失敗したとき、次回は最初から全部遡るための印
@@ -179,6 +189,8 @@ def _save_cached_player_scores(
     try:
         atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
+        if path.parent.name == PPV3_CACHE_DIR_NAME:
+            raise
         return
 
 def _save_cached_pages(path: Path, pages: list[dict]) -> None:
@@ -432,14 +444,15 @@ def _build_scoresaber_star_stats(leaderboards: dict, scores: list[dict]) -> list
     return stats
 
 
-def collect_scoresaber_star_stats_from_cache(scoresaber_id: str) -> list[StarClearStat]:
+def collect_scoresaber_star_stats_from_cache(scoresaber_id: str, realm: int = REALM_PPV2) -> list[StarClearStat]:
     """現在の ScoreSaber キャッシュだけを使って★別統計を再計算する。"""
 
     if not scoresaber_id:
         return []
 
-    ranked_cache_path = CACHE_DIR / "scoresaber_ranked_maps.json"
-    score_cache_path = CACHE_DIR / f"scoresaber_player_scores_{scoresaber_id}.json"
+    cache_dir = realm_cache_dir(CACHE_DIR, realm)
+    ranked_cache_path = cache_dir / "scoresaber_ranked_maps.json"
+    score_cache_path = cache_dir / f"scoresaber_player_scores_{scoresaber_id}.json"
 
     leaderboards = _load_cached_rank_maps(ranked_cache_path) or {}
     scores_dict = _load_cached_player_scores(score_cache_path) or {}
@@ -451,8 +464,11 @@ def _get_scoresaber_leaderboards_ranked(
     progress: Optional[Callable[[int, Optional[int]], None]] = None,
     fetch_until: Optional[datetime] = None,
     status: Optional[dict] = None,
+    realm: int = REALM_PPV2,
 ) -> dict:
     """ScoreSaber の Ranked leaderboards をキャッシュ付きで全件取得する。
+
+    realm=2（PPv3）は v2 API から読み、cache/scoresaber_r2/ に保存する（ss_realm.PPv3Session）。
 
     status に dict を渡すと、途中で失敗して最後まで取れなかったときに status["complete"] = False を入れる。
 
@@ -460,14 +476,16 @@ def _get_scoresaber_leaderboards_ranked(
     GUI 側のプログレスバー更新用（初回の全件取得が長時間になる対策）。
     """
 
-    cache_path = CACHE_DIR / "scoresaber_ranked_maps.json"
+    cache_path = realm_cache_dir(CACHE_DIR, realm) / "scoresaber_ranked_maps.json"
+    traversal_state = _full_traversal_state(realm)
+    session = realm_session(session, realm)
 
     # fetch_until が指定されている場合は ISO 文字列に変換して比較に使用する
     fetch_until_str: Optional[str] = None
     if fetch_until is not None:
         fetch_until_str = _until_str(fetch_until)
         print(f"ScoreSaber Ranked Maps fetch_until 指定: {fetch_until_str}")
-        if fetch_until_str > "2001" and full_traversal_due(_RANKED_FULL_TRAVERSAL_STATE, "scoresaber"):
+        if fetch_until_str > "2001" and full_traversal_due(traversal_state, "scoresaber"):
             # 窓の外で変わった★は日付の窓では拾えない。初回と★のずれを見つけたときだけ全件取り直す。
             print("SS Ranked Maps: 全件取得の記録が無いか★のずれを検知したため、全件取り直しをします")
             fetch_until = datetime(2000, 1, 1)
@@ -556,7 +574,8 @@ def _get_scoresaber_leaderboards_ranked(
                     cd = lb.get("rankedDate") or ""
                     if isinstance(cd, str) and cd:
                         # rankedDate を fetch_until_str と比較 (ISO 文字列の辞書順比較)
-                        if cd < fetch_until_str:
+                        # PPv3 は作成日順で、ランク日が 1970 年の譜面もある。
+                        if realm == REALM_PPV2 and cd < fetch_until_str:
                             print(f"SS Ranked Maps: fetch_until に到達 (rankedDate={cd})")
                             reached_fetch_until = True
                             break
@@ -637,7 +656,7 @@ def _get_scoresaber_leaderboards_ranked(
             # 記録：一覧を最後まで読めたか（失敗でなく一覧が終わった）、読めたのに総数が合わなかったか。
             # 合わないまま繰り返さないため、総数が合わないときは API の総数も残す。
             record_full_traversal(
-                _RANKED_FULL_TRAVERSAL_STATE, "scoresaber", ok,
+                traversal_state, "scoresaber", ok,
                 api_total if listing_ended and not ok else None,
             )
         else:
@@ -665,7 +684,7 @@ def _get_scoresaber_leaderboards_ranked(
                     print(f"SS Ranked Maps: 窓の中でランクから外れた譜面 {len(stale)} 件をキャッシュから消しました")
             if (
                 run_complete and api_total is not None and len(leaderboards) != api_total
-                and mismatch_traversal_allowed(_RANKED_FULL_TRAVERSAL_STATE, "scoresaber", api_total)
+                and mismatch_traversal_allowed(traversal_state, "scoresaber", api_total)
             ):
                 # キャッシュと API の総数が合わない＝窓より古い所の取りこぼし/ランク外れが残っている。全件取り直す。
                 print(
@@ -673,6 +692,7 @@ def _get_scoresaber_leaderboards_ranked(
                 )
                 return _get_scoresaber_leaderboards_ranked(
                     session, progress=progress, fetch_until=datetime(2000, 1, 1), status=status,
+                    realm=realm,
                 )
 
         if append_leaderboards or removed:
@@ -684,7 +704,9 @@ def _get_scoresaber_leaderboards_ranked(
                                          # 途中で失敗したら取得日時を進めない（次回も同じ範囲まで遡る）
                                          fetched_at=None if advance_fetched_at else previous_fetched_at)
             except Exception:  # noqa: BLE001
-                pass
+                if realm != REALM_PPV2:
+                    record_full_traversal(traversal_state, "scoresaber", False, None)
+                    raise
         elif advance_fetched_at:
             # データ変更なし（plays/votesも含めて完全一致）でも fetched_at を更新して
             # 次回の60日窓が正しく前進するようにする（失敗したときは進めない）
@@ -693,6 +715,10 @@ def _get_scoresaber_leaderboards_ranked(
             progress(page_no, page_no)
         print(f"SS Ranked Maps fetch_until 完了: 追加={len(append_leaderboards)} 総計={len(leaderboards)}")
         return leaderboards
+
+    def _mark_incomplete() -> None:
+        if status is not None:
+            status["complete"] = False
 
     # 1ページだけ最新のメタデータを取りに行き、total が増えていなければキャッシュをそのまま返す
     try:
@@ -795,6 +821,7 @@ def _get_scoresaber_leaderboards_ranked(
                 return rebuilt_leaderboards
 
             print("ScoreSaberリーダーボードの再構築に失敗したため、既存キャッシュを利用します。")
+            _mark_incomplete()
             if progress is not None:
                 progress(1, 1)
             return leaderboards
@@ -806,12 +833,14 @@ def _get_scoresaber_leaderboards_ranked(
             exc,
         )
         print("ScoreSaberリーダーボードのメタデータ確認に失敗しました。キャッシュを利用します。")
+        _mark_incomplete()
         # メタデータ確認に失敗した場合は、既存キャッシュをそのまま返す
         if progress is not None:
             progress(1, 1)
         return leaderboards
 
-    # ここには基本的に来ない想定だが、安全のためキャッシュを返す
+    # 一覧が 404 だったとき。キャッシュを返す
+    _mark_incomplete()
     if progress is not None:
         progress(1, 1)
     print("ScoreSaberリーダーボードのキャッシュは最新です。②")
@@ -1184,8 +1213,11 @@ def _get_scoresaber_player_scores(
     progress: Optional[Callable[[int, Optional[int]], None]] = None,
     fetch_until: Optional[datetime] = None,
     status: Optional[dict] = None,
+    realm: int = REALM_PPV2,
 ) -> list[dict]:
     """ScoreSaber のプレイヤースコアをキャッシュ付きで取得する。
+
+    realm=2（PPv3）は v2 API から読み、cache/scoresaber_r2/ に保存する（ss_realm.PPv3Session）。
 
     `/api/player/{id}/scores?sort=recent` を 1 ページ 100 件で読む（プレイした日時 timeSet の新しい順。
     新しいスコアや再プレイは先頭に入るので、古いスコアのページ番号は後ろにずれる）。
@@ -1199,10 +1231,12 @@ def _get_scoresaber_player_scores(
     timeSet が範囲の始まりより新しいことを確かめる（古ければ前のページへ戻る）。
     Fetch ALL が途中で止まったときは、読めなかった残りを次の回に自動で読み直さない（キャッシュに古い値が
     あるので取りこぼしは無い。選び直してもらう）。ただし、まだ読んでいない新しいスコアの範囲は残す。
-    status があれば、complete（最後まで読めたか）・warnings（結果ダイアログに出す文）・pages_read を入れる。
+    status があれば、complete（最後まで読めたか）・warnings（結果ダイアログに出す文）・pages_read・
+    api_total（API の総件数）・read_ids（今回読めたスコアの leaderboard id）を入れる。
     """
 
-    cache_path = CACHE_DIR / f"scoresaber_player_scores_{scoresaber_id}.json"
+    session = realm_session(session, realm)
+    cache_path = realm_cache_dir(CACHE_DIR, realm) / f"scoresaber_player_scores_{scoresaber_id}.json"
     # leaderboard_id をキーにしたDictionaryで管理（同一譜面の再プレイ時に最新スコアで上書きされるよう）
     scores_by_lb_id: dict[str, dict] = {}
 
@@ -1271,7 +1305,9 @@ def _get_scoresaber_player_scores(
 
     limit_param = 100
     url = SCORESABER_PLAYER_SCORES_URL.format(player_id=scoresaber_id)
+    # 読めたページの行。PPv3 は、ランク外のスコアを読み飛ばす前の一覧（rawScores）で終わりと日時を判定する
     page_items: dict[int, list] = {}
+    read_ids: set[str] = set()
     requested_pages: list[int] = []
     page_meta: dict[str, Optional[int]] = {"max_pages": None, "total": None}
     last_error: dict[str, str] = {"text": ""}
@@ -1318,6 +1354,7 @@ def _get_scoresaber_player_scores(
         if not isinstance(items, list):
             last_error["text"] = "invalid response"
             return None, False
+        rows = items if realm == REALM_PPV2 else data.get("rawScores", items)
         if page_meta["max_pages"] is None:
             meta = data.get("metadata") or {}
             try:
@@ -1325,6 +1362,9 @@ def _get_scoresaber_player_scores(
                 per_page = int(meta.get("itemsPerPage", limit_param)) or limit_param
             except (TypeError, ValueError):
                 total, per_page = 0, limit_param
+            if realm != REALM_PPV2 and page_no == 1 and not rows and meta.get("total") == 0:
+                page_meta["total"] = 0
+                scores_by_lb_id.clear()
             if total > 0:
                 page_meta["total"] = total
                 page_meta["max_pages"] = math.ceil(total / per_page)
@@ -1333,10 +1373,11 @@ def _get_scoresaber_player_scores(
             if lb_id is not None:
                 # APIからの最新データで上書き（再プレイ時に古いスコアを更新する）
                 scores_by_lb_id[lb_id] = it
-        page_items[page_no] = items
+                read_ids.add(lb_id)
+        page_items[page_no] = rows
         if progress is not None:
             progress(page_no, page_meta["max_pages"])
-        return items, False
+        return rows, False
 
     def _first_ts(items: list) -> Optional[str]:
         for it in items:
@@ -1534,14 +1575,17 @@ def _get_scoresaber_player_scores(
                 status["warnings"].append(w)
         status["pages_read"] = ok_pages
         status["max_pages"] = page_meta["max_pages"]
+        status["api_total"] = page_meta["total"]
+        status["read_ids"] = read_ids
 
-    if scores_by_lb_id:
+    if scores_by_lb_id or (realm != REALM_PPV2 and page_meta["total"] == 0):
         # 1 ページも読めなかった回は、取りこぼしの印だけ書き足し、fetched_at は前の値のままにする
         keep_fetched_at = _load_cached_fetched_at(cache_path) if not ok_pages else None
         try:
             _save_cached_player_scores(cache_path, scores_by_lb_id, resume_ranges=kept, fetched_at=keep_fetched_at)
         except Exception:  # noqa: BLE001
-            pass
+            if realm != REALM_PPV2:
+                raise
     print(f"ScoreSaberのキャッシュ返却: {scoresaber_id} 件数: {len(scores_by_lb_id)}")
     return list(scores_by_lb_id.values())
 
@@ -2163,12 +2207,16 @@ def _fetch_scoresaber_player_basic(
         pid = str(info.get("id") or scoresaber_id)
         name = str(info.get("name") or "")
         country = str(info.get("country") or "")
-        pp_val = info.get("pp") or info.get("ppAcc") or 0.0
-        pp = float(pp_val)
-        global_rank_val = info.get("rank") or info.get("globalRank") or 0
-        global_rank = int(global_rank_val)
-        country_rank_val = info.get("countryRank") or 0
-        country_rank = int(country_rank_val)
+        pp_val = info.get("pp")
+        if pp_val is None:
+            pp_val = info.get("ppAcc")
+        global_rank_val = info.get("rank")
+        if global_rank_val is None:
+            global_rank_val = info.get("globalRank")
+        country_rank_val = info.get("countryRank")
+        pp = float(pp_val) if pp_val is not None else None
+        global_rank = int(global_rank_val) if global_rank_val is not None else None
+        country_rank = int(country_rank_val) if country_rank_val is not None else None
     except (TypeError, ValueError):  # noqa: BLE001
         return None
 
@@ -2182,7 +2230,9 @@ def _fetch_scoresaber_player_basic(
     )
 
 
-def _collect_star_stats_from_scoresaber(scoresaber_id: str, session: requests.Session) -> list[StarClearStat]:
+def _collect_star_stats_from_scoresaber(
+    scoresaber_id: str, session: requests.Session, status: Optional[dict] = None,
+) -> list[StarClearStat]:
     """ScoreSaber の Ranked マップとプレイヤースコアから★別統計を集計する。
 
     - /api/leaderboards?ranked=true で Ranked マップ一覧を取得し、★別の「全譜面(Map数)」を集計
@@ -2194,12 +2244,13 @@ def _collect_star_stats_from_scoresaber(scoresaber_id: str, session: requests.Se
 
     API 仕様の変更やネットワークエラーなどで途中失敗した場合は、
     その時点までに集計できた結果だけを用いる（完全に失敗した場合は空リスト）。
+    status に dict を渡すと、譜面一覧を最後まで取得できなかったときに status["complete"] = False を入れる。
     """
 
     if not scoresaber_id:
         return []
 
-    leaderboards: dict = _get_scoresaber_leaderboards_ranked(session)
+    leaderboards: dict = _get_scoresaber_leaderboards_ranked(session, status=status)
     print(f"取得した Ranked リーダーボード件数: {len(leaderboards)}")
     scores = _get_scoresaber_player_scores(scoresaber_id, session)
     print(f"取得したスコア件数: {len(scores)}")

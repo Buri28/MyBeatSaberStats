@@ -8,7 +8,8 @@ import json
 import re
 from PySide6.QtCore import Qt, QTimer, QSize, QEvent, QPoint
 from PySide6.QtGui import QColor, QIcon, QPalette
-from .tooltips import COMPARE_TITLE, make_label, set_text, set_tooltip, set_window_title, term, ui_text
+from . import snapshot_choices, ss_realm
+from .tooltips import COMPARE_TITLE, SPP_TOOLTIP, add_language_listener, make_label, set_spp_header_tooltips, set_text, set_tooltip, set_window_title, term, ui_text
 from .numfmt import fmt, trunc, trunc_int
 from .theme import (
     detect_system_dark,
@@ -328,7 +329,10 @@ class SnapshotCompareDialog(QDialog):
         initial_steam_id: Optional[str] = None,
     ) -> None:
         super().__init__(parent)
-        set_window_title(self, *COMPARE_TITLE)
+        # ScoreSaber の PP の方式（Stats 画面で選択した PPv2.9 / PPv3）
+        self._pp_mode = ss_realm.load_mode()
+        _mode_label = ss_realm.LABELS[self._pp_mode]
+        set_window_title(self, *(f"{title} - ScoreSaber {_mode_label}" for title in COMPARE_TITLE))
         # 最大化・最小化ボタンを有効にする
         self.setWindowFlags(
             self.windowFlags()
@@ -384,13 +388,10 @@ class SnapshotCompareDialog(QDialog):
         # 2 行目: Snapshot A / Snapshot B
         top_grid.addWidget(make_label(*term("snapshot", suffix=" A:")), 1, 0)
         self.combo_a = QComboBox(self)
-        # プルダウンが横に伸びすぎないように最大幅を制限する
-        self.combo_a.setMaximumWidth(260)
         top_grid.addWidget(self.combo_a, 1, 1)
         top_grid.addWidget(QLabel("　　"), 1, 2)  # スペーサ
         top_grid.addWidget(make_label(*term("snapshot", suffix=" B:")), 1, 3)
         self.combo_b = QComboBox(self)
-        self.combo_b.setMaximumWidth(260)
         top_grid.addWidget(self.combo_b, 1, 4)
 
         # Snapshot B 用の「最新を選択」ボタン（B 側の直後に配置）
@@ -493,6 +494,7 @@ class SnapshotCompareDialog(QDialog):
         self.chk_col_pp.setChecked(True)
         self.chk_col_starpp = QCheckBox("SPP", _chk_container)
         self.chk_col_starpp.setChecked(True)
+        set_tooltip(self.chk_col_starpp, *SPP_TOOLTIP)
         for _chk in (self.chk_col_clear, self.chk_col_fc, self.chk_col_acc, self.chk_col_pp, self.chk_col_starpp):
             _chk_layout.addWidget(_chk)
         # 全選択 / 全解除ボタン
@@ -820,6 +822,9 @@ class SnapshotCompareDialog(QDialog):
         bl_star_header.resizeSection(15, 50)
         _bl_cmp_vbox.addWidget(self.bl_star_table)
         self.bl_star_table.verticalHeader().setVisible(False)
+        # 見出しの文字は表の更新時に書き換えるが、項目は同じものを使い続けるためツールチップは残る
+        for table in (self.ss_star_table, self.bl_star_table):
+            set_spp_header_tooltips(table, (14, 15, 16))  # A SPP / B SPP / ΔSPP
         self._syncing_star_cols = False
         ss_star_header.sectionResized.connect(
             lambda c, _o, w: self._on_star_section_resized(self.bl_star_table, c, w))
@@ -1001,6 +1006,8 @@ class SnapshotCompareDialog(QDialog):
             QTimer.singleShot(0, self._apply_default_layout_initial_geometry)
         # 表示設定のウィンドウ・Stats 画面で変えたら、開いているこの画面にもすぐ反映する
         display_settings.add_listener(self._on_display_settings_changed)
+        ss_realm.add_listener(self._on_pp_mode_changed)
+        add_language_listener(self._on_pp_mode_changed)
 
     # -------------------- internal helpers --------------------
 
@@ -1067,6 +1074,7 @@ class SnapshotCompareDialog(QDialog):
         self.combo_a.clear()
         self.combo_b.clear()
         self._snapshots_by_player.clear()
+        self._snapshot_files: dict[int, str] = {}
         
         # print文は日本語で
         print("スナップショットを読み込んでいます:", SNAPSHOT_DIR)
@@ -1081,6 +1089,7 @@ class SnapshotCompareDialog(QDialog):
             sid = snap.steam_id
             if not sid:
                 continue
+            self._snapshot_files[id(snap)] = path.name
             self._snapshots_by_player.setdefault(sid, []).append(snap)
 
         # 各プレイヤーごとに、時刻の新しい順にソート
@@ -1196,29 +1205,32 @@ class SnapshotCompareDialog(QDialog):
         if not isinstance(entry, dict):
             return
 
-        snap_a_taken_at = entry.get("snapshot_a_taken_at") or None
-        snap_b_taken_at = entry.get("snapshot_b_taken_at") or None
-
-        snaps = self._snapshots_by_player.get(steam_id) or []
-        if not snaps:
-            return
-
-        def _apply_snapshot_selection(snap_combo: QComboBox, taken_at: Optional[str]) -> None:
-            if not taken_at:
-                return
-
-            target_index = -1
-            for idx, snap in enumerate(snaps):
-                if snap.taken_at == taken_at:
-                    target_index = idx
-                    break
-
-            if 0 <= target_index < snap_combo.count():
-                snap_combo.setCurrentIndex(target_index)
-
-        _apply_snapshot_selection(self.combo_a, snap_a_taken_at)
-        _apply_snapshot_selection(self.combo_b, snap_b_taken_at)
+        self._restore_choice(self.combo_a, entry, "a")
+        self._restore_choice(self.combo_b, entry, "b")
         self._restore_ui_state(data)
+
+    def _restore_choice(self, combo: QComboBox, data: dict, side: str) -> None:
+        key = f"snapshot_{side}"
+        stamp = data.get(key + "_taken_at")
+        mode = data.get(key + "_mode")
+        filename = data.get(key + "_file")
+        player = self.combo_player_a if side == "a" else self.combo_player_b
+        snaps = self._snapshots_by_player.get(player.currentData(), [])
+        fallback = None
+        for i in range(combo.count()):
+            if combo.itemData(i) != stamp:
+                continue
+            row = combo.itemData(i, snapshot_choices.ROW_ROLE)
+            if filename and self._snapshot_files.get(id(snaps[row.index])) != filename:
+                continue
+            # 旧設定は日時のみ。保存方式が対象外なら同じ記録の表示可能な方式を優先する。
+            if fallback is None:
+                fallback = i
+            if row.mode == mode:
+                combo.setCurrentIndex(i)
+                return
+        if fallback is not None:
+            combo.setCurrentIndex(fallback)
 
     def _restore_last_selection(self) -> None:
         """前回のプレイヤー/スナップショット選択状態を可能な範囲で復元する。"""
@@ -1237,14 +1249,11 @@ class SnapshotCompareDialog(QDialog):
         # （Stats 画面からの起動時に _restore_last_selection_for_player を使うため）。
         player_a_id = data.get("player_a") or None
         player_b_id = data.get("player_b") or None
-        snap_a_taken_at = data.get("snapshot_a_taken_at") or None
-        snap_b_taken_at = data.get("snapshot_b_taken_at") or None
-
         def _select_player_and_snapshot(
             player_combo: QComboBox,
             snap_combo: QComboBox,
             player_id: Optional[str],
-            taken_at: Optional[str],
+            side: str,
         ) -> None:
             if not player_id:
                 return
@@ -1263,21 +1272,10 @@ class SnapshotCompareDialog(QDialog):
             player_combo.setCurrentIndex(target_index)
             self._reload_player_snapshots_for(player_combo, snap_combo)
 
-            if not taken_at:
-                return
+            self._restore_choice(snap_combo, data, side)
 
-            snaps = self._snapshots_by_player.get(player_id) or []
-            target_snap_index = -1
-            for idx, snap in enumerate(snaps):
-                if snap.taken_at == taken_at:
-                    target_snap_index = idx
-                    break
-
-            if 0 <= target_snap_index < snap_combo.count():
-                snap_combo.setCurrentIndex(target_snap_index)
-
-        _select_player_and_snapshot(self.combo_player_a, self.combo_a, player_a_id, snap_a_taken_at)
-        _select_player_and_snapshot(self.combo_player_b, self.combo_b, player_b_id, snap_b_taken_at)
+        _select_player_and_snapshot(self.combo_player_a, self.combo_a, player_a_id, "a")
+        _select_player_and_snapshot(self.combo_player_b, self.combo_b, player_b_id, "b")
         self._restore_ui_state(data)
 
     def _restore_ui_state(self, data: dict) -> None:
@@ -1422,33 +1420,26 @@ class SnapshotCompareDialog(QDialog):
                 atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
                 return
 
-            # 互換性のため、従来のトップレベル情報も更新しておく
-            if snap_a is not None:
-                data["player_a"] = snap_a.steam_id
-                data["snapshot_a_taken_at"] = snap_a.taken_at
-            if snap_b is not None:
-                data["player_b"] = snap_b.steam_id
-                data["snapshot_b_taken_at"] = snap_b.taken_at
-
-            # 新フォーマット: プレイヤーごとに最後に選択したスナップショットを保持する
+            # 従来のトップレベルとプレイヤー別の両方に、同じ選択情報を保存する。
             per_player = data.get("per_player")
             if not isinstance(per_player, dict):
                 per_player = {}
                 data["per_player"] = per_player
-
-            if snap_a is not None and snap_a.steam_id:
-                entry = per_player.get(snap_a.steam_id)
+            for side, snap, combo in (("a", snap_a, self.combo_a), ("b", snap_b, self.combo_b)):
+                if snap is None:
+                    continue
+                data[f"player_{side}"] = snap.steam_id
+                selection = {
+                    f"snapshot_{side}_taken_at": snap.taken_at,
+                    f"snapshot_{side}_mode": combo.currentData(snapshot_choices.ROW_ROLE).mode,
+                    f"snapshot_{side}_file": self._snapshot_files.get(id(snap)),
+                }
+                data.update(selection)
+                entry = per_player.get(snap.steam_id)
                 if not isinstance(entry, dict):
                     entry = {}
-                entry["snapshot_a_taken_at"] = snap_a.taken_at
-                per_player[snap_a.steam_id] = entry
-
-            if snap_b is not None and snap_b.steam_id:
-                entry = per_player.get(snap_b.steam_id)
-                if not isinstance(entry, dict):
-                    entry = {}
-                entry["snapshot_b_taken_at"] = snap_b.taken_at
-                per_player[snap_b.steam_id] = entry
+                entry.update(selection)
+                per_player[snap.steam_id] = entry
 
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1459,42 +1450,8 @@ class SnapshotCompareDialog(QDialog):
     def _reload_player_snapshots_for(self, player_combo: QComboBox, snap_combo: QComboBox) -> None:
         """指定プレイヤーのスナップショット一覧を指定プルダウンに反映する。"""
 
-        snap_combo.clear()
-
-        data = player_combo.currentData()
-        sid = data if isinstance(data, str) else None
-        if not sid:
-            return
-
-        snaps = self._snapshots_by_player.get(sid) or []
-        if not snaps:
-            return
-
-        # taken_at は UTC(Z) で保存しているので、ローカル時刻に変換して表示する
-        def _format_label(snap: Snapshot) -> str:
-            """スナップショットの表示ラベル（日時のみ）を生成する。"""
-
-            taken_text = snap.taken_at
-            try:
-                t_str = snap.taken_at
-                if t_str.endswith("Z"):
-                    t_str = t_str[:-1]
-                    dt_utc = datetime.fromisoformat(t_str).replace(tzinfo=timezone.utc)
-                else:
-                    dt_utc = datetime.fromisoformat(t_str).replace(tzinfo=timezone.utc)
-                dt_local = dt_utc.astimezone()
-                taken_text = dt_local.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                taken_text = snap.taken_at
-            return taken_text
-
-        for snap in snaps:
-            label = _format_label(snap)
-            snap_combo.addItem(label)
-
-        # デフォルトでは最新のスナップショットを選択
-        if snap_combo.count() > 0:
-            snap_combo.setCurrentIndex(0)
+        snaps = self._snapshots_by_player.get(player_combo.currentData(), [])
+        snapshot_choices.populate(snap_combo, snaps)
 
     def _on_player_a_changed(self, index: int) -> None:  # noqa: ARG002
         self._reload_player_snapshots_for(self.combo_player_a, self.combo_a)
@@ -2067,10 +2024,8 @@ class SnapshotCompareDialog(QDialog):
         if not sid:
             return None
         snaps = self._snapshots_by_player.get(sid) or []
-        idx = combo.currentIndex()
-        if idx < 0 or idx >= len(snaps):
-            return None
-        return snaps[idx]
+        row = combo.currentData(snapshot_choices.ROW_ROLE)
+        return snaps[row.index] if row and row.index < len(snaps) else None
 
     def _set_row(self, table: QTableWidget, row: int, label: str, a, b) -> None:  # type: ignore[name-defined]
         """指定テーブルの1行分の値と差分を設定する。
@@ -2174,6 +2129,12 @@ class SnapshotCompareDialog(QDialog):
 
         table.setItem(row, 4, diff_item)
 
+    def _on_pp_mode_changed(self) -> None:
+        self._pp_mode = ss_realm.load_mode()
+        for player, combo in ((self.combo_player_a, self.combo_a), (self.combo_player_b, self.combo_b)):
+            snapshot_choices.populate(combo, self._snapshots_by_player.get(player.currentData(), []), preserve=True)
+        self._update_view2()
+
     def _update_view2(self) -> None:
         """スナップショット比較テーブルを更新する（新実装）。"""
 
@@ -2194,6 +2155,17 @@ class SnapshotCompareDialog(QDialog):
                 self.acc_cmp_table.setItem(_r, _c, QTableWidgetItem(""))
 
         if snap_a is None or snap_b is None:
+            set_window_title(self, *COMPARE_TITLE)
+            self._ss_star_title_label.setText("ScoreSaber")
+            self._bl_star_title_label.setText("BeatLeader")
+            self._metric_title_label.clear()
+            for label in (self._acc_metric_title_label, self._acc_cmp_title_label):
+                label.setText("AccSaber")
+                set_tooltip(label, "", "")
+            for col in (0, 10):
+                header = self.ss_star_table.horizontalHeaderItem(col)
+                if header:
+                    header.setToolTip("ScoreSaber")
             return
 
         # A / B 列ヘッダにスナップショット日付+時刻を含める（例: A (2026/01/11 13:45)）
@@ -2251,6 +2223,14 @@ class SnapshotCompareDialog(QDialog):
             _ss_service_text = f'<a href="{_ss_url}" style="{_link_style}">ScoreSaber</a>'
         else:
             _ss_service_text = "ScoreSaber"
+        row_a = self.combo_a.currentData(snapshot_choices.ROW_ROLE)
+        row_b = self.combo_b.currentData(snapshot_choices.ROW_ROLE)
+        mode_a, mode_b = row_a.mode or self._pp_mode, row_b.mode or self._pp_mode
+        a_label, b_label = row_a.label(snap_a), row_b.label(snap_b)
+        modes = a_label if a_label == b_label else f"A: {a_label} → B: {b_label}"
+        _ss_mode_name = f"ScoreSaber {modes}"
+        set_window_title(self, *(f"{title} - {_ss_mode_name}" for title in COMPARE_TITLE))
+        _ss_service_text += f" {modes}"
         self._ss_star_title_label.setText(f"{_ss_service_text} ／ {_star_title}")
         _bl_url = f"https://beatleader.com/u/{_bl_id_a}" if _bl_id_a else ""
         if _bl_url:
@@ -2310,11 +2290,11 @@ class SnapshotCompareDialog(QDialog):
         # ★列ヘッダにサービスアイコンを設定
         ss_head_0 = self.ss_star_table.horizontalHeaderItem(0) or QTableWidgetItem("★")
         ss_head_0.setIcon(self._icon_scoresaber)
-        ss_head_0.setToolTip("ScoreSaber")
+        ss_head_0.setToolTip(_ss_mode_name)
         self.ss_star_table.setHorizontalHeaderItem(0, ss_head_0)
         ss_head_10 = self.ss_star_table.horizontalHeaderItem(10) or QTableWidgetItem("★")
         ss_head_10.setIcon(self._icon_scoresaber)
-        ss_head_10.setToolTip("ScoreSaber")
+        ss_head_10.setToolTip(_ss_mode_name)
         self.ss_star_table.setHorizontalHeaderItem(10, ss_head_10)
 
         bl_head_0 = self.bl_star_table.horizontalHeaderItem(0) or QTableWidgetItem("★")
@@ -2410,9 +2390,29 @@ class SnapshotCompareDialog(QDialog):
 
         row_main = 0
 
+        # ScoreSaber の値は PPv2.9 / PPv3 の選択に従う（総プレイ数は両方式で共通）
+        ss_stats_a = ss_realm.snapshot_value(snap_a, "star_stats", mode_a)
+        ss_stats_b = ss_realm.snapshot_value(snap_b, "star_stats", mode_b)
+        ss_acc_a = ss_realm.snapshot_value(snap_a, "average_ranked_acc", mode_a)
+        ss_acc_b = ss_realm.snapshot_value(snap_b, "average_ranked_acc", mode_b)
+        ss_plays_a = ss_realm.snapshot_value(snap_a, "ranked_play_count", mode_a)
+        ss_plays_b = ss_realm.snapshot_value(snap_b, "ranked_play_count", mode_b)
+
+        def _mark_missing(table, row, cols):
+            """PPv3 の値が無いセルを「—」にする（0 や PPv2.9 の値は表示しない）。"""
+            if self._pp_mode != ss_realm.PPV3:
+                return
+            for col in cols:
+                item = table.item(row, col)
+                if item is None:
+                    item = QTableWidgetItem("")
+                    table.setItem(row, col, item)
+                if item.text() in ("", "-"):
+                    item.setText("—")
+
         # SS / BL Ranked Play Count の母数（star_stats の map_count 合計）
-        _ss_ranked_total_a = sum(s.map_count for s in (snap_a.star_stats or []))
-        _ss_ranked_total_b = sum(s.map_count for s in (snap_b.star_stats or []))
+        _ss_ranked_total_a = sum(s.map_count for s in ss_stats_a)
+        _ss_ranked_total_b = sum(s.map_count for s in ss_stats_b)
         _bl_ranked_total_a = sum(getattr(s, "map_count", 0) for s in (snap_a.beatleader_star_stats or []))
         _bl_ranked_total_b = sum(getattr(s, "map_count", 0) for s in (snap_b.beatleader_star_stats or []))
 
@@ -2435,27 +2435,30 @@ class SnapshotCompareDialog(QDialog):
 
         # ScoreSaber
         _ss_grp_start = row_main
-        self._set_row(self.table, row_main, "[SS] PP", snap_a.scoresaber_pp, snap_b.scoresaber_pp)
+        self._set_row(self.table, row_main, "[SS] PP", ss_realm.snapshot_value(snap_a, "pp", mode_a), ss_realm.snapshot_value(snap_b, "pp", mode_b))
+        _mark_missing(self.table, row_main, (2, 3, 4))
         row_main += 1
 
         row_main = _set_combined_rank_row(
             row_main,
             "[SS] Rank",
-            snap_a.scoresaber_rank_global,
+            ss_realm.snapshot_value(snap_a, "rank_global", mode_a),
             snap_a.scoresaber_country,
-            snap_a.scoresaber_rank_country,
-            snap_b.scoresaber_rank_global,
+            ss_realm.snapshot_value(snap_a, "rank_country", mode_a),
+            ss_realm.snapshot_value(snap_b, "rank_global", mode_b),
             snap_b.scoresaber_country,
-            snap_b.scoresaber_rank_country,
+            ss_realm.snapshot_value(snap_b, "rank_country", mode_b),
         )
+        _mark_missing(self.table, row_main - 1, (2, 3, 4))
 
         self._set_row(
             self.table,
             row_main,
             "[SS] Avg Ranked Acc",
-            (trunc(snap_a.scoresaber_average_ranked_acc, 2), f"{fmt(snap_a.scoresaber_average_ranked_acc, 2)}%") if snap_a.scoresaber_average_ranked_acc is not None else None,
-            (trunc(snap_b.scoresaber_average_ranked_acc, 2), f"{fmt(snap_b.scoresaber_average_ranked_acc, 2)}%") if snap_b.scoresaber_average_ranked_acc is not None else None,
+            (trunc(ss_acc_a, 2), f"{fmt(ss_acc_a, 2)}%") if ss_acc_a is not None else None,
+            (trunc(ss_acc_b, 2), f"{fmt(ss_acc_b, 2)}%") if ss_acc_b is not None else None,
         )
+        _mark_missing(self.table, row_main, (2, 3, 4))
         row_main += 1
 
         self._set_row(
@@ -2471,17 +2474,18 @@ class SnapshotCompareDialog(QDialog):
             self.table,
             row_main,
             "[SS] Ranked Play Count",
-            _ranked_play_val(snap_a.scoresaber_ranked_play_count, _ss_ranked_total_a),
-            _ranked_play_val(snap_b.scoresaber_ranked_play_count, _ss_ranked_total_b),
+            _ranked_play_val(ss_plays_a, _ss_ranked_total_a),
+            _ranked_play_val(ss_plays_b, _ss_ranked_total_b),
         )
-        _set_ratio_bars(row_main, (snap_a.scoresaber_ranked_play_count, snap_b.scoresaber_ranked_play_count),
+        _mark_missing(self.table, row_main, (2, 3, 4))
+        _set_ratio_bars(row_main, (ss_plays_a, ss_plays_b),
                         (_ss_ranked_total_a, _ss_ranked_total_b))
         row_main += 1
         # ScoreSaber グループ: 先頭行に SS アイコンをスパン
         _grp_ss = QTableWidgetItem("")
         _grp_ss.setBackground(label_cell_color())
         _grp_ss.setIcon(self._icon_scoresaber)
-        _grp_ss.setToolTip("ScoreSaber")
+        _grp_ss.setToolTip(_ss_mode_name)
         self.table.setItem(_ss_grp_start, 0, _grp_ss)
         self.table.setSpan(_ss_grp_start, 0, row_main - _ss_grp_start, 1)
 
@@ -3012,8 +3016,6 @@ class SnapshotCompareDialog(QDialog):
 
         # ----- 右側テーブル: ScoreSaber / BeatLeader の総クリア＋★別 -----
         # スナップショットに保存されている★別統計を利用する
-        ss_stats_a = snap_a.star_stats or []
-        ss_stats_b = snap_b.star_stats or []
         bl_stats_a = snap_a.beatleader_star_stats or []
         bl_stats_b = snap_b.beatleader_star_stats or []
 
@@ -3387,7 +3389,9 @@ class SnapshotCompareDialog(QDialog):
         # ScoreSaber 側テーブル
         stars_ss = sorted({s.star for s in ss_stats_a} | {s.star for s in ss_stats_b})
         # ScoreSaber は現在★15が存在しないので、★0〜14 までに限定
-        stars_ss = [star for star in stars_ss if star <= 14]
+        # （PPv3 は★の付け方が異なるので限定しない）
+        if mode_a == mode_b == ss_realm.PPV2:
+            stars_ss = [star for star in stars_ss if star <= 14]
 
         row_ss = 0
         for star in stars_ss:
@@ -3406,8 +3410,8 @@ class SnapshotCompareDialog(QDialog):
 
         # Total は一番下に表示
         if ss_clear_total_a is not None or ss_clear_total_b is not None:
-            ss_avg_total_a = _avg_acc_total_value_and_text(snap_a.scoresaber_average_ranked_acc)
-            ss_avg_total_b = _avg_acc_total_value_and_text(snap_b.scoresaber_average_ranked_acc)
+            ss_avg_total_a = _avg_acc_total_value_and_text(ss_acc_a)
+            ss_avg_total_b = _avg_acc_total_value_and_text(ss_acc_b)
             ss_fc_total_a = _fc_total_value_and_text(ss_stats_a)
             ss_fc_total_b = _fc_total_value_and_text(ss_stats_b)
             ss_pp_total_a = _pp_total_value_and_text(ss_stats_a)
@@ -3415,6 +3419,10 @@ class SnapshotCompareDialog(QDialog):
             ss_sp_total_a = _pp_solo_total_value_and_text(ss_stats_a)
             ss_sp_total_b = _pp_solo_total_value_and_text(ss_stats_b)
             _set_star_row(self.ss_star_table, row_ss, "Total", ss_clear_total_a, ss_clear_total_b, ss_avg_total_a, ss_avg_total_b, fc_a=ss_fc_total_a, fc_b=ss_fc_total_b, pp_a=ss_pp_total_a, pp_b=ss_pp_total_b, pp_solo_a=ss_sp_total_a, pp_solo_b=ss_sp_total_b)
+        elif self._pp_mode == ss_realm.PPV3:
+            _set_star_row(self.ss_star_table, 0, "Total", None, None, None, None)
+        for _row in range(self.ss_star_table.rowCount()):
+            _mark_missing(self.ss_star_table, _row, [c for c in range(1, 17) if c != 10])
 
         # BeatLeader 側テーブル
         stars_bl = sorted({s.star for s in bl_stats_a} | {s.star for s in bl_stats_b})

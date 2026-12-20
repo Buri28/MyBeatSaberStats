@@ -196,6 +196,19 @@ class Snapshot:
     accsaber_fetch_errors: list[str] = field(default_factory=list)
     steam_playtime_minutes: int | None = None
 
+    # ScoreSaber PPv3（realm 2）。上の scoresaber_* と star_stats は PPv2 の値。
+    # PPv3 対応前のスナップショットや取得に失敗した項目は None・空のまま（画面では「—」。PPv2 の値で代用しない）。
+    # 総プレイ数（ランク外を含む全譜面）は両方式で同じ値のため、上の scoresaber_total_play_count に共通で保存する。
+    scoresaber_v3_pp: float | None = None
+    scoresaber_v3_rank_global: int | None = None
+    scoresaber_v3_rank_country: int | None = None
+    scoresaber_v3_average_ranked_acc: float | None = None
+    scoresaber_v3_ranked_play_count: int | None = None
+    scoresaber_v3_star_stats: List[StarClearStat] = field(default_factory=list)
+    # ok / partial / failed / skipped / missing_id。None は PPv3 対応前のスナップショット
+    scoresaber_v3_fetch_status: str | None = None
+    scoresaber_v3_fetch_errors: list[str] = field(default_factory=list)
+
     def save(self, path: Path | None = None) -> Path:
         """スナップショットを JSON として保存する。"""
 
@@ -260,23 +273,22 @@ class Snapshot:
 
         data["star_stats"] = converted
 
-        # BeatLeader 側の★統計（このフィールドは新しい形式のみ想定）
-        bl_raw = data.get("beatleader_star_stats") or []
-        bl_converted: list[StarClearStat] = []
-        for s in bl_raw:
-            if not isinstance(s, dict):
-                continue
-            try:
-                s = dict(s)
-                if "ss_count" not in s:
-                    s["ss_count"] = 0
-                if "na_count" not in s:
-                    s["na_count"] = 0
-                bl_converted.append(StarClearStat(**s))
-            except TypeError:
-                continue
-
-        data["beatleader_star_stats"] = bl_converted
+        # BeatLeader・ScoreSaber PPv3 の★統計（これらのフィールドは新しい形式のみ想定）
+        for key in ("beatleader_star_stats", "scoresaber_v3_star_stats"):
+            stats: list[StarClearStat] = []
+            for s in data.get(key) or []:
+                if not isinstance(s, dict):
+                    continue
+                try:
+                    s = dict(s)
+                    if "ss_count" not in s:
+                        s["ss_count"] = 0
+                    if "na_count" not in s:
+                        s["na_count"] = 0
+                    stats.append(StarClearStat(**s))
+                except TypeError:
+                    continue
+            data[key] = stats
 
         minutes = data.get("steam_playtime_minutes")
         if type(minutes) is not int or minutes < 0:

@@ -81,7 +81,7 @@ def _compare_label_texts(dialog):
 def test_main_compare_graph_use_same_terms(app, tmp_path, monkeypatch, language):
     expected = EXPECTED[language]
     previous_theme = theme.current_theme_mode()
-    snap = snapshot(accsaber_reloaded_milestones_completed=145, accsaber_reloaded_milestones_total=267)
+    snap = snapshot(scoresaber_v3_pp=123.0, accsaber_reloaded_milestones_completed=145, accsaber_reloaded_milestones_total=267)
     snap.save(tmp_path / "snapshots" / "one.json")
     _use_saved_language(tmp_path, monkeypatch, language)
 
@@ -102,7 +102,7 @@ def test_main_compare_graph_use_same_terms(app, tmp_path, monkeypatch, language)
             compare = snapshot_view.SnapshotCompareDialog(window, initial_steam_id=snap.steam_id)
             texts = _compare_label_texts(compare)
             assert expected["compare_player_b"] in texts and expected["compare_snapshot_b"] in texts
-            assert compare.windowTitle() == expected["compare_title"]
+            assert compare.windowTitle() == expected["compare_title"] + " - ScoreSaber PPv3"
             # メイン画面と比較画面で「プレイヤー」「スナップショット」の表記が同じ
             assert expected["compare_player_b"].startswith(expected["player_label"][:-1])
             assert expected["compare_snapshot_b"].startswith(expected["snapshot_label"][:-1])

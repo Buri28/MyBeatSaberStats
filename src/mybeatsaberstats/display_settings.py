@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from . import settings_store
-from .tooltips import localize_button_box, set_text, set_tooltip, set_window_title, ui_text
+from .tooltips import SPP_TOOLTIP, localize_button_box, set_text, set_tooltip, set_window_title, ui_text
 
 SETTINGS_KEY = "display_visibility"
 
@@ -264,6 +264,8 @@ class DisplaySettingsDialog(QDialog):
                 chk = QCheckBox(box)
                 # グループ全体が片方の画面だけのときは、見出しにだけ注記を付ける
                 set_text(chk, *(_with_note(label, scope) if group_scope == BOTH else label))
+                if key == "star.spp":
+                    set_tooltip(chk, *SPP_TOOLTIP)
                 chk.setChecked(vis[key])
                 box_layout.addWidget(chk)
                 self._checks[key] = chk

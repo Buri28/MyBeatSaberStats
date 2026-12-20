@@ -417,7 +417,7 @@ def test_compare_rows_accsaber_and_default_layout(app, tmp_path):
             shown = _metric_rows(d)
             assert 'PP' not in shown.values() and len(shown) == len(rows0) - 3
             first = min(shown)
-            assert d.table.item(first, 0).toolTip() == 'ScoreSaber'
+            assert d.table.item(first, 0).toolTip() == 'ScoreSaber PPv2.9'
             assert d.table.rowSpan(first, 0) == d._metric_groups[0][1] - (first - ss_start)
             # 隠した行の分だけ、残りの行で表示領域を分け合う（行が高くなるか同じ）
             # AccSaber の列: 比較グリッドの列と左の表のグループ行
@@ -467,7 +467,7 @@ def test_compare_rows_accsaber_and_default_layout(app, tmp_path):
             ds.save_visibility(_all())
             _wait(300)
             assert _metric_rows(d) == rows0
-            assert d.table.item(ss_start, 0).toolTip() == 'ScoreSaber'
+            assert d.table.item(ss_start, 0).toolTip() == 'ScoreSaber PPv2.9'
             assert d.table.rowSpan(ss_start, 0) == d._metric_groups[0][1]
             assert d.table_acc.rowSpan(ap_start, 0) == ap_count
             assert not any(d.table_acc.isRowHidden(r) for r in range(d.table_acc.rowCount()))

@@ -41,7 +41,22 @@ def _isolate_settings(tmp_path_factory, monkeypatch):
     path = folder / "settings.json"
     data = settings_store._read_json(settings_store._SETTINGS_PATH)
     data.pop(display_settings.SETTINGS_KEY, None)
+    data.pop("ss_pp_mode", None)
+    data.pop("ss_include_ppv2", None)
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(settings_store, "_SETTINGS_PATH", path)
     monkeypatch.setattr(display_settings, "_legacy_compare_path", lambda: folder / "snapshot_compare.json")
     yield path
+
+
+@pytest.fixture(scope="module")
+def release_qt_dialogs():
+    """Python の終了処理に入る前に Qt の遅延削除を済ませる。"""
+    import gc
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+
+    yield
+    if QApplication.instance() is not None:
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        gc.collect()

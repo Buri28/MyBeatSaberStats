@@ -17,9 +17,9 @@ class ScoreSaberPlayer:
     id: str
     name: str
     country: str
-    pp: float
-    global_rank: int
-    country_rank: int
+    pp: float | None
+    global_rank: int | None
+    country_rank: int | None
     # Ranked play count (if available from API)
     ranked_play_count: int | None = None
 

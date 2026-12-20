@@ -92,11 +92,11 @@ from .numfmt import fmt
 from .modifiers import parse_modifiers
 from .snapshot import BASE_DIR, RESOURCES_DIR
 from .accsaber_reloaded import is_pending_difficulty as _is_rl_pending_difficulty
-from . import tinyhonyakurouter_client, mtran, ollama
+from . import ss_realm, tinyhonyakurouter_client, mtran, ollama
 from .playlist import map_memo
 from .playlist.memo_markup import display_html
 from .playlist.memo_editor import MemoEditor
-from .playlist.memo_presets import difficulty_lines, reweight_lines
+from .playlist.memo_presets import ranked_lines, reweight_lines
 from .playlist.reweight_panel import ReweightPanel
 from .playlist import installed_maps
 from .playlist.batch_config import (
@@ -119,7 +119,7 @@ from .settings_store import (
     save_beatsaber_dir as _save_beatsaber_dir_setting,
     save_playlist_export_dir as _save_playlist_export_dir_setting,
 )
-from .ss_reweight_history import chart_history
+from .ss_reweight_history import chart_history, load_charts, lookup_chart, star_chain
 from .theme import detect_system_dark, is_crystal, is_dark, table_stylesheet
 from .http_client import make_session, get_shared_session as _get_shared_session
 
@@ -829,6 +829,9 @@ def export_playlist_configs(
         for config in configs
     )
 
+    # 出力の途中で選択が変わっても、一覧・列・名前の方式がずれないよう最初に決める
+    pp_mode = ss_realm.load_mode()
+    ss_missing = has_ss and pp_mode == ss_realm.PPV3 and ss_realm.ppv3_cache_missing(_CACHE_DIR, steam_id)
     ss_maps: List[MapEntry] = []
     bl_maps: List[MapEntry] = []
     rl_maps: List[MapEntry] = []
@@ -844,7 +847,7 @@ def export_playlist_configs(
 
     if has_ss:
         _emit("Loading SS ranked maps...")
-        ss_maps = load_ss_maps(steam_id)
+        ss_maps = load_ss_maps(steam_id, mode=pp_mode)
         step += 1
     if has_bl:
         _emit("Loading BL ranked maps...")
@@ -871,6 +874,13 @@ def export_playlist_configs(
             # 以前 Open モードから追加できてしまった設定（source="pl"）。中身が無く、
             # 出力すると同じ名前の既存ファイルを空の bplist で上書きするので飛ばす。
             errors.append(f"{config.label}: Open-mode playlists can't be exported from Batch (skipped).")
+            step += 1
+            continue
+        if config.source == "ss" and ss_missing:
+            # 空や全譜面「未プレイ」の PPv3 プレイリストを書き出さない
+            errors.append(f"{config.label}: " + ui_text(
+                "PPv3 data has not been fetched yet. Take a snapshot first (skipped).",
+                "PPv3 のデータが未取得のため、出力しませんでした。先にスナップショットを取得してください。"))
             step += 1
             continue
         try:
@@ -909,10 +919,10 @@ def export_playlist_configs(
             if config.sort_mode.startswith(("ss_", "bl_", "rl_", "acc_")) and not any(
                 base_maps is filled for filled in service_filled
             ):
-                _refresh_snapshot_entries_service_columns(base_maps, steam_id)
+                _refresh_snapshot_entries_service_columns(base_maps, steam_id, pp_mode)
                 service_filled.append(base_maps)
             maps = _apply_config_filter(list(base_maps), config, mapper_played_counts)
-            _write_config_files(maps, config, folder_path, saved_files, errors, resolved_covers)
+            _write_config_files(maps, config, folder_path, saved_files, errors, resolved_covers, pp_mode)
         except Exception as exc:
             errors.append(f"{config.label}: {exc}")
         step += 1
@@ -1564,14 +1574,23 @@ def _file_signature(*paths: Path) -> Tuple[Tuple[str, bool, int, int], ...]:
     return _snapshot_logic()._file_signature(*paths)
 
 
+def _snapshot_data_signature(steam_id: Optional[str]) -> Tuple[Tuple[str, bool, int, int], ...]:
+    """playlist_snapshot 側の snapshot_data_signature を呼ぶ互換ラッパー。"""
+    return _snapshot_logic().snapshot_data_signature(steam_id)
+
+
 def _clone_entries(entries: List[MapEntry]) -> List[MapEntry]:
     """MapEntry 配列の複製処理を委譲呼び出しする。"""
     return _snapshot_logic()._clone_entries(entries)
 
 
-def load_ss_maps(steam_id: Optional[str] = None, filter_stars: bool = True) -> List[MapEntry]:
-    """ScoreSaber ranked maps 一覧を読み込む。"""
-    return _snapshot_logic().load_ss_maps(steam_id, filter_stars)
+def load_ss_maps(
+    steam_id: Optional[str] = None,
+    filter_stars: bool = True,
+    mode: Optional[str] = None,
+) -> List[MapEntry]:
+    """ScoreSaber ranked maps 一覧を読み込む（mode 省略時は PPv2 / PPv3 の選択に従う）。"""
+    return _snapshot_logic().load_ss_maps(steam_id, filter_stars, mode)
 
 
 def load_bl_maps(steam_id: Optional[str] = None) -> List[MapEntry]:
@@ -1629,9 +1648,13 @@ def _load_snapshot_service_entries_from_cache(steam_id: Optional[str]) -> Dict[s
     return _snapshot_logic()._load_snapshot_service_entries_from_cache(steam_id)
 
 
-def _refresh_snapshot_entries_service_columns(entries: List[MapEntry], steam_id: Optional[str]) -> None:
+def _refresh_snapshot_entries_service_columns(
+    entries: List[MapEntry],
+    steam_id: Optional[str],
+    mode: Optional[str] = None,
+) -> None:
     """Snapshot entries のサービス列を cache から補完し直す。"""
-    _snapshot_logic()._refresh_snapshot_entries_service_columns(entries, steam_id)
+    _snapshot_logic()._refresh_snapshot_entries_service_columns(entries, steam_id, mode)
 
 
 def _fetch_bl_leaderboards_by_hash(session: requests.Session, song_hash: str) -> Dict[Tuple[str, str], str]:
@@ -1654,9 +1677,10 @@ def load_bplist_maps(
     service: str,
     steam_id: Optional[str] = None,
     on_progress: Optional[Callable[[int, int, str], None]] = None,
+    ss_mode: Optional[str] = None,
 ) -> List[MapEntry]:
     """.bplist / .json を MapEntry 一覧として読み込む。"""
-    return _maps_logic().load_bplist_maps(bplist_path, service, steam_id, on_progress=on_progress)
+    return _maps_logic().load_bplist_maps(bplist_path, service, steam_id, on_progress=on_progress, ss_mode=ss_mode)
 
 
 def load_beatsaver_maps(
@@ -1854,6 +1878,7 @@ def _sort_dir_from_mode(sort_mode: str) -> str:
         "acc_ap_high", "accsvc_acc_high", "acc_rank_high", "acc_complexity_desc", "acc_cat_desc", "acc_played_desc",
         "rl_ap_high", "rl_acc_high", "rl_rank_high", "rl_complexity_desc", "rl_cat_desc", "rl_played_desc",
         "pp_high", "ap_high", "acc_high", "rank_high", "star_desc", "fc_desc", "duration_desc",
+        "bs_rate_high", "bs_upvotes_high", "bs_downvotes_high",
         "bl_watched_desc", "bl_mapper_played_desc",
         "bl_maps_watched_desc", "bl_maps_played_desc",
         "status_desc", "song_desc", "date_desc", "playtime_desc", "diff_desc", "mode_desc", "cat_desc",
@@ -2295,7 +2320,7 @@ def _load_accsaber_reloaded_maps(
                 player_rank=rl_rank if rl_rank else rank,
                 leaderboard_id=bl_lb_id,
                 source="accsaber_reloaded",
-                memo_chart_known=bool(diff.get("characteristic") and diff.get("difficulty") in _RL_DIFF_TO_BS),
+                memo_chart_known=bool(diff.get("characteristic")),
                 acc_category=acc_cat,
                 acc_rl_ap=ap,
                 acc_complexity=complexity,
@@ -2972,8 +2997,8 @@ _SORT_SYMBOL: Dict[str, str] = {
     "bs_upvotes_low":  "⇧Votes↑",
     "bs_downvotes_high": "⇩Votes↓",
     "bs_downvotes_low":  "⇩Votes↑",
-    "fc_desc":       "FC↑",
-    "fc_asc":        "FC↓",
+    "fc_desc":       "FC↓",
+    "fc_asc":        "FC↑",
     "status_desc":   "Sts↓",
     "status_asc":    "Sts↑",
     "song_desc":     "Song↓",
@@ -3128,11 +3153,14 @@ def _playlist_title(
     cfg: "_BatchConfig",
     star_group: Optional[int] = None,
     category: Optional[str] = None,
+    pp_mode: str = ss_realm.PPV2,
 ) -> str:
-    """プレイリストタイトルを生成する。
+    """プレイリストタイトルを生成する。ScoreSaber の PPv3 のときだけ方式名を付ける。
     形式: {サービス}★{番号} / {サービス} {カテゴリ}  +  {フィルター(あれば)}  +  {ソート記号}
     """
     src = _SRC_LABEL.get(cfg.source, cfg.source.upper())
+    if cfg.source == "ss" and pp_mode == ss_realm.PPV3:
+        src = f"{src} PPv3"
     sort_sym = _SORT_SYMBOL.get(cfg.sort_mode, cfg.sort_mode)
 
     # --- カテゴリ / ★ 部分 ---
@@ -3173,10 +3201,13 @@ def _write_config_files(
     saved: List[str],
     errors: List[str],
     covers: Dict[str, str],
+    pp_mode: str = ss_realm.PPV2,
 ) -> None:
     """_BatchConfig の split_mode に従ってファイルを書き出す。"""
     tag = _config_export_tag(cfg)
     src_pfx = _BATCH_SRC_PREFIX.get(cfg.source, cfg.source.upper())
+    if cfg.source == "ss" and pp_mode == ss_realm.PPV3:
+        src_pfx = f"{src_pfx}_PPv3"
     _legacy = {"All", "single", "split", "cat"}
     fname_base = "" if cfg.filename_base in _legacy else cfg.filename_base
     fbase = "_".join(p for p in [src_pfx, fname_base, tag] if p)
@@ -3189,7 +3220,7 @@ def _write_config_files(
         for si in sorted(groups.keys()):
             fname = f"{fbase}_{si:02d}star.bplist"
             _img = covers.get(f"star:{si}:{_sort_dir}:{cfg.source}", "")
-            bplist = _make_bplist(_playlist_title(cfg, star_group=si), groups[si], _img)
+            bplist = _make_bplist(_playlist_title(cfg, star_group=si, pp_mode=pp_mode), groups[si], _img)
             (folder_path / fname).write_text(
                 json.dumps(bplist, ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -3203,7 +3234,7 @@ def _write_config_files(
         for cat in sorted(cat_groups.keys()):
             fname = f"{fbase}_{cat.capitalize()}.bplist"
             _img = covers.get(f"cat:{cat}:{_sort_dir}:{cfg.source}", "")
-            bplist = _make_bplist(_playlist_title(cfg, category=cat), cat_groups[cat], _img)
+            bplist = _make_bplist(_playlist_title(cfg, category=cat, pp_mode=pp_mode), cat_groups[cat], _img)
             (folder_path / fname).write_text(
                 json.dumps(bplist, ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -3215,11 +3246,11 @@ def _write_config_files(
         for start in _sort_period_group_keys(list(week_groups.keys())):
             if start is None:
                 fname = f"{fbase}_unknown-date.bplist"
-                title = f"{_playlist_title(cfg)} Unknown Date"
+                title = f"{_playlist_title(cfg, pp_mode=pp_mode)} Unknown Date"
             else:
                 end = start + timedelta(days=6)
                 fname = f"{fbase}_{start.strftime('%Y-%m-%d')}_to_{end.strftime('%Y-%m-%d')}.bplist"
-                title = f"{_playlist_title(cfg)} {start.strftime('%Y-%m-%d')} to {end.strftime('%Y-%m-%d')}"
+                title = f"{_playlist_title(cfg, pp_mode=pp_mode)} {start.strftime('%Y-%m-%d')} to {end.strftime('%Y-%m-%d')}"
             bplist = _make_bplist(title, week_groups[start], _img)
             (folder_path / fname).write_text(
                 json.dumps(bplist, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -3232,11 +3263,11 @@ def _write_config_files(
         for start in _sort_period_group_keys(list(month_groups.keys())):
             if start is None:
                 fname = f"{fbase}_unknown-date.bplist"
-                title = f"{_playlist_title(cfg)} Unknown Date"
+                title = f"{_playlist_title(cfg, pp_mode=pp_mode)} Unknown Date"
             else:
                 end = _split_end_of_month(start)
                 fname = f"{fbase}_{start.strftime('%Y-%m')}.bplist"
-                title = f"{_playlist_title(cfg)} {start.strftime('%Y-%m-%d')} to {end.strftime('%Y-%m-%d')}"
+                title = f"{_playlist_title(cfg, pp_mode=pp_mode)} {start.strftime('%Y-%m-%d')} to {end.strftime('%Y-%m-%d')}"
             bplist = _make_bplist(title, month_groups[start], _img)
             (folder_path / fname).write_text(
                 json.dumps(bplist, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -3251,7 +3282,7 @@ def _write_config_files(
             _img = covers.get(f"acc_single:{cfg.source}:{_rl_ct}:{_sort_dir}", "")
         else:
             _img = covers.get(f"default:{_sort_dir}:{cfg.source}", "")
-        bplist = _make_bplist(_playlist_title(cfg), maps, _img)
+        bplist = _make_bplist(_playlist_title(cfg, pp_mode=pp_mode), maps, _img)
         (folder_path / fname).write_text(
             json.dumps(bplist, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -3371,7 +3402,7 @@ class _PreviewSelectionChanged(Exception):
     """プレビューの取得を待っている間に、別の曲が選ばれた。"""
 
 
-_MEMO_ICON_CACHE: Dict[Tuple[bool, bool], QIcon] = {}
+_MEMO_ICON_CACHE: Dict[Tuple[bool, bool, bool], QIcon] = {}
 _UPDATE_DOWNLOAD_ICON: Optional[QIcon] = None
 
 
@@ -3406,9 +3437,9 @@ def _update_download_icon() -> QIcon:
     return _UPDATE_DOWNLOAD_ICON
 
 
-def _memo_icon(has_memo: bool, dark: bool) -> QIcon:
+def _memo_icon(has_memo: bool, dark: bool, reweighted: bool = False) -> QIcon:
     """鉛筆アイコンを描く。メモがあれば色付き、無ければ薄い輪郭だけにする。"""
-    key = (has_memo, dark)
+    key = (has_memo, dark, reweighted)
     icon = _MEMO_ICON_CACHE.get(key)
     if icon is not None:
         return icon
@@ -3437,6 +3468,16 @@ def _memo_icon(has_memo: bool, dark: bool) -> QIcon:
     painter.setBrush(lead)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.drawPolygon(QPolygonF([QPointF(-43, 0), QPointF(-33, -6), QPointF(-33, 6)]))
+    if reweighted:
+        # 鉛筆の右下の余白に描画し、列幅・ボタン幅は維持する。
+        painter.resetTransform()
+        painter.setPen(QPen(QColor("#593700"), 4, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(QColor("#FFDA38" if dark else "#FFB400"))
+        painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in (
+            (71, 47), (78, 62), (93, 64), (82, 76), (85, 92),
+            (71, 84), (56, 92), (59, 76), (48, 64), (64, 62),
+        )]))
     painter.end()
     icon = QIcon(pixmap)
     _MEMO_ICON_CACHE[key] = icon
@@ -3487,7 +3528,7 @@ class _MemoButton(QPushButton):
     def __init__(self, entry: MapEntry) -> None:
         super().__init__("")
         self.entry = entry
-        self.view: Optional[Tuple[bool, bool, Tuple[str, str], bool, bool]] = None
+        self.view: Optional[Tuple[bool, bool, Tuple[str, str], bool, bool, bool, str]] = None
 
 
 class _MemoEditDialog(QDialog):
@@ -4185,6 +4226,11 @@ class PlaylistWindow(QMainWindow):
         self._snapshot_loaded_source_key = ""
         self._maps_loaded_source_key = ""
         self._snapshot_loaded_steam_id = None
+        # 一覧を読み込んだ時点のデータファイルの署名。保存した表示から復元した一覧は、いつのデータか不明なので None
+        self._snapshot_loaded_signature: Optional[tuple] = None
+        self._pending_load_signature: Optional[tuple] = None
+        # 一覧に出ている ScoreSaber の値の方式（PPv2 / PPv3）。選択を変えても、値を差し替えるまでは前の方式のまま
+        self._snapshot_pp_mode = ss_realm.load_mode()
         self._maps_loaded_steam_id = None
         self._pending_load_source_key = ""
         self._pending_load_maps_tab = False
@@ -4205,6 +4251,9 @@ class PlaylistWindow(QMainWindow):
         self._snapshot_refresh_signals = _SnapshotRefreshSignals()
         self._snapshot_refresh_signals.done.connect(self._on_snapshot_service_refresh_done)
         self._snapshot_restore_generation = 0
+        # 裏で更新中の方式（更新していなければ None）
+        self._snapshot_refresh_mode: Optional[str] = None
+        ss_realm.add_listener(self._on_pp_mode_changed)
         self._preview_signals = _PreviewSignals()
         self._preview_signals.loaded.connect(self._on_preview_loaded)
         self._preview_signals.error.connect(self._on_preview_error)
@@ -4261,6 +4310,7 @@ class PlaylistWindow(QMainWindow):
         # MapMemo のメモ（索引はフォルダを1回列挙して作り、本文は見えている行だけ読む）
         self._memo_dir: Optional[Path] = None
         self._memo_index: Dict[str, List[map_memo.MemoFile]] = {}
+        self._reweight_charts = load_charts(_CACHE_DIR)
         self._memo_index_error = ""
         self._memo_states: Dict[str, Tuple[List[map_memo.MemoFile], map_memo.MemoState]] = {}
         self._memo_search_texts: Dict[str, Tuple[List[map_memo.MemoFile], Tuple[str, ...]]] = {}
@@ -5153,6 +5203,24 @@ class PlaylistWindow(QMainWindow):
             self._snapshot_all_entries = self._all_entries
             self._snapshot_filtered = self._filtered
 
+    def _update_count_label(self) -> None:
+        """一覧の件数を表示する。PPv3 が未取得の ScoreSaber の一覧では、その旨を添える。"""
+        count = len(self._filtered)
+        english, japanese = f"{count:,} maps", f"{count:,} マップ"
+        tip_en = tip_ja = ""
+        if (
+            self._rb_ss.isChecked()
+            and self._snapshot_loaded_source_key == "ss"
+            and self._snapshot_pp_mode == ss_realm.PPV3
+            and ss_realm.ppv3_cache_missing(_CACHE_DIR, self._steam_id)
+        ):
+            english += " (PPv3 not fetched)"
+            japanese += "（PPv3 は未取得）"
+            tip_en = "Take a snapshot to fetch the ScoreSaber PPv3 data."
+            tip_ja = "スナップショットを取得すると、ScoreSaber PPv3 のデータを取得します。"
+        set_text(self._count_label, english, japanese)
+        set_tooltip(self._count_label, tip_en, tip_ja)
+
     def _activate_table_for_tab(self, index: Optional[int] = None) -> None:
         """指定タブに対応するテーブルと状態バッファをアクティブ化する。"""
         if self._is_maps_tab(index):
@@ -5171,7 +5239,7 @@ class PlaylistWindow(QMainWindow):
             self._refresh_table(self._filtered)
         # 隠れている間に作り直された表は、見えている行のセルウィジェットがまだ無い
         self._schedule_hydrate(self._table)
-        set_text(self._count_label, f"{len(self._filtered):,} maps", f"{len(self._filtered):,} マップ")
+        self._update_count_label()
         self._update_sort_label()
         self._update_selection_status()
         self._update_beatsaver_cache_status()
@@ -5563,6 +5631,7 @@ class PlaylistWindow(QMainWindow):
                 self._snapshot_last_load_text,
             )
             if snapshot_state is not None:
+                snapshot_state["pp_mode"] = self._snapshot_pp_mode
                 payload["snapshot_state"] = snapshot_state
             else:
                 payload.pop("snapshot_state", None)
@@ -6439,6 +6508,9 @@ class PlaylistWindow(QMainWindow):
                 continue
         if not restored_entries:
             return
+        # 方式の記録が無い保存状態は、PPv3 に対応する前のもの（PPv2）
+        self._snapshot_pp_mode = ss_realm.normalize_mode(state.get("pp_mode") or ss_realm.PPV2)
+        self._update_score_headers()
 
         # 保存済みエントリは既に全サービス列の値を持っている（to_dict=asdict）。
         # ここで巨大なスコアキャッシュ（数十MB）を同期パースして再計算すると
@@ -6447,6 +6519,7 @@ class PlaylistWindow(QMainWindow):
         self._snapshot_all_entries = _enrich_entries_with_beatsaver_cache(restored_entries)
         self._snapshot_filtered = list(self._snapshot_all_entries)
         self._snapshot_loaded_source_key = self._snapshot_source_key
+        self._snapshot_loaded_signature = None
         self._snapshot_loaded_steam_id = self._steam_id
         if not self._is_maps_tab():
             self._activate_table_for_tab(self._source_tab_snapshot_idx)
@@ -6454,25 +6527,48 @@ class PlaylistWindow(QMainWindow):
             self._apply_filter()
         self._start_snapshot_service_refresh()
 
-    def _start_snapshot_service_refresh(self) -> None:
-        """復元済み Snapshot のサービス列を、UI をブロックせずに最新化する。"""
-        entries = self._snapshot_all_entries
-        if not entries:
+    def _on_pp_mode_changed(self) -> None:
+        """PPv2 / PPv3 の選択が変わったとき、読み込み済みの一覧の ScoreSaber の値を差し替える。"""
+        mode = ss_realm.load_mode()
+        if mode == self._snapshot_pp_mode and self._snapshot_refresh_mode in (None, mode):
             return
+        if self._snapshot_all_entries or self._snapshot_loaded_source_key == "ss":
+            self._start_snapshot_service_refresh()
+        else:
+            self._snapshot_pp_mode = mode
+            self._update_score_headers()
+            self._update_count_label()
+
+    def _start_snapshot_service_refresh(self) -> None:
+        """Snapshot のサービス列を、選択中の方式で UI をブロックせずに最新化する。"""
+        entries = self._snapshot_all_entries
+        source_key = self._snapshot_loaded_source_key
+        if not entries and source_key != "ss":
+            return
+        mode = ss_realm.load_mode()
+        mode_changed = mode != self._snapshot_pp_mode
+        self._snapshot_refresh_mode = mode
         self._snapshot_restore_generation += 1
         generation = self._snapshot_restore_generation
         steam_id = self._steam_id
         # スレッド側でのミューテーションが表示中のオブジェクトに干渉しないよう複製で処理する。
         entries_copy = [copy.copy(entry) for entry in entries]
 
+        open_ss = source_key == "open" and self._svc_combo.currentData() == "scoresaber"
+
         def _task() -> None:
+            refreshed = entries_copy
             try:
-                _refresh_snapshot_entries_service_columns(entries_copy, steam_id)
+                if source_key == "ss" and (mode_changed or mode == ss_realm.PPV3):
+                    refreshed = load_ss_maps(steam_id, mode=mode)
+                elif mode_changed and (open_ss or any(entry.source == "scoresaber" for entry in entries_copy)):
+                    refreshed = _snapshot_logic().rebuild_ss_entries(entries_copy, steam_id, mode)
+                _refresh_snapshot_entries_service_columns(refreshed, steam_id, mode)
             except Exception:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
                 return
-            self._snapshot_refresh_signals.done.emit(generation, entries_copy)
+            self._snapshot_refresh_signals.done.emit(generation, refreshed)
 
         threading.Thread(target=_task, daemon=True).start()
 
@@ -6481,9 +6577,13 @@ class PlaylistWindow(QMainWindow):
         # 復元後にユーザーが別ソースを Load 済みなら世代が進んでおり、反映しない。
         if generation != self._snapshot_restore_generation:
             return
+        mode = self._snapshot_refresh_mode or self._snapshot_pp_mode
+        self._snapshot_refresh_mode = None
         if self._snapshot_loaded_steam_id != self._steam_id:
             return
         try:
+            self._snapshot_pp_mode = mode
+            self._update_score_headers()
             self._snapshot_all_entries = entries
             self._snapshot_filtered = list(entries)
             if not self._is_maps_tab():
@@ -6664,8 +6764,12 @@ class PlaylistWindow(QMainWindow):
         source_key = str(source or "").strip().lower()
         return (
             source_key == self._snapshot_loaded_source_key
+            and (source_key != "ss" or self._snapshot_pp_mode == ss_realm.load_mode())
             and bool(self._snapshot_all_entries)
             and self._snapshot_loaded_steam_id == self._steam_id
+            # スナップショットの取得などでデータが更新されていたら読み込み直す
+            and self._snapshot_loaded_signature is not None
+            and self._snapshot_loaded_signature == _snapshot_data_signature(self._steam_id)
         )
 
     def apply_filter_preset(
@@ -6687,6 +6791,10 @@ class PlaylistWindow(QMainWindow):
         sort_mode: "status_desc" | "pp_high" | "ap_high" など
         """
         source_key = str(source or "").strip().lower()
+
+        # 検索中のまま Snapshot 側へ切り替えると、検索の結果が Snapshot の一覧に入り、タブも無効のまま残るため中止する
+        if self._inline_progress_active:
+            self._cancel_inline_load()
 
         # ソースラジオボタンを切り替え（シグナルで _on_source_changed が呼ばれる）
         _rb_map = {"ss": self._rb_ss, "bl": self._rb_bl, "acc": self._rb_acc_rl, "acc_rl": self._rb_acc_rl}
@@ -6746,6 +6854,7 @@ class PlaylistWindow(QMainWindow):
             return
 
         # データをロード
+        self._mark_load_time()
         self._load_data(reset_filters=False)
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -6968,6 +7077,8 @@ class PlaylistWindow(QMainWindow):
 
         self._set_table_header_item(_COL_SOURCE_DATE, date_label)
 
+        ss_label = ss_realm.LABELS[self._snapshot_pp_mode]
+        self._rb_ss.setText(f"{SOURCE_SS} ({ss_label})")
         ss_icon = RESOURCES_DIR / "scoresaber_logo.svg"
         bl_icon = RESOURCES_DIR / "beatleader_logo.webp"
         acc_icon = RESOURCES_DIR / "asssaber_logo.webp"
@@ -6975,7 +7086,10 @@ class PlaylistWindow(QMainWindow):
         for col, text in [
             (_COL_SS_PLAYED, "Played"), (_COL_SS_RANK, "Rank"), (_COL_SS_STARS, "★"), (_COL_SS_ACC, "Acc %"), (_COL_SS_PP, "PP"),
         ]:
-            self._set_table_header_item(col, text, ss_icon)
+            self._set_table_header_item(col, text, ss_icon, tooltip=(
+                f"{text} (ScoreSaber {ss_label})",
+                f"{_HEADER_TOOLTIP_JA.get(text, text)}（ScoreSaber {ss_label}）",
+            ))
         for col, text in [
             (_COL_BL_PLAYED, "Played"), (_COL_BL_RANK, "Rank"), (_COL_BL_STARS, "★"), (_COL_BL_ACC, "Acc %"), (_COL_BL_PP, "PP"),
             (_COL_BL_MAPS_PLAYED, "Played"),
@@ -7087,8 +7201,15 @@ class PlaylistWindow(QMainWindow):
         """現在のフィルタ・ソート・検索状態を反映したファイル名タグを返す。
 
         例: "unplayed_star3-8_pp_high" / "cleared+nf_q_boss_pp_high"
+        ScoreSaber の一覧を PPv3 で読み込んでいるときだけ、先頭に PPv3 を付ける。
         """
         parts: List[str] = []
+        if (
+            not self._is_maps_tab()
+            and self._snapshot_loaded_source_key == "ss"
+            and self._snapshot_pp_mode == ss_realm.PPV3
+        ):
+            parts.append(ss_realm.LABELS[ss_realm.PPV3])
 
         # ステータス
         status_tag = _status_filter_tag(
@@ -7262,8 +7383,8 @@ class PlaylistWindow(QMainWindow):
         self._reset_filters()
         self._apply_filter()
 
-    def _on_load_clicked(self) -> None:
-        """Load / Search ボタン押下時に日時表示を更新して読み込みを開始する。"""
+    def _mark_load_time(self) -> None:
+        """最後に読み込んだ日時（Maps タブでは検索した日時）の表示を現在時刻にする。"""
         if self._is_maps_tab():
             load_text = f"Last Searched: {datetime.now().strftime('%Y/%m/%d %H:%M:%S')}"
             self._maps_last_load_text = load_text
@@ -7271,6 +7392,10 @@ class PlaylistWindow(QMainWindow):
             load_text = f"Last Loaded: {datetime.now().strftime('%Y/%m/%d %H:%M:%S')}"
             self._snapshot_last_load_text = load_text
         self._show_last_load_text(load_text)
+
+    def _on_load_clicked(self) -> None:
+        """Load / Search ボタン押下時に日時表示を更新して読み込みを開始する。"""
+        self._mark_load_time()
         self._load_data()
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -7295,18 +7420,21 @@ class PlaylistWindow(QMainWindow):
         beatsaver_opts = None
 
         steam_id = self._steam_id
+        pp_mode = ss_realm.load_mode()
+        # 読み込み中にファイルが更新された場合に次のリンクで読み込み直すよう、読み始める前の署名を記録する
+        self._pending_load_signature = _snapshot_data_signature(steam_id)
 
         if self._rb_ss.isChecked():
             pending_title = SOURCE_SS
-            worker_fn = lambda sig: self._run_load_ss(sig, steam_id)
+            worker_fn = lambda sig: self._run_load_ss(sig, steam_id, pp_mode)
 
         elif self._rb_bl.isChecked():
             pending_title = SOURCE_BL
-            worker_fn = lambda sig: self._run_load_bl(sig, steam_id)
+            worker_fn = lambda sig: self._run_load_bl(sig, steam_id, pp_mode)
 
         elif self._rb_acc_rl.isChecked():
             pending_title = SOURCE_ACC_RL
-            worker_fn = lambda sig: self._run_load_acc_rl(sig, steam_id, "all")
+            worker_fn = lambda sig: self._run_load_acc_rl(sig, steam_id, "all", pp_mode)
 
         elif self._rb_bs.isChecked():
             pending_title = SOURCE_BS
@@ -7342,9 +7470,9 @@ class PlaylistWindow(QMainWindow):
             pending_open_service = str(self._svc_combo.currentData() or "none")
             pending_title = f"Open: {pending_open_path.name}"
             if pending_open_service == "accsaber_rl":
-                worker_fn = lambda sig, bp=pending_open_path: self._run_load_open_rl(sig, bp, steam_id)
+                worker_fn = lambda sig, bp=pending_open_path: self._run_load_open_rl(sig, bp, steam_id, pp_mode)
             else:
-                worker_fn = lambda sig, bp=pending_open_path, sv=pending_open_service: self._run_load_open(sig, bp, sv, steam_id)
+                worker_fn = lambda sig, bp=pending_open_path, sv=pending_open_service: self._run_load_open(sig, bp, sv, steam_id, pp_mode)
 
         if worker_fn is None:
             self._btn_load.setEnabled(True)
@@ -7359,6 +7487,12 @@ class PlaylistWindow(QMainWindow):
         self._filtered = []
         self._table.setRowCount(0)
         self._sync_active_table_state()
+        if not self._pending_load_maps_tab:
+            # 裏で更新中の前の一覧が、これから読み込む一覧を上書きしないようにする
+            self._snapshot_restore_generation += 1
+            self._snapshot_refresh_mode = None
+            self._snapshot_pp_mode = pp_mode
+            self._update_score_headers()
         self._update_load_progress_dialog(2, prep_steps, ui_text("Preparing load... 50%", "読み込みの準備中... 50%"))
         self._clear_preview()
         self._update_load_progress_dialog(3, prep_steps, ui_text("Preparing load... 75%", "読み込みの準備中... 75%"))
@@ -7607,34 +7741,34 @@ class PlaylistWindow(QMainWindow):
             return
         QMessageBox.warning(self, "BeatLeader Mapper List", short_message)
 
-    def _run_load_open_rl(self, sigs: _LoadSignals, bplist_path: Path, steam_id: Optional[str]) -> None:
+    def _run_load_open_rl(self, sigs: _LoadSignals, bplist_path: Path, steam_id: Optional[str], pp_mode: str) -> None:
         """open + AccSaber RL の非同期ロードタスク。"""
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
         try:
             entries = load_bplist_maps(bplist_path, "accsaber_rl", steam_id, on_progress=_progress)
             _progress(0, 1, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id)
+            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
             _progress(1, 1, "Refreshing service columns...")
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
 
-    def _run_load_ss(self, sigs: _LoadSignals, steam_id: Optional[str]) -> None:
+    def _run_load_ss(self, sigs: _LoadSignals, steam_id: Optional[str], pp_mode: str) -> None:
         """ScoreSaber キャッシュ読み込みを非同期 worker から実行する。"""
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
         try:
             _progress(0, 2, "Loading ScoreSaber cache...")
-            entries = load_ss_maps(steam_id)
+            entries = load_ss_maps(steam_id, mode=pp_mode)
             _progress(1, 2, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id)
+            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
             _progress(2, 2, "Refreshing service columns...")
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
 
-    def _run_load_bl(self, sigs: _LoadSignals, steam_id: Optional[str]) -> None:
+    def _run_load_bl(self, sigs: _LoadSignals, steam_id: Optional[str], pp_mode: str) -> None:
         """BeatLeader キャッシュ読み込みを非同期 worker から実行する。"""
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
@@ -7642,34 +7776,34 @@ class PlaylistWindow(QMainWindow):
             _progress(0, 2, "Loading BeatLeader cache...")
             entries = load_bl_maps(steam_id)
             _progress(1, 2, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id)
+            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
             _progress(2, 2, "Refreshing service columns...")
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
 
-    def _run_load_open(self, sigs: _LoadSignals, bplist_path: Path, service: str, steam_id: Optional[str]) -> None:
+    def _run_load_open(self, sigs: _LoadSignals, bplist_path: Path, service: str, steam_id: Optional[str], pp_mode: str) -> None:
         """Open モードの .bplist / .json 読み込みを非同期 worker から実行する。"""
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
         try:
             _progress(0, 2, f"Loading {bplist_path.name}...")
-            entries = load_bplist_maps(bplist_path, service, steam_id)
+            entries = load_bplist_maps(bplist_path, service, steam_id, ss_mode=pp_mode)
             _progress(1, 2, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id)
+            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
             _progress(2, 2, "Refreshing service columns...")
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
 
-    def _run_load_acc_rl(self, sigs: _LoadSignals, steam_id: Optional[str], category: str) -> None:
+    def _run_load_acc_rl(self, sigs: _LoadSignals, steam_id: Optional[str], category: str, pp_mode: str) -> None:
         """AccSaber Reloaded 読み込みを非同期 worker から実行する。"""
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
         try:
             entries = load_accsaber_reloaded_maps(steam_id, category, on_progress=_progress)
             _progress(0, 1, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id)
+            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
             _progress(1, 1, "Refreshing service columns...")
             sigs.finished.emit(entries)
         except Exception as exc:
@@ -7678,7 +7812,8 @@ class PlaylistWindow(QMainWindow):
     def _run_load_beatsaver(self, sigs: _LoadSignals, steam_id: Optional[str], opts: Dict[str, object], generation: int = 0) -> None:
         """BeatSaver 検索条件を解釈して Maps 用一覧を非同期読み込みする。"""
         def _progress(done: int, total: int, label: str) -> None:
-            sigs.progress.emit(done, total, label)
+            if generation == self._load_generation:
+                sigs.progress.emit(done, total, label)
 
         def _batch(chunk: List[MapEntry]) -> None:
             sigs.batch.emit(generation, list(chunk))
@@ -7721,9 +7856,12 @@ class PlaylistWindow(QMainWindow):
                 on_batch=_batch,
             )
             entries = _cache_beatsaver_meta_from_entries(entries)
-            sigs.finished.emit(entries)
+            # 中止した後に始まった別の読み込みの結果として扱われないようにする
+            if generation == self._load_generation:
+                sigs.finished.emit(entries)
         except Exception as exc:
-            sigs.error.emit(str(exc))
+            if generation == self._load_generation:
+                sigs.error.emit(str(exc))
 
     def _on_load_batch(self, generation: int, entries: List[MapEntry]) -> None:
         """段階表示: 進行中の BeatSaver 検索のページ結果を順次テーブルへ反映する。"""
@@ -7796,6 +7934,7 @@ class PlaylistWindow(QMainWindow):
         else:
             self._snapshot_loaded_steam_id = self._steam_id
             self._snapshot_loaded_source_key = self._pending_load_source_key
+            self._snapshot_loaded_signature = self._pending_load_signature
             self._invalidate_bl_preview_link_indices()
         self._sync_active_table_state()
         # スコアキャッシュの読み直しを待っている間に Load を押されると、読み込み完了の処理が入れ子で動き、
@@ -7807,7 +7946,7 @@ class PlaylistWindow(QMainWindow):
             self._btn_load.setEnabled(True)
         self._update_load_progress_dialog(1, 3, ui_text("Preparing table...", "一覧を準備中..."))
         if not entries:
-            set_text(self._count_label, "0 maps", "0 マップ")
+            self._update_count_label()
             self._save_window_state()
             self._close_load_progress_dialog()
             if self._rb_bs.isChecked():
@@ -9820,6 +9959,7 @@ class PlaylistWindow(QMainWindow):
                 error = str(exc)
         self._memo_dir = memo_dir
         self._memo_index = index
+        self._reweight_charts = load_charts(_CACHE_DIR)
         self._memo_index_error = error
         # 変わっていない曲の本文だけ、読んだものを使い回す
         self._memo_states = {
@@ -9941,10 +10081,11 @@ class PlaylistWindow(QMainWindow):
     def _make_memo_button(self, entry: MapEntry) -> QWidget:
         """メモを作成・更新する鉛筆ボタンセルを生成する。"""
         button = _MemoButton(entry)
-        icon_edge = max(18, min(self._row_height - 6, 30))
+        # 最小行高でも右下の★の下端がセルの外に出ないようにする。
+        icon_edge = min(self._row_height - 2, max(18, min(self._row_height - 6, 30)))
         button.setIconSize(QSize(icon_edge, icon_edge))
         button.setFixedWidth(34)
-        button.setFixedHeight(max(22, self._row_height))
+        button.setFixedHeight(self._row_height)
         button.setFlat(True)
         button.setAccessibleName("Memo")
         button.setStyleSheet(
@@ -9987,12 +10128,17 @@ class PlaylistWindow(QMainWindow):
             else:
                 has_memo = memo_body = True
                 tooltip = (state.text, state.text)
-        view = (has_memo, enabled, tooltip, memo_body, is_dark())
+        events = lookup_chart(self._reweight_charts, song_hash, button.entry.mode) if song_hash else {}
+        # 挿入済みの行は本文に表示される。新たな変更があれば最新の推移を表示する。
+        history = "\n".join(f"{name} ★{' → ★'.join(star_chain(changes))}"
+                            for name, changes in events.items()
+                            if not memo_body or reweight_lines({name: changes}) not in tooltip[0])
+        view = (has_memo, enabled, tooltip, memo_body, is_dark(), bool(events), history)
         if button.view == view:
             return
         button.view = view
         button.setEnabled(enabled)
-        button.setIcon(_memo_icon(has_memo, is_dark()))
+        button.setIcon(_memo_icon(has_memo, is_dark(), bool(events)))
         english, japanese = tooltip
         # 見出しと状態メッセージはプレーン、メモ本文だけ MapMemo の装飾を解釈する
         if memo_body:
@@ -10002,8 +10148,10 @@ class PlaylistWindow(QMainWindow):
             body = _plain_tooltip
         set_tooltip(
             button,
-            _plain_tooltip("Memo(m)") + body(english),
-            _plain_tooltip("メモ(m)") + body(japanese),
+            _plain_tooltip("Memo(m)") + body(english)
+            + (_plain_tooltip("PPv2.9 reweights\n" + history) if history else ""),
+            _plain_tooltip("メモ(m)") + body(japanese)
+            + (_plain_tooltip("PPv2.9 のリウェイト\n" + history) if history else ""),
         )
 
     def _edit_memo(self, entry: MapEntry, *, show_unavailable: bool = True) -> bool:
@@ -10026,13 +10174,8 @@ class PlaylistWindow(QMainWindow):
             return False
         dialog = _MemoEditDialog(self._memo_dir, info, state, self)
 
-        def memo_difficulties():
-            self._refresh_installed_levels_cache()
-            key = (entry.beatsaver_key or "").strip().lower()
-            return difficulty_lines(entry, (self._all_entries, self._maps_all_entries, self._snapshot_all_entries),
-                                    self._installed_level_all_dirs.get(key, []), _CACHE_DIR)
-
-        dialog._memo.difficulties = memo_difficulties
+        if entry.memo_chart_known and entry.mode:
+            dialog._memo.ratings = lambda pp_mode: ranked_lines(_CACHE_DIR, song_hash, entry.mode, pp_mode)
         dialog._memo.reweights = lambda: reweight_lines(chart_history(_CACHE_DIR, entry.song_hash, entry.mode))
         if not dialog.can_edit_safely():
             dialog.deleteLater()
@@ -10344,7 +10487,7 @@ class PlaylistWindow(QMainWindow):
 
         self._filtered = result
         self._sync_active_table_state()
-        set_text(self._count_label, f"{len(result):,} maps", f"{len(result):,} マップ")
+        self._update_count_label()
         self._refresh_table(result, refresh_memo_index=not memo_keywords)
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -10435,13 +10578,14 @@ class PlaylistWindow(QMainWindow):
         ss_rank_item = _NumItem(str(e.ss_player_rank) if e.ss_player_rank > 0 else "-", e.ss_player_rank if e.ss_player_rank > 0 else 999_999_999)
         ss_rank_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         table.setItem(row, _COL_SS_RANK, ss_rank_item)
-        ss_star_item = _NumItem(f"{fmt(e.ss_stars, 2)}" if e.ss_stars > 0 else "-", e.ss_stars)
+        ss_missing = "—" if self._snapshot_pp_mode == ss_realm.PPV3 else "-"
+        ss_star_item = _NumItem(f"{fmt(e.ss_stars, 2)}" if e.ss_stars > 0 else ss_missing, e.ss_stars)
         ss_star_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         table.setItem(row, _COL_SS_STARS, ss_star_item)
         ss_acc_item = _NumItem(f"{fmt(e.ss_player_acc, 2)}%" if e.ss_player_acc > 0 else "-", e.ss_player_acc)
         ss_acc_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         table.setItem(row, _COL_SS_ACC, ss_acc_item)
-        ss_pp_item = _NumItem(f"{fmt(e.ss_player_pp, 1)}" if e.ss_player_pp > 0 else "-", e.ss_player_pp)
+        ss_pp_item = _NumItem(f"{fmt(e.ss_player_pp, 1)}" if e.ss_player_pp > 0 else ss_missing, e.ss_player_pp)
         ss_pp_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         table.setItem(row, _COL_SS_PP, ss_pp_item)
 

@@ -1,8 +1,9 @@
 """MapMemo quick inserts. Only exact map versions and characteristics share difficulties."""
 import json
+import math
 
 from ..ss_reweight_history import star_chain
-from . import installed_maps
+from ..ss_realm import mode_cache_dir
 
 COLORS = {"Easy": "#35C878", "Normal": "#429AFF", "Hard": "#FF962E",
           "Expert": "#FF525D", "Expert+": "#BC78FF"}
@@ -57,67 +58,33 @@ def mapmemo_emojis(memo_dir):
     return result
 
 
-def _local_names(dirs, digest, mode):
-    for folder in dirs:
-        if installed_maps.compute_level_hash(folder) != digest:
-            continue
-        try:
-            _, data = installed_maps._read_info(folder)
-            charts = [(d.get("characteristic"), d.get("difficulty"))
-                      for d in data.get("difficultyBeatmaps", [])]
-            for group in data.get("_difficultyBeatmapSets", []):
-                charts.extend((group.get("_beatmapCharacteristicName"), d.get("_difficulty"))
-                              for d in group.get("_difficultyBeatmaps", []))
-            modes = {kind for kind, name in charts if kind and name}
-            if not mode and len(modes) == 1:
-                mode = next(iter(modes))
-            names = {str(n).replace("ExpertPlus", "Expert+") for kind, n in charts if kind == mode}
-            return mode, names & COLORS.keys()
-        except (OSError, AttributeError, TypeError, ValueError):
-            continue
-    return mode, set()
-
-
-def _ranked_names(cache, digest, mode):
-    # Read only when the map isn't installed. Playlist loaders can supply default modes
-    # or difficulties for incomplete records, which aren't evidence for a difficulty.
-    for source in ("scoresaber", "beatleader"):
-        try:
-            data = json.loads((cache / f"{source}_ranked_maps.json").read_bytes())
-            if source == "scoresaber":
-                for item in data.get("leaderboards", data).values():
-                    if not isinstance(item, dict) or str(item.get("songHash")).upper() != digest:
-                        continue
-                    d = item.get("difficulty") or {}
-                    if str(d.get("gameMode")).removeprefix("Solo") != mode:
-                        continue
-                    name = {1: "Easy", 3: "Normal", 5: "Hard", 7: "Expert", 9: "ExpertPlus"}.get(d.get("difficulty"))
-                    if name and (not d.get("difficultyRaw") or f"_{name}_" in d["difficultyRaw"]):
-                        yield name
-            else:
-                for page in data.get("pages", []):
-                    for item in page["data"]["data"]:
-                        if str((item.get("song") or {}).get("hash")).upper() != digest:
-                            continue
-                        d = item.get("difficulty") or {}
-                        if d.get("modeName") == mode:
-                            yield d.get("difficultyName")
-        except (OSError, ValueError, AttributeError, TypeError, KeyError):
-            continue
-
-
-def difficulty_lines(entry, datasets, dirs, cache):
-    """その譜面にある難易度名を 1 行ずつ。導入済みなら Info.dat、無ければ一覧とランク譜面のキャッシュから調べる。"""
-    digest, mode = entry.song_hash.upper(), entry.mode
-    mode, names = _local_names(dirs, digest, mode if entry.memo_chart_known else "")
-    if not mode:
+def ranked_lines(cache, digest, mode, pp_mode):
+    """Read only the requested realm's current ranked leaderboards."""
+    if not digest or not mode:
         return ""
-    if not names:
-        names = {item.difficulty for group in ([entry], *datasets) for item in group
-                 if (item.song_hash or "").upper() == digest and item.mode == mode and item.memo_chart_known}
-        names.update(_ranked_names(cache, digest, mode))
-        names = {"Expert+" if name == "ExpertPlus" else name for name in names}
-    return "\n".join(colored(name) for name in COLORS if name in names)
+    path = mode_cache_dir(cache, pp_mode) / "scoresaber_ranked_maps.json"
+    try:
+        data = json.loads(path.read_bytes())
+        boards = data.get("leaderboards", data).values()
+    except (OSError, ValueError, AttributeError):
+        return ""
+    digest = digest.upper()
+    ratings = {}
+    names = dict(zip((1, 3, 5, 7, 9), COLORS))
+    for board in boards:
+        if not isinstance(board, dict) or str(board.get("songHash") or "").upper() != digest:
+            continue
+        diff = board.get("difficulty")
+        if not isinstance(diff, dict) or str(diff.get("gameMode")).removeprefix("Solo") != mode:
+            continue
+        code = diff.get("difficulty")
+        name = names.get(code) if type(code) is int else None
+        stars = board.get("stars")
+        if not name or board.get("ranked") is not True or type(stars) not in (float, int):
+            continue
+        if stars > 0 and math.isfinite(stars):
+            ratings[name] = stars
+    return "\n".join(f"{colored(name)} ⭐{ratings[name]:.2f}" for name in COLORS if name in ratings)
 
 
 def reweight_lines(events):

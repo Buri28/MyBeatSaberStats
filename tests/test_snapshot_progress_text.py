@@ -94,7 +94,7 @@ def _source_messages() -> list[str]:
         text = path.read_text(encoding="utf-8")
         for match in re.finditer(pattern, text):
             literal = next(g for g in match.groups() if g)
-            body = literal.lstrip("f").strip('"')
+            body = literal.lstrip("f").strip('"').replace("{_ss_scores_label}", "ScoreSaber PPv2.9")
             messages.append(re.sub(r"\{[^}]*\}", "7", body))
     return messages
 

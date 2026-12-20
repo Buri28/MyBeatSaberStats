@@ -209,16 +209,11 @@ def test_quick_presets(dialog):
         m.preset(s)
     before = m.source
     assert before.endswith(SYMBOLS)
-    m.difficulties = lambda: colored("Easy") + "\n" + colored("Hard")
-    m.insert_difficulties()
+    m.insert_lines(colored("Easy") + "\n" + colored("Hard"))
     assert m.source == before + "\n" + colored("Easy") + "\n" + colored("Hard")
     m.history(False)
     assert m.source == before
-    m.difficulties = lambda: ""  # 難易度を確認できない譜面では何も入れない
-    m.insert_difficulties()
-    assert m.source == before
-    m.difficulties = lambda: colored("Hard")
-    m.insert_difficulties()
+    m.insert_lines(colored("Hard"))
     m.input.insertPlainText(" OK")
     assert m.input.toPlainText().endswith("\nHard OK")
     saved = m.source
@@ -258,16 +253,16 @@ def test_preset_menu_buttons(dialog):
     try:
         m = dialog("前と後")._memo
         menu, buttons, labels = _preset_menu(m)
-        assert set(buttons) == {*COLORS, *SYMBOLS, "全難易度を挿入", "リウェイト"}
+        assert set(buttons) == {*COLORS, *SYMBOLS, "PPv2.9 を挿入", "PPv3 を挿入", "リウェイト（PPv2.9）"}
         assert labels == ["難易度名を挿入", "記号"]
-        assert not buttons["リウェイト"].isEnabled()
-        assert "記録がありません" in buttons["リウェイト"].toolTip()
+        assert not buttons["リウェイト（PPv2.9）"].isEnabled()
+        assert "記録がありません" in buttons["リウェイト（PPv2.9）"].toolTip()
         menu.close()
         line = "<color=#35C878>Easy</color>⭐4.19→⭐4.99"
         m.reweights = lambda: line
         select(m, 1, 1)
         menu, buttons, _ = _preset_menu(m)
-        buttons["リウェイト"].click()
+        buttons["リウェイト（PPv2.9）"].click()
         assert m.source == f"前\n{line}\nと後"
         m.input.insertPlainText("X")  # カーソルは入れた行の後
         assert m.source.index("X") > m.source.index("4.99")
@@ -285,43 +280,47 @@ def test_reweight_lines():
     assert len(reweight_lines({n: [[day, 1, 2]] for n in COLORS}).splitlines()) == 5
 
 
-def test_memo_difficulty_provenance(tmp_path):
-    from types import SimpleNamespace
-    from mybeatsaberstats.playlist import installed_maps
-    from mybeatsaberstats.playlist.memo_presets import difficulty_lines
-    info = {"difficultyBeatmaps": [
-        {"characteristic": "Standard", "difficulty": "Easy"},
-        {"characteristic": "Standard", "difficulty": "ExpertPlus"},
-        {"characteristic": "OneSaber", "difficulty": "Hard"}]}
-    (tmp_path / "Info.dat").write_text(json.dumps(info))
-    digest = installed_maps.compute_level_hash(tmp_path)
-    def row(name, source, stars, mode="Standard", h=digest):
-        return SimpleNamespace(song_hash=h, mode=mode, difficulty=name, source=source,
-                               stars=stars, memo_chart_known=True)
-    entry = row("Easy", "accsaber", 99)
-    rows = [row("ExpertPlus", "scoresaber", 5.23), row("Hard", "beatleader", 4),
-            row("Easy", "beatleader", 8, "OneSaber"), row("Easy", "scoresaber", 3, h="B"*40)]
-    bl = {"song": {"hash": digest.lower()}, "difficulty": {
-        "modeName": "Standard", "difficultyName": "ExpertPlus", "stars": 6.71}}
-    (tmp_path / "beatleader_ranked_maps.json").write_text(json.dumps({"pages":[{"data":{"data":[bl]}}]}))
-    ss = {"songHash": digest, "stars": 2.12, "difficulty": {"difficulty": 1, "gameMode": "SoloStandard"}}
-    (tmp_path / "scoresaber_ranked_maps.json").write_text(json.dumps({"leaderboards":{"1":ss}}))
-    text = difficulty_lines(entry, [rows], [tmp_path], tmp_path)
-    both = "<color=#35C878>Easy</color>\n<color=#BC78FF>Expert+</color>"
-    assert text == both
-    # 導入していない譜面は、一覧とランク譜面のキャッシュの同じ譜面・モードから調べる
-    assert difficulty_lines(entry, [], [], tmp_path) == both
-    (tmp_path / "beatleader_ranked_maps.json").unlink()
-    assert difficulty_lines(entry, [], [], tmp_path) == "<color=#35C878>Easy</color>"
-    assert difficulty_lines(entry, [rows[:1] + rows[2:]], [], tmp_path) == both
-    unknown = row("ExpertPlus", "beatleader", 99)
-    unknown.memo_chart_known = False
-    assert difficulty_lines(unknown, [], [], tmp_path) == ""
-    assert "Expert+" not in difficulty_lines(entry, [[unknown]], [], tmp_path)
-    info["difficultyBeatmaps"].pop()
-    (tmp_path / "Info.dat").write_text(json.dumps(info))
-    unknown.song_hash = installed_maps.compute_level_hash(tmp_path)
-    assert "Easy" in difficulty_lines(unknown, [], [tmp_path], tmp_path)
+@pytest.mark.parametrize("available", [(), ("ppv2",), ("ppv3",), ("ppv2", "ppv3")])
+def test_ranked_inserts(dialog, tmp_path, available):
+    from mybeatsaberstats.playlist.memo_presets import ranked_lines, colored
+    from mybeatsaberstats.ss_realm import mode_cache_dir
+    from mybeatsaberstats.tooltips import apply_tooltip_language
+
+    def board(code, stars, mode="SoloStandard", digest=INFO.song_hash, ranked=True):
+        return dict(songHash=digest, difficulty=dict(gameMode=mode, difficulty=code),
+                    ranked=ranked, stars=stars)
+
+    d = dialog("")
+    m = d._memo
+    m.ratings = lambda key: ranked_lines(tmp_path, INFO.song_hash.lower(), "Standard", key)
+    expected = {"ppv2": colored("Hard") + " ⭐4.12\n" + colored("Expert") + " ⭐6.78",
+                "ppv3": colored("Hard") + " ⭐5.00\n" + colored("Expert+") + " ⭐9.13"}
+    apply_tooltip_language("ja")
+    try:
+        for key, label in (("ppv2", "PPv2.9"), ("ppv3", "PPv3")):
+            folder = mode_cache_dir(tmp_path, key)
+            folder.mkdir(exist_ok=True)
+            rows = [board(1, 2, ranked=False), board(3, 3, "SoloOneSaber"),
+                    board(3, 7, digest="B" * 40), board(3, 0)]
+            if key in available:
+                rows += ([board(7, 6.78), board(5, 4.12)] if key == "ppv2" else
+                         [board(9, 9.13), board(5, 5)])
+            path = folder / "scoresaber_ranked_maps.json"
+            path.write_text(json.dumps(dict(leaderboards=dict(enumerate(rows)))))
+            menu, buttons, _ = _preset_menu(m)
+            btn = buttons[label + " を挿入"]
+            assert btn.isEnabled() == (key in available)
+            if btn.isEnabled():
+                btn.click()
+            else:
+                assert "キャッシュ" in btn.toolTip()
+                menu.close()
+        assert m.source == "\n".join(expected[k] for k in available)
+        if available:
+            d._save()
+            assert dialog()._memo.source == m.source
+    finally:
+        apply_tooltip_language("en")
 
 
 def _bindings(folder, keys, excluded=()):

@@ -10,10 +10,11 @@ import json
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QEvent, QSize, Qt, QDateTime, QTimer, Signal, QObject
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPalette, QPen, QPixmap, QCursor
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPen, QPixmap, QCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDateTimeEdit,
@@ -37,6 +38,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QHeaderView,
     QProgressDialog,
+    QStyle,
+    QStyleOption,
     QStyledItemDelegate,
     QScrollArea,
 )
@@ -47,11 +50,11 @@ from .tooltips import (
     add_language_listener, apply_tooltip_language, localize_button_box, make_label, set_placeholder, set_text,
     set_tooltip, set_window_title, term, ui_text,
 )
-from .tooltips import COMPARE_TITLE, GRAPH_TITLE, PLAYLIST_WINDOW_TITLE, TERMS
+from .tooltips import COMPARE_TITLE, GRAPH_TITLE, PLAYLIST_WINDOW_TITLE, TERMS, set_spp_header_tooltips
 from .numfmt import fmt
 from .snapshot import Snapshot, SNAPSHOT_DIR, BASE_DIR, RESOURCES_DIR, StarClearStat, resource_path
 from .theme import table_stylesheet, toggle as _toggle_theme, is_dark, is_crystal, label_cell_color, label_cell_text_color, init_theme as _init_theme, button_label as _theme_button_label, current_theme_mode as _current_theme_mode, set_theme_mode as _set_theme_mode, next_theme_mode as _next_theme_mode
-from .theme import THEME_ORDER, default_theme_mode, displayed_theme_mode
+from .theme import THEME_ORDER, default_theme_mode, displayed_theme_mode, radio_toggle_stylesheet
 from .updater import StartupUpdateChecker, get_current_version
 from .http_client import get_shared_session as _get_shared_session
 from .beatleader import normalize_beatleader_url
@@ -64,8 +67,11 @@ from .accsaber_reloaded import get_title_icon_cache_path as _rl_title_icon_path
 from .accsaber_reloaded import download_title_icon as _rl_download_title_icon
 from .snapshot_view import SnapshotCompareDialog, AccPlayCountBarDelegate, ACC_PLAY_COLORS, ACC_PLAY_COL_CATS
 from .snapshot_graph import SnapshotGraphDialog
-from . import display_settings
-from .snapshot_progress_text import progress_text as _progress_text, warnings_header as _progress_warnings_header
+from . import display_settings, snapshot_choices, ss_realm
+from .snapshot_progress_dialog import SnapshotProgressDialog
+from .snapshot_progress_text import (
+    progress_text as _progress_text, translate_progress as _translate_progress,
+)
 from . import tinyhonyakurouter_client, mtran, ollama
 from .settings_store import (
     load_export_all_after_snapshot as _load_export_all_after_snapshot_setting,
@@ -309,9 +315,15 @@ class TakeSnapshotDialog(QDialog):
         self._cb_scoresaber     = QCheckBox(self)
         self._cb_beatleader     = QCheckBox(self)
         self._cb_accsaber_rl    = QCheckBox(self)
-        set_text(self._cb_ss_ranked_maps, "ScoreSaber Ranked Maps", "ScoreSaber のランクマップ")
+        self._ss_mode = ss_realm.load_mode()
+        other = ss_realm.PPV3 if self._ss_mode == ss_realm.PPV2 else ss_realm.PPV2
+        label = ss_realm.LABELS[self._ss_mode]
+        other_label = ss_realm.LABELS[other]
+        self._cb_ss_other = QCheckBox(self)
+        set_text(self._cb_ss_other, f"Also fetch {other_label}", f"{other_label}も取得する")
+        set_text(self._cb_ss_ranked_maps, f"ScoreSaber Ranked Maps ({label})", f"ScoreSaber のランクマップ（{label}）")
         set_text(self._cb_bl_ranked_maps, "BeatLeader Ranked Maps", "BeatLeader のランクマップ")
-        set_text(self._cb_scoresaber, "ScoreSaber (Player Info / Scores / Stats)", "ScoreSaber（プレイヤー情報・スコア・統計）")
+        set_text(self._cb_scoresaber, f"ScoreSaber {label} (Player Info / Scores / Stats)", f"ScoreSaber {label}（プレイヤー情報・スコア・統計）")
         set_text(self._cb_beatleader, "BeatLeader (Player Info / Scores / Stats)", "BeatLeader（プレイヤー情報・スコア・統計）")
         set_text(self._cb_accsaber_rl, "AccSaber (Rank)", "AccSaber（ランク）")
 
@@ -346,12 +358,18 @@ class TakeSnapshotDialog(QDialog):
             return ui_text("Never fetched", "未取得")
 
         _ss_id, _bl_id = _get_player_ids_from_index(default_steam_id)
+        ss_dir = ss_realm.mode_cache_dir(_cache_dir, self._ss_mode)
+        other_dir = ss_realm.mode_cache_dir(_cache_dir, other)
 
         # (checkbox, label_text, [extra_info_rows])
         _fetch_rows = [
-            (self._cb_ss_ranked_maps, _fmt_fetched_with_name(_cache_dir / "scoresaber_ranked_maps.json"), []),
+            (self._cb_ss_ranked_maps, _fmt_fetched_with_name(ss_dir / "scoresaber_ranked_maps.json"), [
+                (f"　　{other_label}:", _fmt_fetched(other_dir / "scoresaber_ranked_maps.json")),
+            ]),
             (self._cb_bl_ranked_maps, _fmt_fetched_with_name(_cache_dir / "beatleader_ranked_maps.json"), []),
-            (self._cb_scoresaber,     _fmt_fetched_with_name(_cache_dir / f"scoresaber_player_scores_{_ss_id}.json") if _ss_id else "N/A", []),
+            (self._cb_scoresaber,     _fmt_fetched_with_name(ss_dir / f"scoresaber_player_scores_{_ss_id}.json") if _ss_id else "N/A", [
+                ("", _fmt_fetched(other_dir / f"scoresaber_player_scores_{_ss_id}.json") if _ss_id else "N/A"),
+            ]),
             (self._cb_beatleader,     _fmt_fetched_with_name(_cache_dir / f"beatleader_player_scores_{_bl_id}.json") if _bl_id else "N/A", []),
             (self._cb_accsaber_rl,    _fmt_fetched_with_name(_cache_dir / "accsaber_reloaded_map_counts.json"), [
                 ("　　True Maps:",     _fmt_rl_map_counts_fetched_with_name("true")),
@@ -369,11 +387,17 @@ class TakeSnapshotDialog(QDialog):
             group_layout.addWidget(_lbl, _grid_row, 1)
             _grid_row += 1
             for (_ek_text, _ev_text) in _extra:
-                _ek = QLabel(_ek_text, self)
-                _ek.setStyleSheet("color: gray; font-size: 11px;")
                 _ev = QLabel(_ev_text, self)
                 _ev.setStyleSheet("color: gray; font-size: 11px;")
-                group_layout.addWidget(_ek, _grid_row, 0)
+                if cb is self._cb_scoresaber:
+                    extra_row = QHBoxLayout()
+                    extra_row.addSpacing(20)
+                    extra_row.addWidget(self._cb_ss_other)
+                    group_layout.addLayout(extra_row, _grid_row, 0)
+                else:
+                    _ek = QLabel(_ek_text, self)
+                    _ek.setStyleSheet("color: gray; font-size: 11px;")
+                    group_layout.addWidget(_ek, _grid_row, 0)
                 group_layout.addWidget(_ev, _grid_row, 1)
                 _grid_row += 1
 
@@ -455,6 +479,10 @@ class TakeSnapshotDialog(QDialog):
 
         # 親チェックの ON/OFF に応じてモード行全体を有効/無効化
         def _ss_enabled_toggled(checked: bool) -> None:
+            self._cb_ss_ranked_maps.setEnabled(checked)
+            self._cb_ss_other.setEnabled(checked)
+            if not checked:
+                self._cb_ss_other.setChecked(False)
             self._cb_ss_fetch_all.setEnabled(checked and not self._cb_ss_until.isChecked())
             self._cb_ss_until.setEnabled(checked and not self._cb_ss_fetch_all.isChecked())
             self._dt_ss_until.setEnabled(checked and self._cb_ss_until.isChecked())
@@ -666,12 +694,14 @@ class TakeSnapshotDialog(QDialog):
             ))
 
         return SnapshotOptions(
-            fetch_ss_ranked_maps=self._cb_ss_ranked_maps.isChecked(),
+            ss_mode=self._ss_mode,
+            ss_include_other=self._cb_scoresaber.isChecked() and self._cb_ss_other.isChecked(),
+            fetch_ss_ranked_maps=self._cb_scoresaber.isChecked() and self._cb_ss_ranked_maps.isChecked(),
             fetch_bl_ranked_maps=self._cb_bl_ranked_maps.isChecked(),
             fetch_scoresaber=self._cb_scoresaber.isChecked(),
             fetch_beatleader=self._cb_beatleader.isChecked(),
             fetch_accsaber_reloaded=self._cb_accsaber_rl.isChecked(),
-            fetch_ss_star_stats=True,
+            fetch_ss_star_stats=self._cb_scoresaber.isChecked(),
             fetch_bl_star_stats=True,
             ss_fetch_until=ss_until,
             bl_fetch_until=bl_until,
@@ -1914,6 +1944,21 @@ class PlayerAvatarWidget(QLabel):
         super().mousePressEvent(event)
 
 
+class _AccHeader(QWidget):
+    def paintEvent(self, event) -> None:
+        if not is_crystal():
+            super().paintEvent(event)
+            return
+
+        # 分割ハンドルが透けないよう、見出しの範囲にウィンドウと同じ位置のグラデーションを描く。
+        window = self.window()
+        option = QStyleOption()
+        option.initFrom(window)
+        with QPainter(self) as painter:
+            painter.translate(-self.mapTo(window, self.rect().topLeft()))
+            window.style().drawPrimitive(QStyle.PrimitiveElement.PE_Widget, option, painter, window)
+
+
 class PlayerWindow(QMainWindow):
     """steamId 単位のランク情報とスナップショットを表示する専用画面。"""
 
@@ -1970,7 +2015,8 @@ class PlayerWindow(QMainWindow):
         top_row.addWidget(self.snapshot_button)
         
 
-        top_row.addSpacing(12) 
+        comparison_gap = 12
+        top_row.addSpacing(comparison_gap)
 
         # スナップショット比較 / グラフ表示
         self.compare_button = QPushButton()
@@ -2073,7 +2119,42 @@ class PlayerWindow(QMainWindow):
         set_tooltip(self.snapshot_latest_button, "Select the latest snapshot", "最新のスナップショットを選択します")
         snapshot_row.addWidget(self.snapshot_latest_button)
 
-        snapshot_row.addSpacing(12)
+        snapshot_row.addSpacing(comparison_gap)
+
+        # ScoreSaber の PP の方式（PPv2.9 / PPv3）。選択は保存し、この画面・比較画面・Playlist に反映する
+        self._pp_mode_group = QButtonGroup(self)
+        self._pp_mode_group.setExclusive(True)
+        self._pp_mode_buttons: Dict[str, QPushButton] = {}
+        for _mode in ss_realm.MODES:
+            _mode_button = QPushButton(ss_realm.LABELS[_mode])
+            _mode_button.setCheckable(True)
+            _mode_button.setFixedHeight(_header_control_h)
+            set_tooltip(
+                _mode_button,
+                f"Show ScoreSaber PP, rank and ★ in {ss_realm.LABELS[_mode]}.\n"
+                "Applies to Stats, Compare, Playlist and snapshot collection.\n"
+                "Total play count is shared by both; AccSaber, map search and replays always use PPv2.9 data.",
+                f"ScoreSaber の PP・順位・★を {ss_realm.LABELS[_mode]} で表示します。\n"
+                "Stats・比較・Playlist・スナップショットの取得に反映されます。\n"
+                "総プレイ数は両方式で共通です。\n"
+                "AccSaber・マップ検索・リプレイには、常に PPv2.9 側のデータを使用します。",
+            )
+            _mode_button.clicked.connect(lambda _checked=False, mode=_mode: ss_realm.save_mode(mode))
+            self._pp_mode_group.addButton(_mode_button)
+            self._pp_mode_buttons[_mode] = _mode_button
+            snapshot_row.addWidget(_mode_button)
+        self._include_ppv2 = QCheckBox(self)
+        set_text(self._include_ppv2, "Include PPv2.9 data", "PPv2.9のデータを含む")
+        set_tooltip(
+            self._include_ppv2,
+            "Show PPv2.9 rows alongside PPv3 in Stats and Compare.",
+            "Stats・比較画面に PPv3 と PPv2.9 の記録を別の行で表示します。",
+        )
+        self._include_ppv2.clicked.connect(ss_realm.save_include_ppv2)
+        snapshot_row.addWidget(self._include_ppv2)
+        self._sync_pp_mode_buttons()
+
+        snapshot_row.addSpacing(8)
 
         # 選択中のスナップショットを取った時点の Steam プレイ時間（Beat Saber の累計）
         self._steam_playtime_label = QLabel(self)
@@ -2270,6 +2351,9 @@ class PlayerWindow(QMainWindow):
         bl_star_header.setToolTip("BeatLeader")
         self.bl_star_table.setHorizontalHeaderItem(0, bl_star_header)
 
+        for table in (self.star_table, self.bl_star_table):
+            set_spp_header_tooltips(table, (11,))
+
         # ★テーブルは行番号(No.1〜)が紛らわしいので非表示にする
         self.star_table.verticalHeader().setVisible(False)
         self.bl_star_table.verticalHeader().setVisible(False)
@@ -2413,7 +2497,7 @@ class PlayerWindow(QMainWindow):
         left_acc_layout.setContentsMargins(2, 2, 2, 2)
         left_acc_layout.setSpacing(2)
         # タイトル行: ラベル + 未プレイ抽出ボタン
-        _acc_rl_header = QWidget(self)
+        _acc_rl_header = _AccHeader(self)
         _acc_rl_header_layout = QHBoxLayout(_acc_rl_header)
         _acc_rl_header_layout.setContentsMargins(0, 0, 0, 0)
         _acc_rl_header_layout.setSpacing(4)
@@ -2609,6 +2693,8 @@ class PlayerWindow(QMainWindow):
         # 表示設定（項目ごとの表示・非表示）を当てる。比較画面・表示設定のウィンドウで変えたらすぐ反映する
         self._apply_display_settings()
         display_settings.add_listener(self._apply_display_settings)
+        ss_realm.add_listener(self._on_pp_mode_changed)
+        add_language_listener(self._on_pp_mode_changed)
 
         # 起動時にバックグラウンドで更新確認を開始する
         # ウィンドウ表示が落ち着いてから開始することで、ボタン幅変化による
@@ -3228,84 +3314,29 @@ class PlayerWindow(QMainWindow):
             _save_playlist_export_dir(playlist_export_dir)
 
         # スナップショット取得処理の途中でキャンセルできるように、Cancel ボタン付きの
-        # QProgressDialog を用意し、キャンセル状態をフラグで管理する。
+        # 進捗ダイアログを用意し、キャンセル状態をフラグで管理する。
         cancelled = {"value": False}
-        warning_lines: list[str] = []
-        current_progress_message = {"value": "Taking snapshot..."}
 
-        dlg = QProgressDialog(
-            ui_text("Taking snapshot...", "スナップショットを取得中..."), ui_text("Cancel", "キャンセル"), 0, 100, self
-        )
-        dlg.setWindowTitle(ui_text(*_TAKE_SNAPSHOT_TITLE))
-        dlg.setWindowModality(Qt.WindowModality.WindowModal)
-        dlg.setAutoClose(False)
-        dlg.setAutoReset(False)
+        dlg = SnapshotProgressDialog(ui_text(*_TAKE_SNAPSHOT_TITLE), self)
         dlg.canceled.connect(lambda: cancelled.__setitem__("value", True))
-        status_label = make_label("Taking snapshot...", "スナップショットを取得中...", dlg)
-        status_label.setWordWrap(True)
-        status_label.setTextFormat(Qt.TextFormat.RichText)
-        dlg.setLabel(status_label)
         dlg.show()
-
-        def _escape_html(text: str) -> str:
-            return (
-                text.replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace("\n", "<br>")
-            )
-
-        def _render_progress_label(message: str) -> None:
-            if cancelled["value"]:
-                # Cancel の後は「キャンセル中...」を出したままにする（後から届いた警告や進捗で上書きしない）
-                return
-            # 文は collector などが英語で作る。表示言語が日本語なら、ここで訳して出す（値はそのまま）。
-            body = _escape_html(_progress_text(message))
-            if warning_lines:
-                warning_text = "<br>".join(_escape_html(_progress_text(line)) for line in warning_lines[-4:])
-                body += (
-                    "<br><br><span style='color:#DF8511; font-weight:600;'>"
-                    f"{_escape_html(_progress_warnings_header())}<br>{warning_text}</span>"
-                )
-            status_label.setText(body)
-            _fit_progress_label()
-
-        def _fit_progress_label() -> None:
-            # 文を直接 setText すると QProgressDialog は大きさを合わせないので、折り返した行が
-            # バーに隠れる（日本語にして文が長くなったときも同じ）。足りない高さだけ広げる（縮めはしない）。
-            if status_label.width() <= 0:
-                return
-            needed = status_label.heightForWidth(status_label.width())
-            if needed > status_label.height():
-                height = dlg.height() + needed - status_label.height()
-                screen = dlg.screen()
-                if screen is not None:
-                    # 警告が続いても画面の下にはみ出さないよう、作業領域の 9 割までにする
-                    height = min(height, int(screen.availableGeometry().height() * 0.9))
-                if height > dlg.height():
-                    dlg.resize(dlg.width(), height)
 
         def _on_progress(message: str, fraction: float) -> None:
             # キャンセルされていたら、例外を投げて処理全体を中断する
             if cancelled["value"]:
                 raise RuntimeError("SNAPSHOT_CANCELLED")
-            current_progress_message["value"] = message
-            _render_progress_label(message)
+            dlg.show_message(message)
             dlg.setValue(int(fraction * 100))
             QApplication.processEvents()
 
         def _on_warning(message: str) -> None:
-            if not message or message in warning_lines:
-                return
-            warning_lines.append(message)
-            _render_progress_label(current_progress_message["value"])
-            QApplication.processEvents()
+            if dlg.add_warning(message):
+                QApplication.processEvents()
 
         def _on_playlist_export_progress(_done: int, _total: int, label: str) -> None:
             if cancelled["value"]:
                 raise RuntimeError("SNAPSHOT_CANCELLED")
-            current_progress_message["value"] = label
-            _render_progress_label(label)
+            dlg.show_message(label)
             QApplication.processEvents()
 
         snapshot: Optional[Snapshot] = None
@@ -3360,17 +3391,7 @@ class PlayerWindow(QMainWindow):
                     # 取得は次のページの区切りで止まる（API の待ちの途中だと数十秒かかることがある）。
                     # 止まるまでの間、押したことが分かるようにする。
                     cancelling_shown = True
-                    set_text(
-                        status_label,
-                        "Cancelling... (waiting for the current request to finish)",
-                        "キャンセル中...（現在の通信の完了を待機しています）",
-                    )
-                    _fit_progress_label()
-                    cancel_button = dlg.findChild(QPushButton)
-                    if cancel_button is not None:
-                        cancel_button.setEnabled(False)
-                    # QProgressDialog は Cancel を押すと自分を隠すので、止まるまでの間はもう一度出す
-                    dlg.show()
+                    dlg.show_cancelling()
                 with worker_lock:
                     pending = list(worker_warnings)
                     worker_warnings.clear()
@@ -3379,8 +3400,7 @@ class PlayerWindow(QMainWindow):
                     _on_warning(warning)
                 if shown != last_shown and shown[0] is not None:
                     last_shown = shown
-                    current_progress_message["value"] = shown[0]
-                    _render_progress_label(shown[0])
+                    dlg.show_message(shown[0])
                     dlg.setValue(int(shown[1] * 100))
                 if worker_state["done"]:
                     break
@@ -3595,6 +3615,18 @@ class PlayerWindow(QMainWindow):
         for button in buttons:
             button.setFixedWidth(button_width)
 
+    def _sync_pp_mode_buttons(self) -> None:
+        mode = ss_realm.load_mode()
+        self._pp_mode_buttons[mode].setChecked(True)
+        self._include_ppv2.setEnabled(mode == ss_realm.PPV3)
+        self._include_ppv2.setChecked(ss_realm.load_include_ppv2())
+
+    def _on_pp_mode_changed(self) -> None:
+        """PPv2.9 / PPv3 の選択が変わったときに、ボタンと表を更新する（開いている Playlist は自分で更新する）。"""
+        self._sync_pp_mode_buttons()
+        self._populate_snapshot_combo(self._current_player_id(), preserve=True)
+        self._update_view()
+
     def _apply_header_control_style(self) -> None:
         """ヘッダーのコントロール余白をテーマ非依存で揃える。"""
         button_qss = ""
@@ -3633,6 +3665,12 @@ class PlayerWindow(QMainWindow):
 
         for button in getattr(self, "_header_buttons", []):
             button.setStyleSheet(button_qss)
+        for button in getattr(self, "_pp_mode_buttons", {}).values():
+            button.setStyleSheet(radio_toggle_stylesheet())
+            # 選択中は太字になるので、どちらが選択されても切れない幅にする（padding 8px×2 と枠）
+            font = QFont(button.font())
+            font.setBold(True)
+            button.setFixedWidth(QFontMetrics(font).horizontalAdvance(button.text()) + 22)
         for combo in getattr(self, "_header_combos", []):
             combo.setStyleSheet(combo_qss)
         self.dark_mode_button.setStyleSheet(theme_button_qss)
@@ -3738,26 +3776,10 @@ class PlayerWindow(QMainWindow):
         """スナップショット選択変更時にビューを更新する。"""
         self._update_view()
 
-    def _populate_snapshot_combo(self, steam_id: Optional[str]) -> None:
+    def _populate_snapshot_combo(self, steam_id: Optional[str], *, preserve=False) -> None:
         """指定プレイヤーのスナップショット一覧を snapshot_combo に設定する。先頭が最新。"""
-        self.snapshot_combo.blockSignals(True)
-        self.snapshot_combo.clear()
-        if steam_id:
-            snaps = self._snapshots_by_player.get(steam_id, [])
-            snaps_sorted = sorted(snaps, key=lambda s: s.taken_at, reverse=True)
-            for s in snaps_sorted:
-                try:
-                    t_str = s.taken_at
-                    if t_str.endswith("Z"):
-                        t_str = t_str[:-1]
-                    dt_utc = datetime.fromisoformat(t_str).replace(tzinfo=timezone.utc)
-                    dt_local = dt_utc.astimezone()
-                    label = dt_local.strftime("%Y-%m-%d %H:%M:%S")
-                except Exception:  # noqa: BLE001
-                    label = s.taken_at
-                self.snapshot_combo.addItem(label, s.taken_at)
-        self.snapshot_combo.setCurrentIndex(0)
-        self.snapshot_combo.blockSignals(False)
+        snapshot_choices.populate(self.snapshot_combo, self._snapshots_by_player.get(steam_id, []), preserve=preserve)
+        self.player_combo.setFixedWidth(self.snapshot_combo.width())
 
     def _start_title_icon_download(self, icon_url: str) -> None:
         """称号アイコンを裏でダウンロードする。同じ URL は 1 回しか試さない（失敗しても繰り返さない）。"""
@@ -3872,19 +3894,16 @@ class PlayerWindow(QMainWindow):
             return
 
         snaps = self._snapshots_by_player.get(steam_id) or []
-        if not snaps:
+        row = self.snapshot_combo.currentData(snapshot_choices.ROW_ROLE)
+        if row is None:
+            set_tooltip(self._ss_cache_label, "", "")
+            set_tooltip(self._acc_rl_title, "", "")
             set_text(self._ss_cache_label, "／ SS scores: -", "／ SS スコア: -")
             set_text(self._bl_cache_label, "／ BL scores: -", "／ BL スコア: -")
             self._avatar_widget.set_ids(None, None, preferred=self._load_avatar_showing())
             return
 
-        selected_taken_at = self.snapshot_combo.currentData()
-        snap = None
-        if isinstance(selected_taken_at, str) and selected_taken_at:
-            snap = next((s for s in snaps if s.taken_at == selected_taken_at), None)
-        if snap is None:
-            snap = max(snaps, key=lambda s: s.taken_at)
-
+        snap = snaps[row.index]
         self.bl_pp_table.set_snapshots(snap)
         self._set_steam_playtime(snap.steam_playtime_minutes)
         from .accsaber_status import status_text, tooltip_errors
@@ -3896,9 +3915,34 @@ class PlayerWindow(QMainWindow):
         # --- キャッシュ情報ラベル更新 ---
         ss_id = snap.scoresaber_id
         bl_id = snap.beatleader_id or steam_id
-        ss_meta = self._read_score_cache_meta(f"scoresaber_player_scores_{ss_id}.json") if ss_id else None
+        pp_mode = row.mode or ss_realm.load_mode()
+        is_ppv3 = pp_mode == ss_realm.PPV3
+        _ss_scores_name = f"scoresaber_player_scores_{ss_id}.json"
+        if is_ppv3:
+            _ss_scores_name = f"{ss_realm.PPV3_CACHE_DIR_NAME}/{_ss_scores_name}"
+        ss_meta = self._read_score_cache_meta(_ss_scores_name) if ss_id else None
         bl_meta = self._read_score_cache_meta(f"beatleader_player_scores_{bl_id}.json")
-        if ss_meta:
+        show_status = is_ppv3 or snap.scoresaber_v3_fetch_status == "failed"
+        _ppv3_status = ss_realm.ppv3_status_text(snap) if show_status else None
+        _ppv3_errors = list(getattr(snap, "scoresaber_v3_fetch_errors", None) or []) if show_status else []
+        set_tooltip(
+            self._ss_cache_label,
+            "\n".join(_ppv3_errors),
+            "\n".join(_translate_progress(message, "ja") for message in _ppv3_errors),
+        )
+        if _ppv3_status is not None:
+            # PPv3 の値がそろっていない理由（対応前のスナップショット・取得の失敗など）
+            set_text(self._ss_cache_label, *(f"／ PPv3: {reason}" for reason in _ppv3_status))
+        elif ss_meta and is_ppv3:
+            set_text(
+                self._ss_cache_label,
+                # 取得は成功していて記録がある＝件数だけがプロフィールと合わない（詳細はツールチップ）
+                f"／ PPv3 scores: {ss_meta[1]:,} maps  (fetched: {ss_meta[0]})" + (
+                    "  ⚠ Count mismatch" if _ppv3_errors else ""),
+                f"／ PPv3 スコア: {ss_meta[1]:,} マップ（取得: {ss_meta[0]}）" + (
+                    "  ⚠ 件数の不一致" if _ppv3_errors else ""),
+            )
+        elif ss_meta:
             set_text(
                 self._ss_cache_label,
                 f"／ SS scores: {ss_meta[1]:,} maps  (fetched: {ss_meta[0]})",
@@ -3947,19 +3991,24 @@ class PlayerWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             taken_text = snap.taken_at
 
-        stats = list(snap.star_stats or [])
+        # ScoreSaber の値は PPv2.9 / PPv3 の選択に従う（総プレイ数は両方式で共通）
+        ss_pp = ss_realm.snapshot_value(snap, "pp", pp_mode)
+        ss_avg_acc = ss_realm.snapshot_value(snap, "average_ranked_acc", pp_mode)
+        ss_ranked_play_count = ss_realm.snapshot_value(snap, "ranked_play_count", pp_mode)
+        ss_missing = "—" if is_ppv3 else None
+        stats = list(ss_realm.snapshot_value(snap, "star_stats", pp_mode))
         bl_stats = list(snap.beatleader_star_stats or [])
         total_ranked_maps = sum(s.map_count for s in stats)
 
         # ScoreSaber / BeatLeader で対になる指標が一目で分かるよう、
         # 同じ行番号に同じ Metric 名を並べる 1 表構成にする。
-        ss_pp_text = f"{fmt(snap.scoresaber_pp, 2, comma=True)}" if snap.scoresaber_pp is not None else None
+        ss_pp_text = f"{fmt(ss_pp, 2, comma=True)}" if ss_pp is not None else ss_missing
         bl_pp_text = f"{fmt(snap.beatleader_pp, 2, comma=True)}" if snap.beatleader_pp is not None else None
 
         ss_acc_text = (
-            f"{fmt(snap.scoresaber_average_ranked_acc, 2)}%"
-            if snap.scoresaber_average_ranked_acc is not None
-            else None
+            f"{fmt(ss_avg_acc, 2)}%"
+            if ss_avg_acc is not None
+            else ss_missing
         )
         bl_acc_text = (
             f"{fmt(snap.beatleader_average_ranked_acc, 2)}%"
@@ -3969,12 +4018,12 @@ class PlayerWindow(QMainWindow):
 
         # ScoreSaber Ranked Play Count は「実プレイ数 / Ranked譜面総数」の形式で表示
         ranked_play_ss_text: Optional[str]
-        if snap.scoresaber_ranked_play_count is None:
-            ranked_play_ss_text = None
+        if ss_ranked_play_count is None:
+            ranked_play_ss_text = ss_missing
         elif total_ranked_maps > 0:
-            ranked_play_ss_text = f"{snap.scoresaber_ranked_play_count:,}/{total_ranked_maps:,}"
+            ranked_play_ss_text = f"{ss_ranked_play_count:,}/{total_ranked_maps:,}"
         else:
-            ranked_play_ss_text = f"{snap.scoresaber_ranked_play_count:,}"
+            ranked_play_ss_text = f"{ss_ranked_play_count:,}"
 
         # BeatLeader Ranked Play Count も同様に / で総数を表示する。
         # BeatLeader 側の「総 Ranked 譜面数」は、BeatLeader★統計から算出した
@@ -4026,10 +4075,10 @@ class PlayerWindow(QMainWindow):
             return " ".join(parts) if parts else None
 
         ss_rank_text = _format_rank(
-            snap.scoresaber_rank_global,
+            ss_realm.snapshot_value(snap, "rank_global", pp_mode),
             snap.scoresaber_country,
-            snap.scoresaber_rank_country,
-        )
+            ss_realm.snapshot_value(snap, "rank_country", pp_mode),
+        ) or ss_missing
         bl_rank_text = _format_rank(
             snap.beatleader_rank_global,
             snap.beatleader_country,
@@ -4082,6 +4131,7 @@ class PlayerWindow(QMainWindow):
             self._ss_id_label.setText(f'<a href="https://scoresaber.com/u/{ss_id}" style="{_link_style}">{ss_name_country}</a>')
         else:
             self._ss_id_label.setText(ss_name_country or "")
+        self._ss_id_label.setText(f"{self._ss_id_label.text()} [{row.label(snap)}]")
         if bl_id and bl_name_country:
             self._bl_id_label.setText(f'<a href="https://beatleader.com/u/{bl_id}" style="{_link_style}">{bl_name_country}</a>')
         else:
@@ -4404,10 +4454,10 @@ class PlayerWindow(QMainWindow):
             self.star_table.setItem(total_row, 5, fc_rate_total_item)
 
             # Total 行の平均精度は Snapshot 上段で取得している overall の平均精度を表示する
-            if snap.scoresaber_average_ranked_acc is not None:
-                total_avg_text = f"{fmt(snap.scoresaber_average_ranked_acc, 2)}"
+            if ss_avg_acc is not None:
+                total_avg_text = f"{fmt(ss_avg_acc, 2)}"
             else:
-                total_avg_text = ""
+                total_avg_text = ss_missing or ""
             self.star_table.setItem(total_row, 6, QTableWidgetItem(total_avg_text))
 
             nf_total_item = QTableWidgetItem(f"{total_nf:,}")
@@ -4429,6 +4479,17 @@ class PlayerWindow(QMainWindow):
             pp_solo_total_item = QTableWidgetItem(f"{fmt(total_solo_pp, 0, comma=True)}")
             pp_solo_total_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.star_table.setItem(total_row, 11, pp_solo_total_item)
+        elif is_ppv3:
+            # PPv3 の★統計が無い（対応前のスナップショット・取得の失敗）。0 や PPv2.9 の値は表示しない
+            self.star_table.insertRow(0)
+            total_item = QTableWidgetItem("Total")
+            total_item.setBackground(label_cell_color())
+            total_item.setForeground(label_cell_text_color())
+            self.star_table.setItem(0, 0, total_item)
+            for col in range(1, self.star_table.columnCount()):
+                missing_item = QTableWidgetItem("—")
+                missing_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.star_table.setItem(0, col, missing_item)
 
         self.star_table.resizeColumnsToContents()
 
@@ -4660,6 +4721,7 @@ class PlayerWindow(QMainWindow):
             steam_id = self._current_player_id()
             dlg = SnapshotCompareDialog(self, initial_steam_id=steam_id)
             dlg.exec()
+            dlg.deleteLater()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, ui_text(*COMPARE_TITLE), ui_text(
                 f"Failed to open snapshot comparer:\n{exc}", f"スナップショットの比較を開けませんでした:\n{exc}"))
@@ -4681,6 +4743,7 @@ class PlayerWindow(QMainWindow):
         try:
             dlg = SnapshotGraphDialog(self, snaps)
             dlg.exec()
+            dlg.deleteLater()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, ui_text(*GRAPH_TITLE), ui_text(
                 f"Failed to open snapshot graph:\n{exc}", f"スナップショットのグラフを開けませんでした:\n{exc}"))

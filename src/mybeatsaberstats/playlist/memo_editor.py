@@ -8,13 +8,14 @@ from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtGui import QColor, QFont, QKeySequence, QSyntaxHighlighter, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QFrame, QGridLayout, QMenu, QWidgetAction, QHBoxLayout, QLabel, QPlainTextEdit,
-    QPushButton, QTextEdit, QToolTip, QVBoxLayout, QWidget,
+    QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from ..theme import is_dark
 from ..tooltips import set_placeholder, set_text, set_tooltip, ui_text
 from .map_memo import MAX_LINES, normalize_newlines
 from .memo_markup import Markup, Style, size_ratio, tmp_color
+from ..ss_realm import PPV2, PPV3
 from .memo_presets import COLORS, SYMBOLS, colored, mapmemo_emojis
 
 # MemoEdit.bsml: 93 units, font size 4. Use a condensed desktop fallback.
@@ -137,7 +138,7 @@ class MemoEditor(QWidget):
                  "Clear", "装飾解除")
         set_text(button("br", "", "Insert <br>", "改行タグを挿入", self.line_break), "Break", "改行")
         # 開いた側が、この譜面の難易度名・リウェイトの推移（1 難易度 1 行の文）を返す関数を入れる
-        self.difficulties = lambda: ""
+        self.ratings = None
         self.reweights = lambda: ""
         quick = button("quick", "", "Insert or apply color", "挿入・選択文字の色変更", self.open_presets)
         set_text(quick, "Insert ▾", "挿入 ▾")
@@ -330,15 +331,28 @@ class MemoEditor(QWidget):
             b = item(1, i * 8, 8, name, lambda checked=False, n=name: self.preset(n), color)
             if selected:
                 b.setEnabled(self.model.can_format(first, last))
-        item(2, 0, 20, ui_text("Insert all difficulties", "全難易度を挿入"), self.insert_difficulties)
+        for col, mode, label, desc in ((0, PPV2, "PPv2.9", "PPv2.9"),
+                                       (13, PPV3, "PPv3", "PPv3")):
+            lines = self.ratings(mode) if self.ratings else ""
+            b = item(2, col, 13, ui_text(f"Insert {label}", f"{label} を挿入"),
+                     lambda checked=False, text=lines: self.insert_lines(text))
+            b.setEnabled(bool(lines))
+            if not self.ratings:
+                set_tooltip(b, "Unknown map mode", "この譜面のモードを確認できません")
+            elif lines:
+                set_tooltip(b, f"Insert ScoreSaber {desc} ranked difficulties and stars",
+                            f"ScoreSaber {desc} のランク対象難易度と現在の★を挿入します")
+            else:
+                set_tooltip(b, f"No cached {desc} ranked stars for this map and mode",
+                            f"この譜面・モードの {desc} のランク対象の★がキャッシュにありません")
         reweights = self.reweights()
-        b = item(2, 20, 20, ui_text("Reweights", "リウェイト"), lambda: self.insert_lines(reweights))
+        b = item(2, 26, 14, ui_text("PPv2.9 reweights", "リウェイト（PPv2.9）"), lambda: self.insert_lines(reweights))
         b.setEnabled(bool(reweights))
         if reweights:
-            set_tooltip(b, "Insert the ScoreSaber star rating changes of this map",
-                        "この譜面の ScoreSaber の★の推移を挿入します")
+            set_tooltip(b, "Insert the ScoreSaber PPv2.9 star rating changes of this map",
+                        "この譜面の ScoreSaber PPv2.9 の★の推移を挿入します")
         else:
-            set_tooltip(b, "This map has no reweight records", "この譜面には、リウェイトの記録がありません")
+            set_tooltip(b, "This map has no PPv2.9 reweight records", "この譜面には、PPv2.9 のリウェイトの記録がありません")
         grid.addWidget(QLabel(ui_text("Symbols", "記号")), 3, 0, 1, 40)
         for i, symbol in enumerate(SYMBOLS):
             item(4 + i // 8, i % 8 * 5, 5, symbol, lambda checked=False, s=symbol: self.preset(s))
@@ -470,16 +484,6 @@ class MemoEditor(QWidget):
             self.decorate("color", COLORS[key])
             return
         self._insert(colored(key) if key in COLORS else key)
-
-    def insert_difficulties(self):
-        text = self.difficulties()
-        if text:
-            self.insert_lines(text)
-        else:
-            button = self.actions["quick"]
-            QToolTip.showText(button.mapToGlobal(button.rect().bottomLeft()),
-                              ui_text("The difficulties of this map could not be determined.",
-                                      "この譜面の難易度を確認できません。"), button)
 
     def insert_lines(self, text):
         """前後の文と行を分けて入れる。"""

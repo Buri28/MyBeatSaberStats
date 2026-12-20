@@ -229,6 +229,8 @@ def test_compare_click_preserves_values_missing_and_width(app, tmp_path):
 
 
 def test_ranked_counts_denominators_bars_and_missing(app, tmp_path):
+    from mybeatsaberstats import ss_realm
+    ss_realm.save_mode(ss_realm.PPV2)
     stats_a = [StarClearStat(5, 6201, 1, 0)]
     stats_b = [StarClearStat(5, 6243, 1, 0)]
     a = snapshot(scoresaber_ranked_play_count=5606, beatleader_ranked_play_count=2913,

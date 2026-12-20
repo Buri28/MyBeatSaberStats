@@ -323,7 +323,7 @@ def test_collector_imports_before_ranked_fetch_and_reweights(tmp_path):
             mock.patch.object(col, "apply_scoresaber_reweights", side_effect=lambda *a, **k: order.append("reweights")), \
             mock.patch.object(col, "_get_scoresaber_leaderboards_ranked", side_effect=_ss_fetch_stub):
         with pytest.raises(RuntimeError, match="SNAPSHOT_CANCELLED"):
-            col._create_snapshot_for_steam_id("76561198000000000", session=mock.Mock())
+            col._create_snapshot_for_steam_id("76561198000000000", session=mock.Mock(), options=col.SnapshotOptions(ss_mode="ppv2"))
         col._BackgroundFetch.cancel_all()
     assert order[0] == "seed", order
     assert {"bl_ids", "ss_ids", "bl_ranked"} <= set(order), order  # 取り込み前の一覧で新規 ranked を判定しない
@@ -392,3 +392,17 @@ def test_inplace_internal_sync_includes_ranked_seed(tmp_path):
     seed_dir = internal / "resources" / "ranked_seed"
     assert _read(seed_dir / "beatleader_ranked_maps.json") == {"new": True}
     assert not (seed_dir / "old_seed.json").exists()
+
+
+def test_ppv3_only_seed_preserves_ss_progress(env):
+    tmp, cache, seed_dir = env
+    progress = {"scoresaber_last_ok": False, "scoresaber_unresolved_count": 4}
+    _write(cache / "ranked_full_traversal.json", progress)
+    ranked = cache / "scoresaber_ranked_maps.json"
+    _write(ranked, {"leaderboards": {"1": {}}, "fetched_at": None})
+    before = ranked.read_bytes()
+    seed.import_ranked_seed(cache, seed_dir, log_dir=tmp / "logs", include_scoresaber=False)
+    assert ranked.read_bytes() == before
+    assert not (cache / "scoresaber_reweights.json").exists()
+    assert (cache / "beatleader_ranked_maps.json").exists()
+    assert progress.items() <= _traversal(cache).items()

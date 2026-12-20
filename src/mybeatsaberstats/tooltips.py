@@ -2,7 +2,7 @@
 
 from weakref import WeakMethod, WeakValueDictionary
 
-from PySide6.QtWidgets import QDialogButtonBox, QGroupBox, QLabel, QToolTip, QTableWidgetItem, QWidget
+from PySide6.QtWidgets import QDialogButtonBox, QGroupBox, QLabel, QToolTip, QTableWidget, QTableWidgetItem, QWidget
 from shiboken6 import isValid
 
 from .settings_store import normalize_tooltip_language
@@ -11,6 +11,7 @@ _language = "en"
 _targets: WeakValueDictionary[int, QWidget | QTableWidgetItem] = WeakValueDictionary()
 _text_targets: WeakValueDictionary[int, QWidget] = WeakValueDictionary()
 _placeholder_targets: WeakValueDictionary[int, QWidget] = WeakValueDictionary()
+_spp_tables: WeakValueDictionary[int, QTableWidget] = WeakValueDictionary()
 _listeners: list[WeakMethod] = []
 
 
@@ -117,6 +118,9 @@ def apply_tooltip_language(language: str) -> None:
         if isValid(target):
             english, japanese = target._tooltip_texts
             target.setToolTip(japanese if _language == "ja" else english)
+    for table in list(_spp_tables.values()):
+        if isValid(table):
+            _show_spp_header_tooltips(table)
     for target in list(_text_targets.values()):
         if isValid(target):
             _show_text(target, ui_text(*target._ui_texts))
@@ -130,6 +134,24 @@ def apply_tooltip_language(language: str) -> None:
             _listeners.remove(ref)
             continue
         method()
+
+
+# SPP（★表の列・列のチェック・グラフの項目）の説明（英語, 日本語）。SPP を表示する画面で共通に使用する
+SPP_TOOLTIP = ("PP calculated using only the maps of that ★", "該当する★の譜面だけで換算した PP")
+
+
+def set_spp_header_tooltips(table: QTableWidget, columns: tuple[int, ...]) -> None:
+    """表の SPP 列の見出しに説明を付ける。"""
+    # 見出しの項目は表（C++ 側）と一緒に消え、残った参照に触れると異常終了する。
+    # そのため項目ではなく表を覚え、言語の切り替え時に項目を取り直す
+    table._spp_columns = columns
+    _spp_tables[id(table)] = table
+    _show_spp_header_tooltips(table)
+
+
+def _show_spp_header_tooltips(table: QTableWidget) -> None:
+    for col in table._spp_columns:
+        table.horizontalHeaderItem(col).setToolTip(ui_text(*SPP_TOOLTIP))
 
 
 # 複数の画面から開く・名前を出すウィンドウのタイトル（英語, 日本語）

@@ -28,6 +28,7 @@ from .scoresaber import _get_scoresaber_leaderboards_ranked
 from .scoresaber import _get_scoresaber_player_stats
 from .scoresaber import _fetch_scoresaber_player_basic
 from .scoresaber import _load_cached_pages, _save_cached_pages
+from .scoresaber_v3 import PPv3Result, collect_ppv3 as _ss_collect_ppv3
 from .beatleader import (
     _get_beatleader_player_scores as _bl_get_beatleader_player_scores,
     _get_beatleader_leaderboards_ranked as _bl_get_beatleader_leaderboards_ranked,
@@ -43,6 +44,7 @@ from ..beatleader import BASE_URL as _BL_API_BASE_URL
 from .map_store import MapStore
 from ..ss_reweight_history import ReweightHistory, update_reweight_history
 from ..ss_reweights import apply_scoresaber_reweights
+from .. import ss_realm
 from ..ranked_seed import import_ranked_seed
 
 from ..accsaber_reloaded import fetch_player_all_categories as _fetch_accsaber_reloaded
@@ -92,8 +94,9 @@ def local_input_to_utc(value: datetime, tz: Optional[tzinfo] = None) -> datetime
 class SnapshotOptions:
     """スナップショット取得時に各データソースの取得可否を制御するオプション。
 
-    デフォルトはすべて True（全データを取得）。
-    False にすると対応するステップをスキップし、既存キャッシュのデータをそのまま使用する。
+    ScoreSaber は Stats の選択方式を初期値とし、追加取得は今回のみ有効。
+    PPv3 だけを取得するときも、方式に関係なく使用する PPv2 のスコア（差分のみ）とリウェイト履歴は更新する。
+    ss_fetch_until / ss_fetch_all は、取得する方式にだけ適用する。
 
     ss_fetch_until / bl_fetch_until を指定すると、それより古い日時のスコアまで遡って取得する。
     None の場合はキャッシュの最新 timeSet に達した時点で差分取得を終了する（通常動作）。
@@ -112,6 +115,12 @@ class SnapshotOptions:
     bl_ranked_until: Optional[datetime] = None  # BeatLeader Ranked Maps 取得の遡り期限 (None=自動)
     ss_fetch_all: bool = False  # ScoreSaber: 全スコアを最初から再取得 (キャッシュ差分を無視)
     bl_fetch_all: bool = False  # BeatLeader: 全スコアを最初から再取得 (キャッシュ差分を無視)
+    ss_mode: str = field(default_factory=ss_realm.load_mode)
+    ss_include_other: bool = False
+
+    def collects_ss(self, mode: str) -> bool:
+        return self.fetch_scoresaber and (self.ss_include_other or self.ss_mode == mode)
+
 
 
 # SCORESABER_LEADERBOARDS_URL = "https://scoresaber.com/api/leaderboards"
@@ -157,20 +166,23 @@ def _parse_utc_z(value: object) -> Optional[datetime]:
         return None
 
 
-def _load_score_reconcile_state() -> dict:
-    if not _SCORE_RECONCILE_STATE_PATH.exists():
+# 以下の reconcile の記録は、path を渡すとそのファイルを使う（ScoreSaber PPv3 は cache/scoresaber_r2/ 側に分ける）。
+def _load_score_reconcile_state(path: Optional[Path] = None) -> dict:
+    path = path or _SCORE_RECONCILE_STATE_PATH
+    if not path.exists():
         return {}
     try:
-        raw = json.loads(_SCORE_RECONCILE_STATE_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}
     except Exception:
         return {}
 
 
-def _save_score_reconcile_state(state: dict) -> None:
+def _save_score_reconcile_state(state: dict, path: Optional[Path] = None) -> None:
+    path = path or _SCORE_RECONCILE_STATE_PATH
     try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(_SCORE_RECONCILE_STATE_PATH, 
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path,
             json.dumps(state, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -178,8 +190,8 @@ def _save_score_reconcile_state(state: dict) -> None:
         pass
 
 
-def _get_service_reconcile_state(service: str, steam_id: str) -> dict:
-    state = _load_score_reconcile_state()
+def _get_service_reconcile_state(service: str, steam_id: str, path: Optional[Path] = None) -> dict:
+    state = _load_score_reconcile_state(path)
     service_state = state.get(service)
     if not isinstance(service_state, dict):
         return {}
@@ -187,8 +199,10 @@ def _get_service_reconcile_state(service: str, steam_id: str) -> dict:
     return player_state if isinstance(player_state, dict) else {}
 
 
-def _set_service_reconcile_state(service: str, steam_id: str, **updates: Optional[str]) -> None:
-    state = _load_score_reconcile_state()
+def _set_service_reconcile_state(
+    service: str, steam_id: str, path: Optional[Path] = None, **updates: Optional[str],
+) -> None:
+    state = _load_score_reconcile_state(path)
     service_state = state.get(service)
     if not isinstance(service_state, dict):
         service_state = {}
@@ -202,55 +216,60 @@ def _set_service_reconcile_state(service: str, steam_id: str, **updates: Optiona
             player_state.pop(key, None)
         elif value:
             player_state[key] = value
-    _save_score_reconcile_state(state)
+    _save_score_reconcile_state(state, path)
 
 
-def _pp_reconcile_skip_reason(service_state: dict, api_pp: float, drift: Optional[float] = None) -> Optional[str]:
-    """全件取り直しをしない理由を返す（取り直してよいなら None）。
-
-    - この API の pp で既に最後まで取り直し、それでもずれが残った → pp が変わるまで（新しいスコアなど）しない。
-    - 前回の取り直しが途中で失敗した → _PP_RECONCILE_RETRY_HOURS の間はしない。
-    """
+def _pp_reconcile_skip_reason(
+    service_state: dict, api_pp: float, drift: Optional[float] = None, *, wait_hours: Optional[int] = None,
+) -> Optional[str]:
+    """全件取得を見送る理由を返す。wait_hours 指定時は同一 PP・ずれの残存・失敗に共通の期限を設ける。"""
+    retry_hours = _PP_RECONCILE_RETRY_HOURS if wait_hours is None else wait_hours
     try:
         tried_pp = float(service_state.get("pp_mismatch_api_pp"))
     except (TypeError, ValueError):
         tried_pp = None
-    if tried_pp is not None and abs(tried_pp - api_pp) < 1e-6:
-        return "この pp では全件取得済み"
     if tried_pp is not None:
-        # 最後まで取り直してもずれが残った（仕組み上合わないプレイヤー）。
-        # ランク譜面をプレイするたびに pp は変わるので、pp の一致だけでは毎回全件取得になる。日数でも間隔を空ける。
+        same_pp = abs(tried_pp - api_pp) < 1e-6
+        if same_pp and wait_hours is None:
+            return "この pp では全件取得済み"
         full_scan_at = _parse_utc_z(service_state.get("full_scan_at"))
-        # 前回残ったずれより、さらに閾値以上ずれが広がったときは、新しく何か変わったので 7 日待たずに取り直す。
+        if wait_hours is None:
+            interval = timedelta(days=_PP_RECONCILE_MISMATCH_DAYS)
+            label = f"{_PP_RECONCILE_MISMATCH_DAYS} 日"
+        else:
+            interval = timedelta(hours=wait_hours)
+            label = f"{wait_hours} 時間"
+        # プロフィールの PP が更新され、ずれが閾値以上広がった場合はすぐに再取得する。
         try:
             tried_drift = float(service_state.get("pp_mismatch_drift"))
         except (TypeError, ValueError):
             tried_drift = None
         grown = drift is not None and tried_drift is not None and drift - tried_drift >= _PP_RECONCILE_THRESHOLD
         if (
-            not grown and full_scan_at is not None
-            and datetime.utcnow() - full_scan_at < timedelta(days=_PP_RECONCILE_MISMATCH_DAYS)
+            (same_pp or not grown) and full_scan_at is not None
+            and datetime.utcnow() - full_scan_at < interval
         ):
             return (
-                f"前回全件取得してもずれが残ったため {_PP_RECONCILE_MISMATCH_DAYS} 日待ち"
+                f"前回全件取得してもずれが残ったため {label}待ち"
                 f"（前回 {full_scan_at.strftime('%Y-%m-%d %H:%M')} UTC）"
             )
 
     failed_at = _parse_utc_z(service_state.get("pp_reconcile_failed_at"))
-    if failed_at is not None and datetime.utcnow() - failed_at < timedelta(hours=_PP_RECONCILE_RETRY_HOURS):
-        return f"前回の全件取得が失敗したため {_PP_RECONCILE_RETRY_HOURS} 時間待ち（失敗 {failed_at.strftime('%Y-%m-%d %H:%M')} UTC）"
+    if failed_at is not None and datetime.utcnow() - failed_at < timedelta(hours=retry_hours):
+        return f"前回の全件取得が失敗したため {retry_hours} 時間待ち（失敗 {failed_at.strftime('%Y-%m-%d %H:%M')} UTC）"
     return None
 
 
-def _clear_pp_mismatch(service: str, steam_id: str, service_state: dict) -> None:
+def _clear_pp_mismatch(service: str, steam_id: str, service_state: dict, path: Optional[Path] = None) -> None:
     if "pp_mismatch_api_pp" in service_state or "pp_reconcile_failed_at" in service_state:
         _set_service_reconcile_state(
-            service, steam_id, pp_mismatch_api_pp=None, pp_mismatch_drift=None, pp_reconcile_failed_at=None,
+            service, steam_id, path, pp_mismatch_api_pp=None, pp_mismatch_drift=None, pp_reconcile_failed_at=None,
         )
 
 
 def _record_pp_reconcile_result(
     service: str, steam_id: str, api_pp: float, local_pp: Optional[float], complete: bool,
+    path: Optional[Path] = None, *, retry_hours: int = _PP_RECONCILE_RETRY_HOURS,
 ) -> None:
     """全件取り直しの結果を記録する。
 
@@ -259,14 +278,15 @@ def _record_pp_reconcile_result(
     """
     now = _dt_to_utc_z(datetime.utcnow())
     if not complete or local_pp is None:
-        print(f"{service} PP reconcile: 最後まで取得できなかったため {_PP_RECONCILE_RETRY_HOURS} 時間後に再試行")
-        _set_service_reconcile_state(service, steam_id, pp_reconcile_failed_at=now)
+        print(f"{service} PP reconcile: 最後まで取得できなかったため {retry_hours} 時間後に再試行")
+        _set_service_reconcile_state(service, steam_id, path, pp_reconcile_failed_at=now)
         return
     drift = abs(api_pp - local_pp)
     print(f"{service} PP reconcile 後: profile={api_pp:.3f} local={local_pp:.3f} drift={drift:.3f}")
     _set_service_reconcile_state(
         service,
         steam_id,
+        path,
         full_scan_at=now,
         pp_reconcile_failed_at=None,
         pp_mismatch_api_pp=repr(api_pp) if drift >= _PP_RECONCILE_THRESHOLD else None,
@@ -911,6 +931,8 @@ def _create_snapshot_for_steam_id(
     if options is None:
         options = SnapshotOptions()
 
+    fetch_v2 = options.collects_ss(ss_realm.PPV2)
+    fetch_v3 = options.collects_ss(ss_realm.PPV3)
     ss_new_ranked_ids: set[str] = set()
     bl_new_ranked_ids: set[str] = set()
 
@@ -953,7 +975,7 @@ def _create_snapshot_for_steam_id(
     # 配布物に同梱したランク譜面一覧を先に取り込む（新しく使い始めた人・アップデートした人が全件取得しないように）。
     # BL の裏の取得・SS のリウェイト・SS の一覧の取得より前に行う。失敗しても続ける（キャンセルだけは出す）。
     try:
-        import_ranked_seed(CACHE_DIR)
+        import_ranked_seed(CACHE_DIR, include_scoresaber=fetch_v2 and options.fetch_ss_ranked_maps)
     except Exception as exc:  # noqa: BLE001
         _rethrow_if_cancelled(exc)
         print(f"Ranked seed: 取り込みに失敗しました（{exc}）")
@@ -985,7 +1007,9 @@ def _create_snapshot_for_steam_id(
             _rethrow_if_cancelled(exc)
             bl_ranked_bg = None
 
-    if options.fetch_ss_ranked_maps:
+    ss_ranked_status = {"complete": True}
+    ss_reweight_history: Optional[ReweightHistory] = None
+    if fetch_v2 and options.fetch_ss_ranked_maps:
         ss_reweight_history = ReweightHistory(CACHE_DIR)
         try:
             _ss_ranked_cache_path = CACHE_DIR / "scoresaber_ranked_maps.json"
@@ -1023,7 +1047,9 @@ def _create_snapshot_for_steam_id(
             except Exception as exc:  # noqa: BLE001
                 _rethrow_if_cancelled(exc)
                 print(f"SS reweight: 処理に失敗しました（{exc}）")
-            ss_ranked_leaderboards = _get_scoresaber_leaderboards_ranked(session, progress=_ss_leaderboard_progress, fetch_until=ss_ranked_until)
+            ss_ranked_leaderboards = _get_scoresaber_leaderboards_ranked(
+                session, progress=_ss_leaderboard_progress, fetch_until=ss_ranked_until, status=ss_ranked_status,
+            )
             map_store = MapStore()
             map_store.ss_ranked_maps = ss_ranked_leaderboards
             ss_new_ranked_ids = _load_scoresaber_ranked_ids(_ss_ranked_cache_path) - _ss_ranked_before_ids
@@ -1031,15 +1057,28 @@ def _create_snapshot_for_steam_id(
                 print(f"ScoreSaber Ranked Maps: 新規 ranked 譜面 {len(ss_new_ranked_ids)} 件")
         except Exception as exc:  # noqa: BLE001
             _rethrow_if_cancelled(exc)
-            pass
-        # リウェイトの履歴（譜面の詳細欄・メモ用）。初回だけ過去のすべてのページを読む。上の結果によらず行い、失敗しても続ける
-        update_reweight_history(
-            session, ss_reweight_history,
-            progress=lambda page, total: _step(0.05, f"Updating ScoreSaber reweight history ({page}/{total})..."),
-        )
+            ss_ranked_status["complete"] = False
     else:
         print("2. ScoreSaber Ranked Maps 取得スキップ（オプションが無効）")
         _step(0.05, "Skipping ScoreSaber Ranked Maps...")
+
+    def _update_ss_reweight_history(progress_at: float) -> None:
+        """リウェイトの履歴（譜面の詳細欄・メモ用）。初回だけ過去のすべてのページを読む。失敗しても続ける。"""
+        try:
+            complete = update_reweight_history(
+                session, ReweightHistory(CACHE_DIR) if ss_reweight_history is None else ss_reweight_history,
+                progress=lambda page, total: _step(
+                    progress_at, f"Updating ScoreSaber reweight history ({page}/{total})..."),
+            ).get("status") == "done"
+        except Exception as exc:  # noqa: BLE001
+            _rethrow_if_cancelled(exc)
+            print(f"リウェイトの履歴の更新に失敗しました（{exc}）")
+            complete = False
+        if not complete and not fetch_v2:
+            _add_warning("ScoreSaber reweight history could not be updated to the end.")
+
+    if fetch_v2 and options.fetch_ss_ranked_maps:
+        _update_ss_reweight_history(0.05)  # 上の結果によらず行う
 
     if bl_ranked_bg is not None:
         try:
@@ -1088,13 +1127,14 @@ def _create_snapshot_for_steam_id(
 
         if _is_steam_id(steam_id):
             _step(0.10, "Fetching player from ScoreSaber / BeatLeader...")
-            try:
-                print("4.3 players_index.json に存在しない SteamID。ScoreSaber から情報取得を試みます...")
-                ss = _fetch_scoresaber_player_basic(steam_id, session)
-                map_store.ss_players[steam_id] = ss
-            except Exception as exc:  # noqa: BLE001
-                _rethrow_if_cancelled(exc)
-                ss = None
+            if fetch_v2:
+                try:
+                    print("4.3 players_index.json に存在しない SteamID。ScoreSaber から情報取得を試みます...")
+                    ss = _fetch_scoresaber_player_basic(steam_id, session)
+                    map_store.ss_players[steam_id] = ss
+                except Exception as exc:  # noqa: BLE001
+                    _rethrow_if_cancelled(exc)
+                    ss = None
             try:
                 print("4.4 BeatLeader から情報取得を試みます...")
                 bl = fetch_bl_player(steam_id, session=session)
@@ -1103,7 +1143,7 @@ def _create_snapshot_for_steam_id(
                 _rethrow_if_cancelled(exc)
                 bl = None
 
-        if ss is None and bl is None:
+        if ss is None and bl is None and not (fetch_v3 and _is_steam_id(steam_id)):
             raise RuntimeError(
                 f"steam_id {steam_id!r} not found in players_index.json "
                 "and failed to fetch from ScoreSaber/BeatLeader APIs.",
@@ -1129,31 +1169,36 @@ def _create_snapshot_for_steam_id(
     bl: Optional[BeatLeaderPlayer] = raw_bl if isinstance(raw_bl, BeatLeaderPlayer) else None
 
     scoresaber_id: Optional[str] = ss.id if ss is not None else None
+    if not scoresaber_id and options.fetch_scoresaber and _is_steam_id(steam_id):
+        scoresaber_id = steam_id
     scoresaber_name: Optional[str] = ss.name if ss is not None else None
     scoresaber_country: Optional[str] = ss.country if ss is not None else None
-    scoresaber_pp: Optional[float] = ss.pp if ss is not None else None
-    scoresaber_rank_global: Optional[int] = ss.global_rank if ss is not None else None
-    scoresaber_rank_country: Optional[int] = ss.country_rank if ss is not None else None
+    scoresaber_pp: Optional[float] = None
+    scoresaber_rank_global: Optional[int] = None
+    scoresaber_rank_country: Optional[int] = None
     scoresaber_average_ranked_acc: Optional[float] = None
     scoresaber_total_play_count: Optional[int] = None
     scoresaber_ranked_play_count: Optional[int] = None
 
     # PP のずれ検知（reconcile）は、プロフィールの pp を今回 API から取れたときだけ行う。
     # 取れずに players_index.json の古い pp と比べると、ずれたと誤判定して全件取り直してしまう。
-    ss_pp_fresh = False
+    ss_scores_complete = False
     bl_pp_fresh = False
 
     # ScoreSaber player scores はキャッシュファイル書き込みのみで後続処理と独立なため、
     # バックグラウンドで取得しつつ BeatLeader 側の処理を並行して進める。
     ss_scores_bg: Optional[_BackgroundFetch] = None
+    _ss_scores_status: dict = {"complete": True}
+    _ss_scores_warned = False  # スコアを取得できなかった原因の警告を出したか
+    # PPv3 だけを取得するときの PPv2 のスコアの更新は、どちらの方式の進捗・警告か分かるように名前を付ける
+    _ss_scores_label = "ScoreSaber" if fetch_v2 else "ScoreSaber PPv2.9"
 
     if scoresaber_id:
-        if options.fetch_scoresaber:
+        if fetch_v2:
             # まず ScoreSaber の基本情報（PP / ランク）を最新化しておく。
             try:
                 print("5. ScoreSaber 基本情報更新...")
                 ss_latest = _fetch_scoresaber_player_basic(scoresaber_id, session)
-                ss_pp_fresh = ss_latest is not None
             except Exception as exc:  # noqa: BLE001
                 _rethrow_if_cancelled(exc)
                 ss_latest = None
@@ -1198,8 +1243,6 @@ def _create_snapshot_for_steam_id(
                     _ss_score_label = "new"
                 _step(0.15, f"Fetching ScoreSaber player scores (last fetch: {_ss_score_label}, page 1/?)...")
 
-                _ss_scores_status: dict = {"complete": True}
-
                 def _ss_scores_task(task: _BackgroundFetch, _sid=scoresaber_id, _until=_ss_effective_until) -> None:
                     _get_scoresaber_player_scores(
                         _sid, task.session, progress=task.on_page, fetch_until=_until, status=_ss_scores_status,
@@ -1225,7 +1268,12 @@ def _create_snapshot_for_steam_id(
 
             print("6. ScoreSaber プレイヤーステータス取得...")
             _step(0.20, "Fetching ScoreSaber player stats...")
-            stats = _get_scoresaber_player_stats(scoresaber_id, session)
+            try:
+                stats = _get_scoresaber_player_stats(scoresaber_id, session)
+            except Exception as exc:
+                _rethrow_if_cancelled(exc)
+                _add_warning(f"ScoreSaber PPv2.9 player stats: {exc}")
+                stats = {}
             if stats:
                 try:
                     avg = stats.get("averageRankedAccuracy")
@@ -1247,6 +1295,18 @@ def _create_snapshot_for_steam_id(
                         scoresaber_ranked_play_count = int(ranked_pc)
                 except (TypeError, ValueError):
                     pass
+        elif fetch_v3:
+            # PPv2 のスコアはマップ検索・リプレイなどで方式に関係なく使用するため、新しい分だけ取得する。
+            # 譜面一覧を更新していないので、一覧と比べる処理（新ランク・★の同期・PP のずれ）は行わない
+            print("5. ScoreSaber PPv2 プレイヤースコアの差分取得（バックグラウンドで並行実行）...")
+            _step(0.15, f"Fetching {_ss_scores_label} player scores (page 1/?)...")
+
+            def _ss_shared_scores_task(task: _BackgroundFetch, _sid=scoresaber_id) -> None:
+                _get_scoresaber_player_scores(
+                    _sid, task.session, progress=task.on_page, fetch_until=None, status=_ss_scores_status,
+                )
+
+            ss_scores_bg = _BackgroundFetch(_ss_shared_scores_task)
         else:
             print("5-6. ScoreSaber プレイヤーデータ取得スキップ（オプションが無効）")
             _step(0.20, "Skipping ScoreSaber player data...")
@@ -1391,25 +1451,62 @@ def _create_snapshot_for_steam_id(
             def _ss_scores_pump(page: int, max_pages: Optional[int]) -> None:
                 if max_pages and max_pages > 0:
                     frac = max(0.0, min(1.0, page / max_pages))
-                    msg = f"Fetching ScoreSaber player scores (page {page}/{max_pages})..."
+                    msg = f"Fetching {_ss_scores_label} player scores (page {page}/{max_pages})..."
                 else:
                     frac = 0.0
-                    msg = f"Fetching ScoreSaber player scores (page {page}/?)..."
+                    msg = f"Fetching {_ss_scores_label} player scores (page {page}/?)..."
                 _step(0.35 + 0.02 * frac, msg)
 
             print("5.1 ScoreSaber プレイヤースコア バックグラウンド取得の完了待ち...")
             ss_scores_bg.wait(_ss_scores_pump)
             # 取得はバックグラウンドのスレッドなので、結果ダイアログに出す文はここ（呼び出し元のスレッド）で足す
             for _ss_msg in _ss_scores_status.get("warnings") or []:
-                _add_warning(_ss_msg)
+                _add_warning(_ss_msg.replace("ScoreSaber player scores", f"{_ss_scores_label} player scores", 1))
+                _ss_scores_warned = True
+            ss_scores_complete = ss_scores_bg.exc is None and _ss_scores_status.get("complete", False)
             if ss_scores_bg.exc is not None:
                 print(f"ScoreSaber プレイヤースコア取得エラー（続行）: {ss_scores_bg.exc}")
-            elif options.ss_fetch_all and _ss_scores_status.get("complete"):
+                _ss_cause = (str(ss_scores_bg.exc).splitlines() or [""])[0] or type(ss_scores_bg.exc).__name__
+                _add_warning(f"ScoreSaber PPv2.9 player scores could not be updated ({_ss_cause[:160]}).")
+                _ss_scores_warned = True
+            elif fetch_v2 and options.ss_fetch_all and _ss_scores_status.get("complete"):
                 # 全件取得が途中で止まった回（429・通信の失敗）は「全件取得済み」にしない
                 _set_service_reconcile_state("scoresaber", steam_id, full_scan_at=_dt_to_utc_z(datetime.utcnow()))
         except Exception as exc:  # noqa: BLE001
             _rethrow_if_cancelled(exc)
             pass
+
+    # AccSaber の国別順位にも今回のプロフィールを使用する。
+    ppv3 = PPv3Result(status="skipped")
+    if fetch_v3:
+        print("8.5 ScoreSaber PPv3...")
+        try:
+            ppv3 = _ss_collect_ppv3(
+                scoresaber_id,
+                steam_id,
+                session,
+                step=lambda frac, message: _step(0.37 + 0.22 * max(0.0, min(1.0, frac)), message),
+                fetch_ranked_maps=options.fetch_ss_ranked_maps,
+                fetch_player=options.fetch_scoresaber,
+                fetch_star_stats=options.fetch_ss_star_stats,
+                fetch_until=_FULL_FETCH_UNTIL if options.ss_fetch_all else options.ss_fetch_until,
+                add_warning=_add_warning,
+            )
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and str(exc) == "SNAPSHOT_CANCELLED":
+                raise
+            message = f"ScoreSaber PPv3 player stats could not be fetched ({exc})."
+            _add_warning(message)
+            ppv3 = PPv3Result(status="failed", errors=[message])
+
+        scoresaber_name = ppv3.name or scoresaber_name
+        scoresaber_country = ppv3.country or scoresaber_country
+        if not fetch_v2 and options.fetch_ss_ranked_maps:
+            # 履歴は方式に関係なく使用する。PPv2 の譜面一覧が無くても照合できるよう、PPv3 の一覧を取得した後に行う
+            _update_ss_reweight_history(0.59)
+        if not fetch_v2:
+            # v2 のスコア一覧の総件数（ランク外を含む）。v1 の totalPlayCount と同じ値であることを実際の応答で確認済み
+            scoresaber_total_play_count = ppv3.total_play_count
 
     accsaber_reloaded_overall_total_maps: Optional[int] = None
     accsaber_reloaded_true_total_maps: Optional[int] = None
@@ -1488,7 +1585,7 @@ def _create_snapshot_for_steam_id(
         print("9.4R AccSaber Reloaded プレイヤーステータス取得...")
         _step(0.62, "Fetching AccSaber Reloaded ranks...")
         accsaber_fetch_status = "ok"
-        _rl_country = (scoresaber_country or "").upper() or None
+        _rl_country = (scoresaber_country or beatleader_country or "").upper() or None
         # API の失敗（例外）だったカテゴリ。None でもここに無ければ、そのカテゴリに登録していないだけ（警告しない）
         _rl_failed_cats: set[str] = set()
         _rl_call_failed = False
@@ -1666,18 +1763,31 @@ def _create_snapshot_for_steam_id(
         else:
             print("9.4R AccSaber Reloaded 取得スキップ（BeatLeader ID / ScoreSaber ID が未取得）")
 
+    _SS_RANKED_WARNING = (
+        "ScoreSaber PPv2.9 ranked maps could not be fetched to the end; star stats could not be created.")
+    # PPv2 の★別統計を作成できないときは、理由を知らせる（スコア側の失敗は、取得時に原因の警告が出ていればそれに任せる）
+    if fetch_v2 and options.fetch_ss_star_stats and scoresaber_id:
+        if not ss_ranked_status["complete"]:
+            _add_warning(_SS_RANKED_WARNING)
+        if not ss_scores_complete and not _ss_scores_warned:
+            _add_warning(
+                "ScoreSaber PPv2.9 player scores could not be fetched to the end; star stats could not be created."
+            )
+
     # ScoreSaber / BeatLeader のスコア一覧から★別統計を集計する（失敗した場合は空リスト）。
-    if options.fetch_ss_star_stats:
+    if fetch_v2 and options.fetch_ss_star_stats and ss_scores_complete and ss_ranked_status["complete"]:
         try:
             print("9.5 ScoreSaber ★別統計集計...")
             _step(0.70, "Collecting ScoreSaber star stats...")
             if not scoresaber_id:
                 star_stats: list[StarClearStat] = []
-            elif options.fetch_ss_ranked_maps and options.fetch_scoresaber:
+            elif options.fetch_ss_ranked_maps:
                 # この回でランク譜面とスコアを取得済みなので、API を呼ばずキャッシュから作る
                 star_stats = _ss_star_stats_from_cache(scoresaber_id)
             else:
-                star_stats = _collect_star_stats_from_scoresaber(scoresaber_id, session)
+                star_stats = _collect_star_stats_from_scoresaber(scoresaber_id, session, ss_ranked_status)
+                if not star_stats and not ss_ranked_status["complete"]:
+                    _add_warning(_SS_RANKED_WARNING)
         except Exception as exc:  # noqa: BLE001
             _rethrow_if_cancelled(exc)
             print("★別統計の集計に失敗しました。")
@@ -1719,8 +1829,8 @@ def _create_snapshot_for_steam_id(
     # 古いスコアの pp や★が後から変わった（PP の作り直しなど）とみて、ランク譜面とスコアを全件取り直す。
     # ★統計が空（集計に失敗）のときは、ずれではなく失敗なので取り直さない。
     if (
-        options.fetch_scoresaber and options.fetch_ss_star_stats and scoresaber_id
-        and scoresaber_pp is not None and ss_pp_fresh and star_stats
+        fetch_v2 and options.fetch_ss_star_stats and scoresaber_id
+        and scoresaber_pp is not None and star_stats
     ):
         ss_local_pp_total = _sum_pp_contribution(star_stats)
         ss_pp_drift = abs(float(scoresaber_pp) - ss_local_pp_total)
@@ -1927,9 +2037,19 @@ def _create_snapshot_for_steam_id(
         accsaber_reloaded_level_title=accsaber_reloaded_level_title,
         star_stats=star_stats,
         beatleader_star_stats=beatleader_star_stats,
+        # ScoreSaber PPv3
+        scoresaber_v3_pp=ppv3.pp,
+        scoresaber_v3_rank_global=ppv3.rank_global,
+        scoresaber_v3_rank_country=ppv3.rank_country,
+        scoresaber_v3_average_ranked_acc=ppv3.average_ranked_acc,
+        scoresaber_v3_ranked_play_count=ppv3.ranked_play_count,
+        scoresaber_v3_star_stats=ppv3.star_stats,
+        scoresaber_v3_fetch_status=ppv3.status,
+        # 値を表示できるときの注意（件数の不一致）も残す。status が ok なら失敗ではない
+        scoresaber_v3_fetch_errors=ppv3.errors + ppv3.warnings,
     )
     print("10.1 スナップショットオブジェクト構築完了。")
-    _step(0.90, "Saving snapshot...")
+    _step(0.98, "Saving snapshot...")
     snapshot.warnings = _warnings
 
     if snapshot_dir is not None:
