@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt, QTimer, QSize, QEvent, QPoint
 from PySide6.QtGui import QColor, QIcon, QPalette
 from . import snapshot_choices, ss_realm
 from .tooltips import COMPARE_TITLE, SPP_TOOLTIP, add_language_listener, make_label, set_spp_header_tooltips, set_text, set_tooltip, set_window_title, term, ui_text
-from .numfmt import fmt, trunc, trunc_int
+from .numfmt import MISSING, fmt, or_missing, trunc, trunc_int
 from .theme import (
     detect_system_dark,
     label_cell_color,
@@ -2074,9 +2074,9 @@ class SnapshotCompareDialog(QDialog):
                 extra_numeric = value[2] if len(value) >= 3 else None
                 extra_label = value[3] if len(value) >= 4 else ""
                 text = "" if display is None else str(display)
-                return numeric, text, extra_numeric, str(extra_label or "")
+                return numeric, or_missing(text), extra_numeric, str(extra_label or "")
             if value is None:
-                return None, "", None, ""
+                return None, MISSING, None, ""
             if isinstance(value, int):
                 return value, f"{value:,}", None, ""
             if isinstance(value, float):
@@ -2090,7 +2090,7 @@ class SnapshotCompareDialog(QDialog):
         table.setItem(row, 2, QTableWidgetItem(text_a))
         table.setItem(row, 3, QTableWidgetItem(text_b))
 
-        diff_item = QTableWidgetItem("")
+        diff_item = QTableWidgetItem(MISSING)
         # diff_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         if isinstance(a_numeric, (int, float)) and isinstance(b_numeric, (int, float)):
             # Rank 系の指標は「数値が小さいほど良い」ので符号を反転させる。
@@ -2152,7 +2152,7 @@ class SnapshotCompareDialog(QDialog):
         # AccSaber 比較グリッドのデータをクリア
         for _r in range(4):
             for _c in range(16):
-                self.acc_cmp_table.setItem(_r, _c, QTableWidgetItem(""))
+                self.acc_cmp_table.setItem(_r, _c, QTableWidgetItem(MISSING if _c else ""))
 
         if snap_a is None or snap_b is None:
             set_window_title(self, *COMPARE_TITLE)
@@ -2398,18 +2398,6 @@ class SnapshotCompareDialog(QDialog):
         ss_plays_a = ss_realm.snapshot_value(snap_a, "ranked_play_count", mode_a)
         ss_plays_b = ss_realm.snapshot_value(snap_b, "ranked_play_count", mode_b)
 
-        def _mark_missing(table, row, cols):
-            """PPv3 の値が無いセルを「—」にする（0 や PPv2.9 の値は表示しない）。"""
-            if self._pp_mode != ss_realm.PPV3:
-                return
-            for col in cols:
-                item = table.item(row, col)
-                if item is None:
-                    item = QTableWidgetItem("")
-                    table.setItem(row, col, item)
-                if item.text() in ("", "-"):
-                    item.setText("—")
-
         # SS / BL Ranked Play Count の母数（star_stats の map_count 合計）
         _ss_ranked_total_a = sum(s.map_count for s in ss_stats_a)
         _ss_ranked_total_b = sum(s.map_count for s in ss_stats_b)
@@ -2425,18 +2413,15 @@ class SnapshotCompareDialog(QDialog):
             # Reuse the existing per-cell gradient delegate; keep Diff untouched.
             for col, value, total in zip((2, 3), values, totals):
                 item = self.table.item(row, col)
-                if value is None:
-                    item.setText("—")
-                elif total > 0:
+                if value is not None and total > 0:
                     item.setData(Qt.ItemDataRole.UserRole, max(0.0, min(1.0, value / total)))
                     item.setData(Qt.ItemDataRole.UserRole + 1, True)
             if any(value is None for value in values):
-                self.table.item(row, 4).setText("—")
+                self.table.item(row, 4).setText(MISSING)
 
         # ScoreSaber
         _ss_grp_start = row_main
         self._set_row(self.table, row_main, "[SS] PP", ss_realm.snapshot_value(snap_a, "pp", mode_a), ss_realm.snapshot_value(snap_b, "pp", mode_b))
-        _mark_missing(self.table, row_main, (2, 3, 4))
         row_main += 1
 
         row_main = _set_combined_rank_row(
@@ -2449,7 +2434,6 @@ class SnapshotCompareDialog(QDialog):
             snap_b.scoresaber_country,
             ss_realm.snapshot_value(snap_b, "rank_country", mode_b),
         )
-        _mark_missing(self.table, row_main - 1, (2, 3, 4))
 
         self._set_row(
             self.table,
@@ -2458,7 +2442,6 @@ class SnapshotCompareDialog(QDialog):
             (trunc(ss_acc_a, 2), f"{fmt(ss_acc_a, 2)}%") if ss_acc_a is not None else None,
             (trunc(ss_acc_b, 2), f"{fmt(ss_acc_b, 2)}%") if ss_acc_b is not None else None,
         )
-        _mark_missing(self.table, row_main, (2, 3, 4))
         row_main += 1
 
         self._set_row(
@@ -2477,7 +2460,6 @@ class SnapshotCompareDialog(QDialog):
             _ranked_play_val(ss_plays_a, _ss_ranked_total_a),
             _ranked_play_val(ss_plays_b, _ss_ranked_total_b),
         )
-        _mark_missing(self.table, row_main, (2, 3, 4))
         _set_ratio_bars(row_main, (ss_plays_a, ss_plays_b),
                         (_ss_ranked_total_a, _ss_ranked_total_b))
         row_main += 1
@@ -2560,9 +2542,6 @@ class SnapshotCompareDialog(QDialog):
                           (trunc(av, 2), fmt(av, 2, comma=True)) if av is not None else None,
                           (trunc(bv, 2), fmt(bv, 2, comma=True)) if bv is not None else None)
             _set_ratio_bars(row_main, (av, bv), (limit, limit))
-            for col, value in ((2, av), (3, bv), (4, av if bv is not None else None)):
-                if value is None:
-                    self.table.item(row_main, col).setText("—")
             row_main += 1
         # BeatLeader グループ: 先頭行に BL アイコンをスパン
         _grp_bl = QTableWidgetItem("")
@@ -2574,7 +2553,7 @@ class SnapshotCompareDialog(QDialog):
 
         def _format_playtime(minutes: int | None) -> str:
             if minutes is None:
-                return "—"
+                return MISSING
             hours, remainder = divmod(abs(minutes), 60)
             sign = "−" if minutes < 0 else ""
             return ui_text(f"{sign}{hours:,}h {remainder}m", f"{sign}{hours:,}時間 {remainder}分")
@@ -2586,7 +2565,7 @@ class SnapshotCompareDialog(QDialog):
             (minutes_a, _format_playtime(minutes_a)),
             (minutes_b if _same_player else None, _format_playtime(minutes_b)),
         )
-        diff_text = "—"
+        diff_text = MISSING
         if _same_player and minutes_a is not None and minutes_b is not None:
             diff = minutes_b - minutes_a
             diff_text = ("+" if diff >= 0 else "") + _format_playtime(diff)
@@ -2697,8 +2676,8 @@ class SnapshotCompareDialog(QDialog):
                 _lv_diff = _xp_lv_b - _xp_lv_a
                 _diff_item = self.table_acc.item(r, 4)
                 if _diff_item is not None:
-                    _base = _diff_item.text()
-                    # XP の差が無い（片方の XP が取れていない）ときは、先頭に空白を付けない
+                    _base = "" if _diff_item.text() == MISSING else _diff_item.text()
+                    # XP の差が無い（片方の XP が取れていない）ときは、欠損記号と先頭の空白を付けない
                     _diff_item.setText(f"{_base} (Lv{_lv_diff:+d})" if _base else f"(Lv{_lv_diff:+d})")
             return r + 1
 
@@ -2839,12 +2818,12 @@ class SnapshotCompareDialog(QDialog):
 
                 # col 1/2/3: A AP / B AP / ΔAP
                 def _ap_item(ap):
-                    it = QTableWidgetItem(f"{fmt(ap, 2, comma=True)}" if ap is not None else "")
+                    it = QTableWidgetItem(f"{fmt(ap, 2, comma=True)}" if ap is not None else MISSING)
                     it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     return it
                 self.acc_cmp_table.setItem(row, 1, _ap_item(ap_a))
                 self.acc_cmp_table.setItem(row, 2, _ap_item(ap_b))
-                delta_ap_item = QTableWidgetItem("")
+                delta_ap_item = QTableWidgetItem(MISSING)
                 delta_ap_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if ap_a is not None and ap_b is not None:
                     d = trunc(ap_b, 2) - trunc(ap_a, 2)
@@ -2861,7 +2840,7 @@ class SnapshotCompareDialog(QDialog):
                 # col 4/5/6: A Rank / B Rank / ΔRank
                 def _rank_text(rank_g, rank_c, country):
                     if rank_g is None:
-                        return ""
+                        return MISSING
                     t = f"{rank_g:,}"
                     if rank_c is not None:
                         flag = _country_flag(country)
@@ -2878,7 +2857,7 @@ class SnapshotCompareDialog(QDialog):
                 item_rb = QTableWidgetItem(_rank_text(rank_g_b, rank_c_b, country_b))
                 item_rb.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.acc_cmp_table.setItem(row, 5, item_rb)
-                delta_rank_item = QTableWidgetItem("")
+                delta_rank_item = QTableWidgetItem(MISSING)
                 delta_rank_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if rank_g_a is not None and rank_g_b is not None:
                     dr = rank_g_a - rank_g_b  # rank は小さいほど良いので逆向き
@@ -2910,18 +2889,19 @@ class SnapshotCompareDialog(QDialog):
                 # col 7/8/9: A Play Count / B Play Count / ΔPlay Count（バー付き）
                 def _play_item(plays, plays_total, cat_key):
                     if plays is None:
-                        return QTableWidgetItem("")
-                    play_text = f"{plays:,}/{plays_total:,}" if plays_total else f"{plays:,}"
+                        play_text = MISSING
+                    else:
+                        play_text = f"{plays:,}/{plays_total:,}" if plays_total else f"{plays:,}"
                     it = QTableWidgetItem(play_text)
                     it.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-                    if plays_total and plays_total > 0:
+                    if plays is not None and plays_total and plays_total > 0:
                         color = ACC_PLAY_COLORS.get(cat_key, QColor(128, 128, 128, 160))
                         it.setData(Qt.ItemDataRole.UserRole, min(1.0, plays / plays_total))
                         it.setData(Qt.ItemDataRole.UserRole + 1, color)
                     return it
                 self.acc_cmp_table.setItem(row, 7, _play_item(plays_a, plays_total_a, cat_key_a))
                 self.acc_cmp_table.setItem(row, 8, _play_item(plays_b, plays_total_b, cat_key_a))
-                delta_play_item = QTableWidgetItem("")
+                delta_play_item = QTableWidgetItem(MISSING)
                 delta_play_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if plays_a is not None and plays_b is not None:
                     dp = plays_b - plays_a
@@ -2937,15 +2917,14 @@ class SnapshotCompareDialog(QDialog):
 
                 # col 10/11/12: A Avg Acc / B Avg Acc / ΔAvg Acc（パーセンテージバー）
                 def _acc_item(avg_acc):
+                    it = QTableWidgetItem(f"{fmt(avg_acc, 2)}%" if avg_acc is not None else MISSING)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
                     if avg_acc is not None:
-                        it = QTableWidgetItem(f"{fmt(avg_acc, 2)}%")
-                        it.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
                         it.setData(Qt.ItemDataRole.UserRole, avg_acc)
-                        return it
-                    return QTableWidgetItem("")
+                    return it
                 self.acc_cmp_table.setItem(row, 10, _acc_item(avg_acc_a))
                 self.acc_cmp_table.setItem(row, 11, _acc_item(avg_acc_b))
-                delta_acc_item = QTableWidgetItem("")
+                delta_acc_item = QTableWidgetItem(MISSING)
                 delta_acc_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if avg_acc_a is not None and avg_acc_b is not None:
                     da = trunc(avg_acc_b, 2) - trunc(avg_acc_a, 2)
@@ -2962,16 +2941,16 @@ class SnapshotCompareDialog(QDialog):
                 # col 13/14/15: A Skill / B Skill / ΔSkill（Play Count と同じカテゴリ色バー、MAX 100）
                 _skill_color = ACC_PLAY_COLORS.get(cat_key_a, QColor(128, 128, 128, 160))
                 def _skill_item(skill):
-                    if skill is None:
-                        return QTableWidgetItem("")
-                    it = QTableWidgetItem(f"{fmt(skill, 2)}")
+                    it = QTableWidgetItem(f"{fmt(skill, 2)}" if skill is not None else MISSING)
                     it.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    if skill is None:
+                        return it
                     it.setData(Qt.ItemDataRole.UserRole, max(0.0, min(1.0, skill / 100.0)))
                     it.setData(Qt.ItemDataRole.UserRole + 1, _skill_color)
                     return it
                 self.acc_cmp_table.setItem(row, 13, _skill_item(skill_a))
                 self.acc_cmp_table.setItem(row, 14, _skill_item(skill_b))
-                delta_skill_item = QTableWidgetItem("")
+                delta_skill_item = QTableWidgetItem(MISSING)
                 delta_skill_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if skill_a is not None and skill_b is not None:
                     ds = trunc(skill_b, 2) - trunc(skill_a, 2)
@@ -3386,6 +3365,18 @@ class SnapshotCompareDialog(QDialog):
                     diff_sp_item.setText("-")
                 table.setItem(row, 16, diff_sp_item)
 
+            # 値が無いセル（片方・両方の未集計、未取得）は欠損記号にする。0 列と 10 列は★の見出し
+            for col in range(1, table.columnCount()):
+                item = table.item(row, col)
+                if item is None:
+                    item = QTableWidgetItem(MISSING)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                                          if col in (3, 6, 13, 14, 15, 16) else
+                                          Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    table.setItem(row, col, item)
+                elif not item.text():
+                    item.setText(MISSING)
+
         # ScoreSaber 側テーブル
         stars_ss = sorted({s.star for s in ss_stats_a} | {s.star for s in ss_stats_b})
         # ScoreSaber は現在★15が存在しないので、★0〜14 までに限定
@@ -3421,8 +3412,6 @@ class SnapshotCompareDialog(QDialog):
             _set_star_row(self.ss_star_table, row_ss, "Total", ss_clear_total_a, ss_clear_total_b, ss_avg_total_a, ss_avg_total_b, fc_a=ss_fc_total_a, fc_b=ss_fc_total_b, pp_a=ss_pp_total_a, pp_b=ss_pp_total_b, pp_solo_a=ss_sp_total_a, pp_solo_b=ss_sp_total_b)
         elif self._pp_mode == ss_realm.PPV3:
             _set_star_row(self.ss_star_table, 0, "Total", None, None, None, None)
-        for _row in range(self.ss_star_table.rowCount()):
-            _mark_missing(self.ss_star_table, _row, [c for c in range(1, 17) if c != 10])
 
         # BeatLeader 側テーブル
         stars_bl = sorted({s.star for s in bl_stats_a} | {s.star for s in bl_stats_b})

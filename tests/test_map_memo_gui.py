@@ -78,10 +78,10 @@ def rows_of(table, song_hash):
 
 def test_columns_are_consistent():
     cols = {k: v for k, v in vars(pv).items() if k.startswith("_COL_") and isinstance(v, int) and k != "_COL_COUNT"}
-    assert sorted(cols.values()) == list(range(pv._COL_COUNT)) and len(pv._COL_LABELS) == pv._COL_COUNT
+    assert sorted([*cols.values(), *range(pv._STATS_START, pv._COL_COUNT)]) == list(range(pv._COL_COUNT)) and len(pv._COL_LABELS) == pv._COL_COUNT
     assert pv._COL_MEMO == pv._COL_SONG + 1 and pv._COL_LABELS[pv._COL_MEMO] == "Memo"
-    for widths in (pv.PlaylistWindow._DEFAULT_SNAPSHOT_COLUMN_WIDTHS, pv.PlaylistWindow._DEFAULT_MAPS_COLUMN_WIDTHS):
-        assert len(widths) == pv._COL_COUNT
+    assert len(pv.PlaylistWindow._DEFAULT_SNAPSHOT_COLUMN_WIDTHS) == pv._COL_COUNT
+    assert len(pv.PlaylistWindow._DEFAULT_MAPS_COLUMN_WIDTHS) == pv._STATS_START  # 保存済みスコアの列は作成時に幅を決める
 
 
 def test_old_widths_are_kept(win):
@@ -135,17 +135,117 @@ def test_reweight_badge_preserves_memo_and_width(win, tmp_path, monkeypatch, map
         marked = b.entry.mode == "Standard" and b.entry.song_hash in (h(1), h(2))
         assert b.width() == 34
         assert (b.icon().cacheKey() != old) == marked
-        assert ("7.20 → ★8.09" in b.toolTip()) == marked
+        assert ("H ⭐7.20(v2.9)→⭐8.09" in b.toolTip()) == marked
         assert b.view[0] == (b.entry.song_hash == h(1))
         assert ("Practice" in b.toolTip()) == b.view[0]
-    put(win, 1, pv.reweight_lines(changes["Standard"]))
+    put(win, 1, pv.reweight_lines({"Hard": ["⭐7.20(v2.9)", "⭐8.09"]}))
     win._refresh_memo_index()
     saved = next(b for b in buttons if b.entry.song_hash == h(1) and b.entry.mode == "Standard")
-    assert "8.09" in saved.toolTip() and "PPv2.9" not in saved.toolTip()
+    assert "8.09" in saved.toolTip() and "[Reweight history]" not in saved.toolTip()
     assert saved.icon().cacheKey() == pv._memo_icon(True, pv.is_dark(), True).cacheKey()
     path.unlink()
     win._refresh_memo_index()
     assert [b.icon().cacheKey() for b in buttons] == previous
+
+
+def test_reweight_history_without_ppv29_reweight_and_setting(win, tmp_path, monkeypatch):
+    from mybeatsaberstats import ss_reweight_history as history
+    monkeypatch.setattr(pv, "_CACHE_DIR", tmp_path)
+    for folder, stars in ((tmp_path, 9.28), (tmp_path / "scoresaber_r2", 9.21)):
+        folder.mkdir(exist_ok=True)
+        board = {"songHash": h(1), "stars": stars, "ranked": True,
+                 "difficulty": {"difficulty": 9, "gameMode": "SoloStandard"}}
+        (folder / "scoresaber_ranked_maps.json").write_text(json.dumps({"leaderboards": {"1": board}}))
+    fill(win, [entry(1)])
+    win._refresh_memo_index()
+    b = button(win._table, 0)
+    assert "E+⭐9.28(v2.9)→⭐9.21(v3)" in b.toolTip()
+    # 見出しはメモの本文と見分けられるように括弧で囲む
+    from mybeatsaberstats.tooltips import apply_tooltip_language
+    from mybeatsaberstats import tooltips
+    before = tooltips._language
+    try:
+        for code, heading in (("ja", "【リウェイト履歴】"), ("en", "[Reweight history]")):
+            apply_tooltip_language(code)
+            assert f"{heading}\n" in b.toolTip()
+    finally:
+        apply_tooltip_language(before)
+    # PPv2.9 のリウェイトが無くても、v3 だけの変化があれば★と矢印（9.28→9.21 は下がり）を付ける
+    assert b.icon().cacheKey() == pv._memo_icon(False, pv.is_dark(), True, -1).cacheKey()
+    win._preview_entry = entry(1)
+    win._update_preview_reweights()
+    assert not win._preview_reweights.isHidden()
+    history.save_show(False)
+    assert "⭐" not in b.toolTip() and win._preview_reweights.isHidden()
+    history.save_show(True)
+    assert "⭐9.21(v3)" in b.toolTip() and not win._preview_reweights.isHidden()
+
+
+def test_reweight_history_lists_marked_and_unmarked_difficulties(win, tmp_path, monkeypatch):
+    """★マークの対象（PPv2.9 のリウェイト）と v2.9→v3 だけの難易度が混在しても、全難易度を並べる。"""
+    from mybeatsaberstats.ss_reweight_history import HISTORY_FILE_NAME
+    monkeypatch.setattr(pv, "_CACHE_DIR", tmp_path)
+    for folder, stars in ((tmp_path, (3.65, 4.16, 4.13, 5.18)), (tmp_path / "scoresaber_r2", (1.76, 2.79, 2.84, 4.50))):
+        folder.mkdir(exist_ok=True)
+        boards = {f"{n}-{code}": {"songHash": h(n), "stars": star, "ranked": True,
+                                  "difficulty": {"difficulty": code, "gameMode": "SoloStandard"}}
+                  for n in (1, 2) for code, star in zip((1, 3, 5, 7), stars)}
+        (folder / "scoresaber_ranked_maps.json").write_text(json.dumps({"leaderboards": boards}))
+    charts = {h(1): {"Standard": {"Easy": [["2026-12-13", 2.95, 3.65]], "Normal": [["2026-12-13", 3.81, 4.16]],
+                                  "Expert": [["2026-12-13", 5.70, 5.18]]}}}
+    (tmp_path / HISTORY_FILE_NAME).write_text(json.dumps({"charts": charts}))
+    fill(win, [entry(1), entry(2)])
+    win._refresh_memo_index()
+    expected = {
+        h(1): ["Es⭐2.95(v2.9)→⭐3.65→⭐1.76(v3)", "N ⭐3.81(v2.9)→⭐4.16→⭐2.79(v3)",
+               "H ⭐4.13(v2.9)→⭐2.84(v3)", "Ex⭐5.70(v2.9)→⭐5.18→⭐4.50(v3)"],
+        h(2): ["Es⭐3.65(v2.9)→⭐1.76(v3)", "N ⭐4.16(v2.9)→⭐2.79(v3)",
+               "H ⭐4.13(v2.9)→⭐2.84(v3)", "Ex⭐5.18(v2.9)→⭐4.50(v3)"],
+    }
+    for b in (button(win._table, i) for i in range(2)):
+        lines = expected[b.entry.song_hash]
+        assert "\n".join(lines) in b.toolTip()
+        # PPv2.9 のリウェイトが無い譜面にも★を付ける。entry の難易度は Expert+ で、どちらの履歴にも無いので矢印は無い
+        assert b.icon().cacheKey() == pv._memo_icon(False, pv.is_dark(), True).cacheKey()
+        win._preview_entry = b.entry
+        win._update_preview_reweights()
+        texts = [x.text().replace(" →\u00a0", "→") for x in win._preview_reweights._labels]
+        assert [a + b for a, b in zip(texts[::2], texts[1::2])] == lines
+        # メモへの挿入でも全難易度が入る。以前の空白なしで挿入した行も、ツールチップで重複させない
+        history = pv.reweight_history(tmp_path, b.entry.song_hash, "Standard")
+        text = pv.reweight_lines(history)
+        assert len(text.splitlines()) == 4 and "H </color>⭐4.13" in text
+        assert all(pv.in_memo(text, *row) for row in history.items())
+        assert all(pv.in_memo(text.replace(" </color>", "</color>"), *row) for row in history.items())
+
+
+def test_reweight_history_bolds_the_rows_difficulty(win, tmp_path, monkeypatch):
+    """太字にするのは、ペンアイコンがある行の譜面の難易度の 1 行だけ。"""
+    from mybeatsaberstats.ss_reweight_history import HISTORY_FILE_NAME
+    monkeypatch.setattr(pv, "_CACHE_DIR", tmp_path)
+    changes = {name: [["2026-12-13", 7.2, 8.09]] for name in ("Easy", "Hard", "Expert+")}
+    (tmp_path / HISTORY_FILE_NAME).write_text(json.dumps({"charts": {h(1): {"Standard": changes}}}))
+    put(win, 1, "<b>memo</b>")
+    fill(win, [entry(1, "Hard"), entry(1, "ExpertPlus"), entry(1, "Expert")])
+    win._refresh_memo_index()
+    row = "{}⭐7.20(v2.9)→⭐8.09".format
+    buttons = {b.entry.difficulty: b for b in (button(win._table, i) for i in range(3))}
+    for difficulty, bold in (("Hard", "H "), ("ExpertPlus", "E+"), ("Expert", None)):
+        tip = buttons[difficulty].toolTip()
+        for name in ("Es", "H ", "E+"):
+            assert (f"<b>{row(name)}</b>" in tip) == (name == bold)
+            assert row(name) in tip
+    # 難易度だけが違っても、描き直しの比較値は別になる
+    hard = buttons["Hard"]
+    before = hard.view
+    hard.entry = entry(1, "Easy")
+    win._update_memo_button(hard)
+    assert hard.view != before and f"<b>{row('Es')}</b>" in hard.toolTip()
+    # 本文に挿入済みの行は履歴から省き、ほかの行は太字にしない
+    put(win, 1, pv.reweight_lines({"Easy": ["⭐7.20(v2.9)", "⭐8.09"]}))
+    win._refresh_memo_index()
+    assert row("Es") not in hard.toolTip().split("[Reweight history]")[1]
+    assert "<b>" not in hard.toolTip().split("[Reweight history]")[1]
 
 
 def test_sort_arrow_avoids_memo_text(win):
@@ -367,7 +467,7 @@ def ids(table):
 
 
 def export_ids(win):
-    return [int(e.song_name[5:]) for e in win._sort_for_export(win._filtered)]
+    return [int(e.song_name[5:]) for e in win._displayed_entries()]
 
 
 def put_sorted_set(win):
@@ -436,7 +536,7 @@ def test_same_map_difficulties_match_export(win):
         for _ in range(2):
             click_memo(t)
             shown = [t.item(r, pv._COL_SONG).data(Qt.ItemDataRole.UserRole) for r in range(9)]
-            assert all(a is b for a, b in zip(shown, win._sort_for_export(win._filtered)))
+            assert all(a is b for a, b in zip(shown, win._displayed_entries()))
 
 
 def edit(win, table, i, text):
@@ -681,7 +781,7 @@ def test_export_order_and_file_name(win, monkeypatch, tmp_path):
         single.unlink()
         for run in (
             lambda: win._export_per_star_all("t"),
-            lambda: win._export_by_category(list(win._filtered), "t"),
+            lambda: win._export_by_category("t"),
             lambda: win._export_per_period_all("t", period="week"),
             lambda: win._export_per_period_all("t", period="month"),
         ):
@@ -966,3 +1066,54 @@ def test_arrow_keys_in_text_box_move_focus_to_list(win, monkeypatch):
     # ↓ で一覧を動かすと、入力欄のフォーカスを外す
     assert press(Qt.Key.Key_Down) is True and win._table.currentRow() == 1
     assert cleared == [True]
+
+
+@pytest.mark.parametrize("difficulty, v2_events, v3_star, trend", [
+    ("ExpertPlus", [["2026-12-13", 5.0, 6.0]], None, 1),        # 上がり（wiki の旧★ → 新★）
+    ("ExpertPlus", [["2026-12-13", 6.0, 5.0]], None, -1),       # 下がり
+    ("ExpertPlus", [["2026-12-13", 5.0, 6.0]], 5.5, -1),        # v3 の★があれば、直前の v2.9 の★と比べる
+    ("ExpertPlus", [["2025-01-01", 6.0, 5.0], ["2026-12-13", 5.0, 7.0]], None, 1),  # 最後のリウェイトだけを見る
+    ("ExpertPlus", [["2026-12-13", 5.0, 6.0]], 6.004, 0),       # 小数 2 桁の表示が同じなら変化なし
+    ("ExpertPlus", [["2026-12-13", 5.0, 5.0]], None, 0),
+    ("Easy", [["2026-12-13", 5.0, 6.0]], None, 0),              # 選択中の難易度に履歴が無い
+    ("ExpertPlus", [["2026-12-20", 3.5, 3.8]], 3.5, 1),         # v3 適用後のリウェイトは、その旧★と新★
+    ("ExpertPlus", [["2026-12-20", 3.8, 3.5]], 3.5, -1),
+])
+@pytest.mark.parametrize("show", [True, False])
+def test_memo_icon_shows_the_last_reweight_direction(win, tmp_path, monkeypatch, difficulty, v2_events,
+                                                     v3_star, trend, show):
+    from mybeatsaberstats import ss_reweight_history as history
+    monkeypatch.setattr(pv, "_CACHE_DIR", tmp_path)
+    (tmp_path / history.HISTORY_FILE_NAME).write_text(
+        json.dumps({"charts": {h(1): {"Standard": {"Expert+": v2_events}}}}))
+    if v3_star is not None:
+        (tmp_path / "scoresaber_r2").mkdir()
+        (tmp_path / "scoresaber_r2" / "scoresaber_ranked_maps.json").write_text(json.dumps({"leaderboards": {
+            "1": {"songHash": h(1), "stars": v3_star, "ranked": True,
+                  "difficulty": {"difficulty": 9, "gameMode": "SoloStandard"}}}}))
+    monkeypatch.setattr(history, "load_show", lambda: show)
+    item = entry(1)
+    item.difficulty = difficulty
+    fill(win, [item])
+    win._apply_reweight_setting()
+    assert (button(win._table, 0).icon().cacheKey()
+            == pv._memo_icon(False, pv.is_dark(), True, trend).cacheKey())
+
+
+@pytest.mark.parametrize("dark", [True, False])
+def test_memo_icon_star_is_upper_left_and_arrow_is_lower_right(win, dark):
+    """★は左上、矢印は右下に描く。上がりは赤で上が尖り、下がりは青で下が尖る。"""
+    pencil = pv._memo_icon(True, dark).pixmap(96, 96).toImage()
+    plain = pv._memo_icon(True, dark, True).pixmap(96, 96).toImage()
+    pixels = lambda a, b: [(x, y) for x in range(96) for y in range(96) if a.pixel(x, y) != b.pixel(x, y)]
+    star = pixels(plain, pencil)
+    assert star and max(x for x, _ in star) < 48 and max(y for _, y in star) < 48
+    for trend, channel, tip_y, tail_y in ((1, "red", 58, 88), (-1, "blue", 89, 59)):
+        image = pv._memo_icon(True, dark, True, trend).pixmap(96, 96).toImage()
+        changed = set(pixels(image, plain))
+        assert changed and min(x for x, _ in changed) > 50 and min(y for _, y in changed) > 50
+        assert getattr(image.pixelColor(75, 74), channel)() > 200
+        # 軸だけの端より、矢じりのある端の近くの方が横に広い
+        width = lambda y: max(x for x, yy in changed if yy == y) - min(x for x, yy in changed if yy == y)
+        head_y = 73 if trend > 0 else 75
+        assert width(head_y) > width(tail_y) and width(tip_y) <= width(head_y)

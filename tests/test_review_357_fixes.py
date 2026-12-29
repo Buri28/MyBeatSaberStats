@@ -277,7 +277,7 @@ def test_top_skill_value_only_no_trophy(app):
     table = PlayerPPPanel(None, pa.PercentageBarDelegate)
     try:
         table.set_snapshots(snapshot(beatleader_acc_pp=20000.0, beatleader_tech_pp=1200.0, beatleader_pass_pp=None))
-        assert [table.item(r, 1).text() for r in range(3)] == ["20,000.00", "1,200.00", "—"]
+        assert [table.item(r, 1).text() for r in range(3)] == ["20,000.00", "1,200.00", "-"]
         for row in range(2):
             option = QStyleOptionViewItem()
             table._bars[row].initStyleOption(option, table.model().index(row, 1))

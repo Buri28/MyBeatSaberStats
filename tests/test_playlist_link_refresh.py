@@ -10,7 +10,7 @@ import threading
 import time
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -111,14 +111,22 @@ def env(tmp_path, monkeypatch):
     yield cache, make, loads
     for w in windows:
         w.close()
+        # monkeypatch を戻した後に、残った処理が本物の cache へ保存しないようにする
+        w._snapshot_restore_generation += 1
+        w._load_generation += 1
+        w._save_state_after_fill = False
+        w._render_jobs.clear()
         w.deleteLater()
     app.processEvents()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
 
 
 def _settle(w) -> None:
     deadline = time.monotonic() + 20
     QTest.qWait(20)
-    while not w._btn_load.isEnabled() or w._progress_dlg is not None:
+    # 一覧を表示した後も、各サービスの列を裏で埋めている間は待つ
+    while (not w._btn_load.isEnabled() or w._progress_dlg is not None
+           or w._snapshot_refresh_mode is not None or w._render_jobs):
         assert time.monotonic() < deadline, "読み込みが終わらない"
         QTest.qWait(20)
 

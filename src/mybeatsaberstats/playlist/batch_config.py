@@ -46,6 +46,18 @@ class BatchConfig:
     bs_unranked_only: bool = True
     bs_exclude_ai: bool = True
     enabled: bool = True
+    reweight_period: str = ""
+
+    @property
+    def sorts_by_reweight(self) -> bool:
+        return self.sort_mode in ("reweight_asc", "reweight_desc")
+
+    @property
+    def reweight_label(self) -> str:
+        if not self.sorts_by_reweight:
+            return ""
+        arrow = "↓" if self.sort_mode == "reweight_desc" else "↑"
+        return f"★± {self.reweight_period} {arrow}"
 
     def to_dict(self) -> dict:
         """JSON 保存用の辞書へ変換する。"""
@@ -85,7 +97,7 @@ class BatchConfig:
         if self.highest_diff_only:
             filter_parts.append("TopDiff")
         filter_label = "+".join(filter_parts) if filter_parts else "none"
-        sort_label = _display_sort_label(self.sort_mode)
+        sort_label = self.reweight_label or _display_sort_label(self.sort_mode)
         query_tag = f" 🔍\"{self.song_filter}\"" if self.song_filter else ""
         if self.source in ("rl", "acc"):
             return f"{self.label}  [{src} / {filter_label} / {self.split_mode} / {sort_label}]{query_tag}"
@@ -153,6 +165,12 @@ def _display_sort_label(sort_mode: str) -> str:
         "date_asc": "Date↑",
         "duration_desc": "Len↓",
         "duration_asc": "Len↑",
+        "njs_desc": "NJS↓",
+        "njs_asc": "NJS↑",
+        "nps_desc": "NPS↓",
+        "nps_asc": "NPS↑",
+        "bpm_desc": "BPM↓",
+        "bpm_asc": "BPM↑",
         "bl_watched_desc": "BLWatched↓",
         "bl_watched_asc": "BLWatched↑",
         "bl_mapper_played_desc": "MapperPlayed↓",
@@ -173,5 +191,16 @@ def _display_sort_label(sort_mode: str) -> str:
         "author_asc": "Author↑",
         "playtime_desc": "Played↓",
         "playtime_asc": "Played↑",
+        **{f"{svc}_fc_{d}": label + " FC" + arrow
+           for svc, label in (("ss", "SS"), ("bl", "BL"), ("rl", "AccSaber"))
+           for d, arrow in (("asc", "↑"), ("desc", "↓"))},
+        "ss_miss_desc": "SS Miss↓",
+        "ss_miss_asc": "SS Miss↑",
+        "bl_miss_desc": "BL Miss↓",
+        "bl_miss_asc": "BL Miss↑",
+        "rl_miss_desc": "AccSaber Miss↓",
+        "rl_miss_asc": "AccSaber Miss↑",
+        "mods_desc": "Mods↓",
+        "mods_asc": "Mods↑",
     }
     return labels.get(sort_mode, sort_mode)

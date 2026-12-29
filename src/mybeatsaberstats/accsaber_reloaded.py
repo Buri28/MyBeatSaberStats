@@ -15,7 +15,7 @@ from .api_error_log import log_api_failure
 from .beatsaver_cache import BEATSAVER_API_BASE
 from .snapshot import BASE_DIR
 from .http_client import make_session
-from .fileio import atomic_write_bytes, atomic_write_text
+from .fileio import atomic_write_bytes, atomic_write_text, mark_now, recently_marked
 
 BASE_URL = "https://api.accsaberreloaded.com/v1"
 
@@ -570,6 +570,7 @@ def _merge_all_maps_with_recent_batches(
 
     recent_batches = _iter_recent_batches_since(since, session)
     if not recent_batches:
+        mark_now(_batch_check_file(), "checked_at")
         return cached_maps
 
     recent_codes: List[str] = []
@@ -585,6 +586,7 @@ def _merge_all_maps_with_recent_batches(
             recent_codes.append(code)
 
     if not recent_codes:
+        mark_now(_batch_check_file(), "checked_at")
         return cached_maps
 
     merged_by_map_id: Dict[str, Dict] = {}
@@ -655,6 +657,38 @@ def _merge_all_maps_with_recent_batches(
             batches_merged_at=prev_merged_at,
         )
     return merged_maps
+
+
+def _batch_check_file() -> Path:
+    """recent batch を最後に確認した時刻の記録（新しい batch が無いと全マップキャッシュは書き換わらないため）。"""
+    return _ALL_MAPS_CACHE_FILE.with_name("accsaber_reloaded_batch_check.json")
+
+
+def update_all_maps_cache_if_stale(session: Optional[requests.Session] = None) -> bool:
+    """保存済みの全マップが古いときだけ、recent batch を取り込む。書き換えたら True。
+
+    プレイリストの表示は保存済みの全マップだけを使用し、表示のたびには通信しない。通常は Snapshot の取得が
+    全マップを更新する。Snapshot を取得していない間も新しい譜面が載るよう、最後の全件取得・batch の確認から
+    _ALL_MAPS_CACHE_TTL_HOURS を過ぎている場合に 1 回だけ確認する。
+    """
+    payload = _load_all_maps_cache_payload()
+    if not isinstance(payload.get("maps"), list):
+        return False
+    now = datetime.now(timezone.utc)
+    for key in ("fetched_at", "batches_merged_at"):
+        updated_at = _parse_utc_timestamp(payload.get(key))
+        if updated_at is not None and (now - updated_at).total_seconds() < _ALL_MAPS_CACHE_TTL_HOURS * 3600:
+            return False
+    if recently_marked(_batch_check_file(), "checked_at", _ALL_MAPS_CACHE_TTL_HOURS):
+        return False
+    try:
+        before = _ALL_MAPS_CACHE_FILE.stat()
+        _merge_all_maps_with_recent_batches(session or make_session())
+        after = _ALL_MAPS_CACHE_FILE.stat()
+    except Exception as exc:  # noqa: BLE001
+        log_api_failure("accsaber_reloaded", "update_all_maps_cache_if_stale", "recent batch check failed", exc)
+        return False
+    return (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size)
 
 
 def load_all_maps_with_recent_batch_fallback(
@@ -1860,6 +1894,18 @@ def fetch_all_maps_full(
         session = make_session()
 
     return _fetch_all_maps_via_difficulties(session, on_progress)
+
+
+def fetch_and_store_all_maps(session: requests.Session, on_progress=None) -> List[Dict]:
+    """保存済みの全マップが無いときに全件を取得する。最後まで取得できたら保存し、次回は保存済みを使用する。"""
+    all_maps = fetch_all_maps_full(session=session, on_progress=on_progress)
+    if all_maps and _is_full_fetch_complete(all_maps):
+        try:
+            _save_all_maps_cache(all_maps)
+            _record_full_fetch_result("complete")
+        except OSError as exc:
+            log_api_failure("accsaber_reloaded", "fetch_and_store_all_maps", "failed to save the map cache", exc)
+    return all_maps
 
 
 def fetch_player_scored_diff_ids(

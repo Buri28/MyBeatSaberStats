@@ -16,7 +16,9 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
+from weakref import WeakMethod
 
+from . import settings_store
 from . import ss_reweights as sr
 from .ss_realm import REALM_PPV2, REALM_PPV3, realm_cache_dir
 
@@ -24,6 +26,15 @@ HISTORY_FILE_NAME = "scoresaber_reweight_history.json"
 DIFFICULTY_ORDER = ("Easy", "Normal", "Hard", "Expert", "Expert+")
 _DIFFICULTY_NAMES = {1: "Easy", 3: "Normal", 5: "Hard", 7: "Expert", 9: "Expert+"}
 _ROW_KEYS = ("name", "difficulty", "mapper", "old", "new")
+# 履歴の行の難易度名（MapMemo のツールチップで長くならないように短くする。MapMemo と同じ表記）。
+# 1 文字の N と H は、2 文字の難易度と★の位置が揃うように空白を付ける
+SHORT_NAMES = {"Easy": "Es", "Normal": "N ", "Hard": "H ", "Expert": "Ex", "Expert+": "E+"}
+SHOW_KEY = "show_reweight_history"
+EXPANDED_KEY = "reweight_history_expanded"
+#: ★の増減の時期で、v3 の適用をまとめた値。ほかの時期は "YYYY-MM"
+PPV3_PERIOD = "v3"
+# PPv3 の開始日（公式 API https://scoresaber.com/api/v2/realms の PPv3 の startDate）。これ以後のリウェイトは v3 にまとめる
+PPV3_START = "2026-12-14"
 
 
 def _dict(value: object) -> dict:
@@ -252,21 +263,63 @@ def update_reweight_history(
 # ---------------------------------------------------------------- 参照（画面から呼ぶ。通信しない）
 
 _loaded: tuple = (None, {})
+_months: dict = {}
 
 
 def load_charts(cache_dir: Path) -> dict:
     """一覧では更新時に一度だけファイルを確認し、全行で同じ索引を参照する。"""
-    global _loaded
+    global _loaded, _months
     path = Path(cache_dir) / HISTORY_FILE_NAME
     try:
         stat = path.stat()
         key = (str(path), stat.st_mtime_ns, stat.st_size)
         if _loaded[0] != key:
             data = json.loads(path.read_text(encoding="utf-8"))
+            _months = _page_months(_dict(_dict(data).get("pages")))
             _loaded = (key, _dict(_dict(data).get("charts")))
     except (OSError, ValueError):
         return {}
     return _loaded[1]
+
+
+def _page_months(pages: dict) -> dict[str, bool]:
+    """v3 の適用より前のページがある月 {"YYYY-MM": 全体リウェイトを含むか}。"""
+    months: dict[str, bool] = {}
+    for page in pages.values():
+        page = _dict(page)
+        day = page.get("date")
+        if isinstance(day, str) and day < PPV3_START:
+            months[day[:7]] = months.get(day[:7], False) or bool(page.get("global"))
+    return months
+
+
+def load_periods(cache_dir: Path) -> list[tuple[str, bool]]:
+    """選べる時期 [(時期, 全体リウェイトを含むか)]。新しい順で、先頭は v3。記録も PPv3 の★も無ければ空。"""
+    load_charts(cache_dir)
+    months = _months if (Path(cache_dir) / HISTORY_FILE_NAME).exists() else {}
+    if not months and not load_stars(cache_dir)[1]:
+        return []
+    return [(PPV3_PERIOD, False), *sorted(months.items(), reverse=True)]
+
+
+def star_delta(charts: dict, stars: tuple[dict, dict], period: str,
+               song_hash: str, mode: str, difficulty: str) -> Optional[float]:
+    """時期の★の増減。その時期にリウェイトが無い・値がそろわないときは None。
+
+    v3 は「現在の PPv3 の★ − v3 適用直前の PPv2.9 の★（保存済みの PPv2.9 の★）」。
+    月は、その月の最後の新★ − 最初の旧★。
+    """
+    name = "Expert+" if difficulty == "ExpertPlus" else difficulty
+    if period == PPV3_PERIOD:
+        key = ((song_hash or "").upper(), mode)
+        old, new = (values.get(key, {}).get(name) for values in stars)
+    else:
+        rows = [row for row in lookup_chart(charts, song_hash, mode).get(name, [])
+                if row[0][:7] == period and row[0] < PPV3_START]
+        old, new = (rows[0][1], rows[-1][2]) if rows else (None, None)
+    if old is None or new is None:
+        return None
+    return round(new - old, 2) + 0.0  # -0.0 は 0.0 にする
 
 
 def lookup_chart(charts: dict, song_hash: str, mode: str) -> dict[str, list]:
@@ -298,3 +351,128 @@ def star_chain(events: list) -> list[str]:
             chain.append(f"{old:.2f}")
         chain.append(f"{new:.2f}")
     return chain
+
+
+# ---------------------------------------------------------------- 現在の★と合わせた「リウェイト履歴」
+
+_stars_loaded: dict = {}
+
+
+def _load_stars_file(path: Path) -> dict:
+    """ランク譜面キャッシュを {(ハッシュ, モード): {難易度: ★}} にする。変わっていないファイルは読み直さない。"""
+    try:
+        stat = path.stat()
+        key = (stat.st_mtime_ns, stat.st_size)
+        cached = _stars_loaded.get(str(path))
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        boards = _dict(_dict(json.loads(path.read_bytes())).get("leaderboards"))
+    except (OSError, ValueError):
+        return {}
+    result: dict = {}
+    for lb in boards.values():
+        lb = _dict(lb)
+        diff = _dict(lb.get("difficulty"))
+        name = _DIFFICULTY_NAMES.get(diff.get("difficulty"))
+        stars = lb.get("stars")
+        song_hash = str(lb.get("songHash") or "").upper()
+        mode = str(diff.get("gameMode") or "").removeprefix("Solo")
+        if (name and song_hash and mode and lb.get("ranked") is True
+                and isinstance(stars, (int, float)) and stars > 0):
+            result.setdefault((song_hash, mode), {})[name] = stars
+    _stars_loaded[str(path)] = (key, result)
+    return result
+
+
+def load_stars(cache_dir: Path) -> tuple[dict, dict]:
+    """保存済みの現在の★（PPv2.9, PPv3）。通信しない。取得していない方は空。"""
+    return tuple(_load_stars_file(realm_cache_dir(Path(cache_dir), realm) / "scoresaber_ranked_maps.json")
+                 for realm in (REALM_PPV2, REALM_PPV3))
+
+
+def lookup_history(charts: dict, stars: tuple[dict, dict], song_hash: str, mode: str) -> dict[str, list[str]]:
+    """難易度ごとの表示項目（例：["⭐4.59(v2.9)", "⭐5.21", "⭐3.46(v3)"]）。Easy → Expert+ の順。
+
+    PPv2.9 のリウェイトが無い難易度は「PPv2.9 の★、PPv3 の★」。両方そろわなければ出さない。
+    鉛筆の★マークも、この結果がある譜面に付ける。
+    PPv3 の★が無い難易度には (v3) の項を付けない。
+    """
+    events = lookup_chart(charts, song_hash, mode)
+    key = ((song_hash or "").upper(), mode)
+    old, new = (values.get(key, {}) for values in stars)
+    result: dict[str, list[str]] = {}
+    for name in DIFFICULTY_ORDER:
+        if name in events:
+            chain = star_chain(events[name])
+        elif name in old and name in new:
+            chain = [f"{old[name]:.2f}"]
+        else:
+            continue
+        parts = [f"⭐{value}" for value in chain]
+        parts[0] += "(v2.9)"
+        if name in new:
+            parts.append(f"⭐{new[name]:.2f}(v3)")
+        result[name] = parts
+    return result
+
+
+def star_trend(parts: Optional[list[str]], events: Optional[list] = None) -> int:
+    """lookup_history の 1 難易度分で、最後のリウェイトの向き（1：上がり、-1：下がり、0：変化なし・履歴なし）。
+
+    最後の 2 つの値を比べる。(v3) があれば直前の PPv2.9 の★と v3 の★、無ければ最後のリウェイトの旧★と新★。
+    ただし v3 の適用後にもリウェイトがあれば（events はその難易度の [[日付, 旧★, 新★], …]）、その旧★と新★を比べる。
+    値は表示と同じ小数 2 桁。
+    """
+    if events and events[-1][0] >= PPV3_START:
+        old, new = (float(f"{value:.2f}") for value in events[-1][1:])
+    elif not parts or len(parts) < 2:
+        return 0
+    else:
+        old, new = (float(part.lstrip("⭐").split("(")[0]) for part in parts[-2:])
+    return (new > old) - (new < old)
+
+
+def reweight_history(cache_dir: Path, song_hash: str, mode: str) -> dict[str, list[str]]:
+    return lookup_history(load_charts(cache_dir), load_stars(cache_dir), song_hash, mode)
+
+
+# ---------------------------------------------------------------- 表示の ON / OFF
+
+def load_show() -> bool:
+    """リウェイト履歴を詳細欄・ツールチップに出すか。既定は ON。"""
+    return settings_store.load_settings().get(SHOW_KEY) is not False
+
+
+def load_expanded() -> bool:
+    """詳細欄のリウェイト履歴を開いて出すか。既定は開く。"""
+    return settings_store.load_settings().get(EXPANDED_KEY) is not False
+
+
+def save_expanded(expanded: bool) -> None:
+    settings_store.save_settings({EXPANDED_KEY: bool(expanded)})
+
+
+_listeners: list[WeakMethod] = []
+
+
+def add_listener(method: Callable[[], None]) -> None:
+    _listeners.append(WeakMethod(method))
+
+
+def save_show(enabled: bool) -> None:
+    if bool(enabled) == load_show():
+        return
+    settings_store.save_settings({SHOW_KEY: bool(enabled)})
+    from shiboken6 import isValid
+    from PySide6.QtCore import QObject
+
+    for ref in list(_listeners):
+        method = ref()
+        owner = getattr(method, "__self__", None)
+        if method is None or (isinstance(owner, QObject) and not isValid(owner)):
+            _listeners.remove(ref)
+            continue
+        try:
+            method()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[reweight_history] failed to apply the setting: {exc!r}")

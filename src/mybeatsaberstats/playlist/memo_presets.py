@@ -2,7 +2,7 @@
 import json
 import math
 
-from ..ss_reweight_history import star_chain
+from ..ss_reweight_history import SHORT_NAMES
 from ..ss_realm import mode_cache_dir
 
 COLORS = {"Easy": "#35C878", "Normal": "#429AFF", "Hard": "#FF962E",
@@ -87,7 +87,16 @@ def ranked_lines(cache, digest, mode, pp_mode):
     return "\n".join(f"{colored(name)} ⭐{ratings[name]:.2f}" for name in COLORS if name in ratings)
 
 
-def reweight_lines(events):
-    """リウェイトの推移（ss_reweight_history.chart_history の値）を、メモに入れる形にする。"""
-    return "\n".join(colored(name) + "→".join(f"⭐{star}" for star in star_chain(changes))
-                     for name, changes in events.items())
+def reweight_lines(history):
+    """リウェイト履歴（ss_reweight_history.lookup_history の値）を、メモに入れる形にする。"""
+    return "\n".join(f"<color={COLORS[name]}>{SHORT_NAMES[name]}</color>" + "→".join(parts)
+                     for name, parts in history.items())
+
+
+def in_memo(body, name, parts):
+    """メモの本文に同じ推移があるか。以前の形式（N・H の後の空白なし、難易度名の省略・(v2.9) なし）で挿入した行も対象にする。"""
+    line = reweight_lines({name: parts})
+    if line in body or line.replace(" </color>", "</color>") in body:
+        return True
+    old = colored(name) + "→".join(part.removesuffix("(v2.9)") for part in parts)
+    return not parts[-1].endswith("(v3)") and old in body

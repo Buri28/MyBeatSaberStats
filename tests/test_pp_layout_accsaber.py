@@ -86,7 +86,7 @@ def test_compare_fit_legacy_missing_resize_and_manual_rows(tmp_path):
             d.combo_a.setCurrentIndex(1);d.combo_b.setCurrentIndex(0);QTest.qWait(30)
             for t in (d.table,d.table_acc,d.ss_star_table,d.bl_star_table):
                 assert t.verticalScrollBar().maximum()==0, (t is d.table, t is d.table_acc, t.rowCount(), t.rowHeight(0), t.viewport().height(), d._metric_vsplitter.sizes())
-            assert [d.table.item(13,c).text() for c in (2,3,4)]==['—','0.00','—']
+            assert [d.table.item(13,c).text() for c in (2,3,4)]==['-','0.00','-']
             d.resize(1000,650);QTest.qWait(50)
             for t in (d.table,d.table_acc,d.ss_star_table,d.bl_star_table):
                 t.scrollToBottom();app.processEvents()

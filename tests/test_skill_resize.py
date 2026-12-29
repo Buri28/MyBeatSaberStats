@@ -129,7 +129,7 @@ def test_component_mapping_and_title(app, tmp_path):
             d._update_view2()
             rows = [r for r in range(d.table.rowCount()) if d.table.item(r, 1).text() in dict(PP_FIELDS)]
             assert [d.table.item(r, 1).text() for r in rows] == ['Acc PP', 'Tech PP', 'Pass PP']
-            assert [d.table.item(r, 4).text() for r in rows] == ['+7,250.00', '-600.00', '—']
+            assert [d.table.item(r, 4).text() for r in rows] == ['+7,250.00', '-600.00', '-']
             assert d.table.item(rows[0], 4).background().color() == theme.diff_positive_bg()
             assert d.table.item(rows[1], 4).background().color() == theme.diff_negative_bg()
             for row, ratio_a, ratio_b in zip(rows, (.5, .5, .5), (1., 0., None)):

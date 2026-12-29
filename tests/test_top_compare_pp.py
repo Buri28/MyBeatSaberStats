@@ -68,9 +68,9 @@ def test_compare_steam_playtime(app, tmp_path):
             assert cells(1, 0) == ['0時間 0分', '2時間 5分', '+2時間 5分']
             assert cells(0, 1) == ['2時間 5分', '0時間 0分', '−2時間 5分']
             assert cells(0, 0) == ['2時間 5分', '2時間 5分', '+0時間 0分']
-            assert cells(2, 0) == ['—', '2時間 5分', '—']
+            assert cells(2, 0) == ['-', '2時間 5分', '-']
             dialog.combo_player_b.setCurrentIndex(dialog.combo_player_b.findData(other.steam_id))
-            assert cells(0, 0) == ['2時間 5分', '4時間 0分', '—']
+            assert cells(0, 0) == ['2時間 5分', '4時間 0分', '-']
             # 英語の設定では行の名前・値も英語（比較画面は開いている間は言語を変えられない）
             apply_tooltip_language('en')
             dialog.combo_player_b.setCurrentIndex(dialog.combo_player_b.findData(older.steam_id))
@@ -123,7 +123,7 @@ def test_saved_response_collector_reload_top(app, tmp_path):
         before = path.read_bytes()
         w = pa.PlayerWindow()
         try:
-            assert w.bl_pp_table.item(0, 1).text() == '—'
+            assert w.bl_pp_table.item(0, 1).text() == '-'
             options = c.SnapshotOptions(**{f.name: False for f in fields(c.SnapshotOptions) if f.name.startswith('fetch_')})
             options.fetch_beatleader = True
             created = c._create_snapshot_for_steam_id(payload['id'], options=options, snapshot_dir=tmp_path / 'snapshots')
@@ -177,7 +177,7 @@ def test_panel_missing_zero_limits_and_colors(app):
                         assert all(abs(a-b) <= 2 for a,b in zip(color.getRgb()[:3], expected))
         table.set_snapshots(snapshot(beatleader_pass_pp=0))
         assert table.item(2, 1).text() == '0.00'
-        assert table.item(1, 1).text() == '—'
+        assert table.item(1, 1).text() == '-'
         assert table.item(1, 1).data(Qt.ItemDataRole.UserRole) is None
     finally:
         table.close()
@@ -268,9 +268,9 @@ def test_ranked_counts_denominators_bars_and_missing(app, tmp_path):
                               beatleader_ranked_play_count=0)
             d._snapshots_by_player[a.steam_id][d.combo_a.currentIndex()] = missing
             d._update_view2()
-            assert d.table.item(ss, 2).text() == '—'
+            assert d.table.item(ss, 2).text() == '-'
             assert d.table.item(ss, 2).data(Qt.ItemDataRole.UserRole) is None
-            assert d.table.item(ss, 4).text() == '—'
+            assert d.table.item(ss, 4).text() == '-'
             assert d.table.item(bl, 2).text() == '0'
             assert d.table.item(bl, 2).data(Qt.ItemDataRole.UserRole) is None
             d._snapshots_by_player[a.steam_id][d.combo_a.currentIndex()] = a
@@ -279,9 +279,9 @@ def test_ranked_counts_denominators_bars_and_missing(app, tmp_path):
                     original = d._snapshots_by_player[a.steam_id][combo.currentIndex()]
                     d._snapshots_by_player[a.steam_id][combo.currentIndex()] = replace(original, **{attr: None})
                     d._update_view2()
-                    assert d.table.item(r, col).text() == '—'
+                    assert d.table.item(r, col).text() == '-'
                     assert d.table.item(r, col).data(Qt.ItemDataRole.UserRole) is None
-                    assert d.table.item(r, 4).text() == '—'
+                    assert d.table.item(r, 4).text() == '-'
                     d._snapshots_by_player[a.steam_id][combo.currentIndex()] = original
         finally:
             d.close()

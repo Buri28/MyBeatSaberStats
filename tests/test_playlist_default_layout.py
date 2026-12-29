@@ -5,12 +5,13 @@
 from __future__ import annotations
 
 import pytest
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, QSignalBlocker, Qt
 from PySide6.QtGui import QScreen
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from mybeatsaberstats import playlist_view as pv
+from mybeatsaberstats.tooltips import apply_tooltip_language, ui_text
 
 
 @pytest.fixture
@@ -31,6 +32,48 @@ def win(monkeypatch):
     w.close()
     w.deleteLater()
     app.processEvents()
+
+
+@pytest.fixture(params=["en", "ja"])
+def replay_language(request):
+    previous = ui_text("en", "ja")
+    apply_tooltip_language(request.param)
+    yield request.param
+    apply_tooltip_language(previous)
+
+
+def test_replay_viewers(replay_language, win, monkeypatch):
+    saved = {}
+    opened = []
+    monkeypatch.setattr(pv, "save_playlist_window_payload", saved.update)
+    monkeypatch.setattr(pv, "load_playlist_window_payload", lambda: saved.copy())
+    monkeypatch.setattr(pv.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    buttons = win._replay_viewer_group.buttons()
+    labels = {"en": "BL(OD)", "ja": "BL(旧)"}
+    assert [b.text() for b in buttons] == ["BL", labels[replay_language], "Arc"]
+    assert buttons[0].isChecked()
+    links = [win._btn_preview_replay, win._btn_preview_global1_replay, win._btn_preview_local1_replay]
+    for i, link in enumerate(links, 101):
+        link.setProperty("url", f"https://replay.beatleader.com/?scoreId={i}")
+    for index, mode, prefix in [
+        (2, "arc", "https://allpoland.github.io/ArcViewer/?scoreID="),
+        (1, "bl_legacy", "https://replay.beatleader.com/?scoreId="),
+        (0, "bl", "https://replayer.beatleader.com/?scoreId="),
+    ]:
+        buttons[index].click()
+        apply_tooltip_language("ja" if replay_language == "en" else "en")
+        assert buttons[index].isChecked()
+        assert buttons[1].text() == labels["ja" if replay_language == "en" else "en"]
+        apply_tooltip_language(replay_language)
+        assert saved["replay_viewer_mode"] == mode
+        with QSignalBlocker(win._replay_viewer_group):
+            buttons[(index + 1) % 3].setChecked(True)
+        win._replay_viewer_mode = "other"
+        win._load_window_state()
+        assert buttons[index].isChecked()
+        for i, link in enumerate(links, 101):
+            win._open_selected_preview_url_impl(link)
+            assert opened.pop() == prefix + str(i)
 
 
 def _frame_extra(w) -> tuple[int, int]:
@@ -148,7 +191,8 @@ def test_translation_status_fits_in_narrow_preview(win, monkeypatch, tmp_path, s
     # 実画面（150%）の既定の幅で測った説明の欄の幅。テスト環境はフォントが違い、右側をここまで狭められない
     win._preview_text_col.setMaximumWidth(147)
     QTest.qWait(50)
-    assert win._preview_text_col.width() == 147
+    # 先に実行したテストがテーマを適用していると、右側がさらに狭くなる（134）。147 以下で確かめる
+    assert win._preview_text_col.width() <= 147
     if state == "install":
         win._mtran_settings = pv.mtran.MTranSettings(backend=pv.mtran.TINYHONYAKUROUTER_BACKEND)
         win._set_mtran_status(pv.tinyhonyakurouter_client.NOT_RUNNING, failed=True)

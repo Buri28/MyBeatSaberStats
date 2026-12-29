@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 @pytest.fixture(autouse=True, scope="session")
 def _isolate_logs(tmp_path_factory):
-    from mybeatsaberstats import api_error_log, beatleader, http_client
+    from mybeatsaberstats import api_error_log, beatleader, beatsaver_cache, http_client
     from mybeatsaberstats.collector import beatleader as collector_bl
 
     log_root = tmp_path_factory.mktemp("logs_root")
@@ -22,6 +22,8 @@ def _isolate_logs(tmp_path_factory):
     mp.setattr(collector_bl, "LOG_DIR", log_dir)
     mp.setattr(collector_bl, "LOG_PATH", log_dir / "beatleader_api.log")
     mp.setattr(http_client, "REQUEST_LOG_PATH", log_dir / "api_requests.log")
+    # テスト終了後まで残ったスレッドも、本物の譜面情報へ書き込まないようにする
+    mp.setattr(beatsaver_cache, "_CACHE_PATH", log_root / "beatsaver_map_details.json")
     yield log_dir
     mp.undo()
 
@@ -43,10 +45,30 @@ def _isolate_settings(tmp_path_factory, monkeypatch):
     data.pop(display_settings.SETTINGS_KEY, None)
     data.pop("ss_pp_mode", None)
     data.pop("ss_include_ppv2", None)
+    data.pop("show_reweight_history", None)
+    data.pop("reweight_history_expanded", None)
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(settings_store, "_SETTINGS_PATH", path)
     monkeypatch.setattr(display_settings, "_legacy_compare_path", lambda: folder / "snapshot_compare.json")
     yield path
+
+
+@pytest.fixture(autouse=True)
+def _isolate_beatsaver_cache(tmp_path_factory, monkeypatch):
+    """BeatSaver の譜面情報を一時フォルダに保存し、一覧の表示をきっかけにした通信もしない。
+
+    NJS・NPS は一覧の初期表示に含まれるため、一覧を開くだけで不足分の取得が始まる。
+    """
+    from mybeatsaberstats import beatsaver_cache
+
+    monkeypatch.setattr(beatsaver_cache, "_CACHE_PATH", tmp_path_factory.mktemp("beatsaver") / "beatsaver_map_details.json")
+
+    def offline(*_args, **_kwargs):
+        raise RuntimeError("offline test")
+
+    playlist_view = sys.modules.get("mybeatsaberstats.playlist_view")
+    if playlist_view is not None:
+        monkeypatch.setattr(playlist_view, "update_beatsaver_meta_cache", offline)
 
 
 @pytest.fixture(scope="module")

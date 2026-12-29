@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -9,13 +10,30 @@ from .. import ss_realm
 from ..modifiers import classify_play, format_modifiers
 from ..playlist_view import (
     MapEntry,
+    _metric,
     _CACHE_DIR,
     _enrich_entries_with_beatsaver_cache,
     load_accsaber_reloaded_maps,
 )
+from . import score_files
+from .score_files import score_index
 
 
 _MAP_ENTRIES_CACHE: Dict[Tuple[str, str, bool, Tuple[Tuple[str, bool, int, int], ...]], List[MapEntry]] = {}
+_MAP_ENTRIES_LOCK = threading.Lock()
+
+
+def _remember_entries(cache_key: tuple, entries: List[MapEntry]) -> None:
+    """一覧を複製して残す。同じ種類の、元ファイルが更新される前・別のプレイヤーの一覧は捨てる。"""
+    copied = _clone_entries(entries)
+    with _MAP_ENTRIES_LOCK:
+        for key in list(_MAP_ENTRIES_CACHE):
+            # プレイヤーを指定しない一覧（譜面の情報だけ）は、指定した一覧と両方使用する
+            if key[0] == cache_key[0] and key[2] == cache_key[2] and bool(key[1]) == bool(cache_key[1]):
+                # ScoreSaber は PPv2 / PPv3 でファイルの場所が違う。もう一方の方式の一覧は残す
+                if key[1] != cache_key[1] or key[3][0][0] == cache_key[3][0][0]:
+                    del _MAP_ENTRIES_CACHE[key]
+        _MAP_ENTRIES_CACHE[cache_key] = copied
 
 
 def _diff_from_raw(raw_str: str, diff_num: int = 0) -> str:
@@ -168,8 +186,13 @@ def snapshot_data_signature(steam_id: Optional[str]) -> Tuple[Tuple[str, bool, i
 
 
 def _clone_entries(entries: List[MapEntry]) -> List[MapEntry]:
-    """MapEntry 配列を dataclass replace で複製する。"""
-    return [replace(entry) for entry in entries]
+    """MapEntry 配列を複製する（値はすべて書き換えのできない型なので、項目の写しだけでよい）。"""
+    clones: List[MapEntry] = []
+    for entry in entries:
+        clone = object.__new__(type(entry))
+        clone.__dict__.update(entry.__dict__)
+        clones.append(clone)
+    return clones
 
 
 def load_ss_maps(
@@ -214,13 +237,7 @@ def load_ss_maps(
             if k not in ("fetched_at", "max_pages", "total_maps") and isinstance(v, dict)
         }
 
-    ss_scores: Dict[str, dict] = {}
-    if steam_id and ss_player_path.exists():
-        try:
-            sd = json.loads(ss_player_path.read_text(encoding="utf-8"))
-            ss_scores = sd.get("scores", {})
-        except Exception:
-            pass
+    ss_scores = score_files.load_scores(ss_player_path, "ss_scores") if steam_id else {}
 
     bl_maps = load_bl_maps(steam_id)
     bl_duration_index = {
@@ -282,7 +299,7 @@ def load_ss_maps(
             beatleader_replay_url=bl_link_entry.beatleader_replay_url if bl_link_entry else "",
         ))
 
-    _MAP_ENTRIES_CACHE[cache_key] = _clone_entries(entries)
+    _remember_entries(cache_key, entries)
     return _enrich_entries_with_beatsaver_cache(entries)
 
 
@@ -303,28 +320,14 @@ def load_bl_maps(steam_id: Optional[str] = None) -> List[MapEntry]:
         return _enrich_entries_with_beatsaver_cache(_clone_entries(cached_entries))
 
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        all_maps: List[dict] = score_files.load(path, "bl_ranked")
     except Exception:
         return []
 
-    all_maps: List[dict] = []
-    for page in raw.get("pages", []):
-        page_data = page.get("data", {})
-        if isinstance(page_data, dict):
-            inner = page_data.get("data", [])
-            if isinstance(inner, list):
-                all_maps.extend(inner)
-
-    bl_scores: Dict[str, dict] = {}
-    if steam_id and bl_player_path.exists():
-        try:
-            bd = json.loads(bl_player_path.read_text(encoding="utf-8"))
-            bl_scores = bd.get("scores", {})
-        except Exception:
-            pass
+    bl_scores = score_files.load_scores(bl_player_path, "bl_scores") if steam_id else {}
 
     entries: List[MapEntry] = []
-    bl_replay_idx = _build_bl_replay_hash_index(bl_scores) if bl_scores else {}
+    bl_replay_idx = score_index(bl_scores, _build_bl_replay_hash_index) if bl_scores else {}
     for m in all_maps:
         diff = m.get("difficulty", {})
         song = m.get("song", {})
@@ -356,11 +359,14 @@ def load_bl_maps(steam_id: Optional[str] = None) -> List[MapEntry]:
             player_rank=rank,
             leaderboard_id=map_id,
             source="beatleader",
-            memo_chart_known=bool(diff.get("modeName")),
+            memo_chart_known=bool(diff.get("modeName") and diff.get("difficultyName")),
             player_mods=mods,
             full_combo=_fc,
             score_source="BL",
             duration_seconds=_normalize_duration_seconds(song.get("duration")),
+            bpm=_metric(song.get("bpm")),
+            njs=_metric(diff.get("njs")),
+            nps=_metric(diff.get("nps")),
             played_at_ts=played_at_ts,
             source_date_ts=ranked_date_ts,
             beatleader_page_url=f"https://beatleader.com/leaderboard/global/{map_id}" if map_id else "",
@@ -369,8 +375,47 @@ def load_bl_maps(steam_id: Optional[str] = None) -> List[MapEntry]:
             beatleader_replays_watched=int((bl_scores.get(str(map_id)) or {}).get("replaysWatched") or 0),
         ))
 
-    _MAP_ENTRIES_CACHE[cache_key] = _clone_entries(entries)
+    _remember_entries(cache_key, entries)
     return _enrich_entries_with_beatsaver_cache(entries)
+
+
+def _chart_stats(scores: dict, ss: bool) -> dict:
+    """各サービスの保存済み記録を集計する。通常は leaderboard ごとに自己ベスト1件。"""
+    stats = {}
+    for record in scores.values():
+        board = record.get("leaderboard") or {}
+        diff = board.get("difficulty") or {}
+        if ss:
+            score = record.get("score") or {}
+            song = board.get("songHash")
+            mode = diff.get("gameMode")
+            difficulty = _diff_from_raw(diff.get("difficultyRaw") or "", int(diff.get("difficulty") or 0))
+        else:
+            score = record
+            song = (board.get("song") or {}).get("hash")
+            mode = diff.get("modeName")
+            difficulty = diff.get("difficultyName")
+        base = score.get("baseScore")
+        if not song or not mode or not difficulty or difficulty == "0":
+            continue
+        key = (song.upper(), _mode_from_gamemode(mode) if ss else mode, difficulty)
+        row = stats.setdefault(key, {})
+        if "best" not in row or (base is not None and base > (row["best"] or 0)):
+            if not ss:
+                row.update(njs=_metric(diff.get("njs")), nps=_metric(diff.get("nps")),
+                           bpm=_metric((board.get("song") or {}).get("bpm")))
+            miss, bad = score.get("missedNotes"), score.get("badCuts")
+            row.update(best=base, mods=format_modifiers(score.get("modifiers") or ""), fc=score.get("fullCombo"), pp=score.get("pp"),
+                       misses=miss + bad if miss is not None and bad is not None else None)
+    return stats
+
+
+def _ss_stats(scores):
+    return _chart_stats(scores, True)
+
+
+def _bl_stats(scores):
+    return _chart_stats(scores, False)
 
 
 def _build_ss_score_hash_index(ss_scores: Dict[str, dict]) -> Dict[Tuple[str, str, str], Tuple[float, bool, bool, float, int, str, int]]:
@@ -384,7 +429,9 @@ def _build_ss_score_hash_index(ss_scores: Dict[str, dict]) -> Dict[Tuple[str, st
         diff_info = lb.get("difficulty", {})
         diff_raw = diff_info.get("difficultyRaw") or ""
         diff_num = int(diff_info.get("difficulty") or 0)
-        game_mode = diff_info.get("gameMode") or "SoloStandard"
+        game_mode = diff_info.get("gameMode")
+        if not game_mode:
+            continue
         diff_name = _diff_from_raw(diff_raw, diff_num)
         mode = _mode_from_gamemode(game_mode)
         max_score = int(lb.get("maxScore") or 0)
@@ -419,8 +466,10 @@ def _build_bl_score_hash_index(bl_scores: Dict[str, dict]) -> Dict[Tuple[str, st
         song_hash = (song.get("hash") or "").upper()
         if not song_hash:
             continue
-        diff_name = diff.get("difficultyName") or "ExpertPlus"
-        mode = diff.get("modeName") or "Standard"
+        diff_name = diff.get("difficultyName")
+        mode = diff.get("modeName")
+        if not diff_name or not mode:
+            continue
         pp, cleared, nf_clear, acc, rank, mods = _bl_player_score_info(bl_scores, str(map_id))
         played_at_ts = _bl_player_score_timeset(bl_scores, str(map_id))
         key = (song_hash, mode, diff_name)
@@ -499,39 +548,44 @@ def _load_cached_player_score_dicts(
         return ss_scores_raw, bl_scores_raw
 
     ss_path = ss_realm.mode_cache_dir(_CACHE_DIR, mode) / f"scoresaber_player_scores_{steam_id}.json"
-    ss_ready = mode != ss_realm.PPV3 or not ss_realm.ppv3_cache_missing(_CACHE_DIR, steam_id)
-    if ss_ready and ss_path.exists():
-        try:
-            ss_data = json.loads(ss_path.read_text(encoding="utf-8"))
-            ss_scores_raw = ss_data.get("scores", {})
-        except Exception:
-            ss_scores_raw = {}
-
-    bl_path = _CACHE_DIR / f"beatleader_player_scores_{steam_id}.json"
-    if bl_path.exists():
-        try:
-            bl_data = json.loads(bl_path.read_text(encoding="utf-8"))
-            bl_scores_raw = bl_data.get("scores", {})
-        except Exception:
-            bl_scores_raw = {}
-
+    if mode != ss_realm.PPV3 or not ss_realm.ppv3_cache_missing(_CACHE_DIR, steam_id):
+        ss_scores_raw = score_files.load_scores(ss_path, "ss_scores")
+    bl_scores_raw = score_files.load_scores(_CACHE_DIR / f"beatleader_player_scores_{steam_id}.json", "bl_scores")
     return ss_scores_raw, bl_scores_raw
 
 
 def _refresh_entries_from_cached_player_scores(entries: List[MapEntry], steam_id: Optional[str]) -> set[str]:
     """保存済み player score cache を現在の entries へ再適用し、変更 hash を返す。"""
-    if not entries or not steam_id:
+    if not entries:
         return set()
+
+    changed_hashes: set[str] = set()
+    maps = [e for e in entries if e.source == "beatsaver"]
+    bl_ranked_idx = _build_bl_hash_index(load_bl_maps()) if maps or steam_id else {}
+    if maps:
+        ss_ranked_idx = _build_ss_hash_index(load_ss_maps(mode=ss_realm.PPV2))
+        for entry in maps:
+            chart = ((entry.song_hash or "").upper(), entry.mode, entry.difficulty)
+            for field, index in (("ss_stars", ss_ranked_idx), ("bl_stars", bl_ranked_idx)):
+                ranked = index.get(chart) if entry.memo_chart_known else None
+                stars = ranked.stars if ranked else 0.0
+                if getattr(entry, field) != stars:
+                    setattr(entry, field, stars)
+                    changed_hashes.add(chart[0])
+    if not steam_id:
+        return changed_hashes
 
     ss_scores_raw, bl_scores_raw = _load_cached_player_score_dicts(steam_id)
-    if not ss_scores_raw and not bl_scores_raw:
-        return set()
 
-    ss_score_idx = _build_ss_score_hash_index(ss_scores_raw) if ss_scores_raw else {}
-    bl_score_idx = _build_bl_score_hash_index(bl_scores_raw) if bl_scores_raw else {}
-    bl_replay_idx = _build_bl_replay_hash_index(bl_scores_raw) if bl_scores_raw else {}
-    bl_leaderboard_idx = _build_bl_leaderboard_hash_index(bl_scores_raw) if bl_scores_raw else {}
-    bl_ranked_idx = _build_bl_hash_index(load_bl_maps())
+    ss_stats = score_index(ss_scores_raw, _ss_stats)
+    bl_stats = score_index(bl_scores_raw, _bl_stats)
+    ss_score_idx = score_index(ss_scores_raw, _build_ss_score_hash_index) if ss_scores_raw else {}
+    bl_score_idx = score_index(bl_scores_raw, _build_bl_score_hash_index) if bl_scores_raw else {}
+    bl_replay_idx = score_index(bl_scores_raw, _build_bl_replay_hash_index) if bl_scores_raw else {}
+    bl_leaderboard_idx = score_index(bl_scores_raw, _build_bl_leaderboard_hash_index) if bl_scores_raw else {}
+    rl_index = {}
+    if maps:
+        rl_index = {(e.song_hash.upper(), e.mode, e.difficulty): e for e in _cached_rl_maps(steam_id)}
     bl_watched_idx: Dict[Tuple[str, str, str], int] = {}
     for _mid, sc_entry in bl_scores_raw.items():
         _lb = sc_entry.get("leaderboard") or {}
@@ -542,16 +596,42 @@ def _refresh_entries_from_cached_player_scores(entries: List[MapEntry], steam_id
             _dn = _diff.get("difficultyName") or "ExpertPlus"
             _mo = _diff.get("modeName") or "Standard"
             bl_watched_idx[(_h, _mo, _dn)] = int(sc_entry.get("replaysWatched") or 0)
-    changed_hashes: set[str] = set()
-
     for entry in entries:
         song_hash = (entry.song_hash or "").upper()
+        if entry.source == "beatsaver":
+            chart = (song_hash, entry.mode, entry.difficulty)
+            rl = rl_index.get(chart) if entry.memo_chart_known else None
+            fields = {"rl_stats": "rl_stats", "rl_player_acc": "rl_player_acc",
+                      "rl_player_rank_value": "rl_player_rank_value", "rl_played_at_ts": "rl_played_at_ts",
+                      "rl_category_value": "acc_category", "rl_complexity_value": "acc_complexity",
+                      "rl_ap_value": "acc_rl_ap"}
+            for field, source in fields.items():
+                value = getattr(rl, source) if rl else MapEntry.__dataclass_fields__[field].default
+                if getattr(entry, field) != value:
+                    setattr(entry, field, value)
+                    changed_hashes.add(song_hash)
         if not song_hash or not entry.difficulty:
+            if entry.source == "beatsaver":
+                entry.ss_stats = entry.bl_stats = None
+                entry.ss_player_rank = entry.bl_player_rank = 0
+                entry.ss_player_pp = entry.bl_player_pp = 0.0
+                entry.ss_player_acc = entry.bl_player_acc = 0.0
+                entry.ss_played_at_ts = entry.bl_played_at_ts = 0
             continue
 
         key = (song_hash, entry.mode or "Standard", entry.difficulty)
         ss_match = ss_score_idx.get(key)
         bl_match = bl_score_idx.get(key)
+        if entry.source == "beatsaver":
+            known = entry.memo_chart_known and entry.mode
+            for prefix, match, stats in (("ss", ss_match, ss_stats), ("bl", bl_match, bl_stats)):
+                detail = stats.get(key) if known else None
+                values = match if detail and match else (0, False, False, 0, 0, "", 0)
+                for field, value in (("_stats", detail), ("_player_pp", values[0]), ("_player_acc", values[3]),
+                                     ("_player_rank", values[4]), ("_played_at_ts", values[6])):
+                    if getattr(entry, prefix + field) != value:
+                        setattr(entry, prefix + field, value)
+                        changed_hashes.add(song_hash)
         bl_ranked_entry = bl_ranked_idx.get(key)
 
         best_match: Optional[Tuple[float, bool, bool, float, int, str, int]] = None
@@ -629,7 +709,8 @@ def _refresh_entries_from_cached_player_scores(entries: List[MapEntry], steam_id
                     entry.player_rank = best_match[4]
 
         entry.played_at_ts = new_played_at_ts
-        entry.bl_played_at_ts = new_bl_played_at_ts
+        if entry.source != "beatsaver":
+            entry.bl_played_at_ts = new_bl_played_at_ts
         entry.score_source = new_score_source
         if entry.source != "scoresaber":
             entry.leaderboard_id = new_bl_leaderboard_id
@@ -693,12 +774,13 @@ def _apply_entry_snapshot_service_field(entry: MapEntry, service_entry: MapEntry
         entry.acc_played_at_ts = service_entry.played_at_ts
         return
     if service_entry.source == "accsaber_reloaded":
+        entry.rl_stats = service_entry.rl_stats
         entry.rl_category_value = service_entry.acc_category
         entry.rl_complexity_value = service_entry.acc_complexity
-        entry.rl_player_acc = service_entry.player_acc
-        entry.rl_player_rank_value = service_entry.player_rank
+        entry.rl_player_acc = service_entry.rl_player_acc
+        entry.rl_player_rank_value = service_entry.rl_player_rank_value
         entry.rl_ap_value = service_entry.acc_rl_ap
-        entry.rl_played_at_ts = service_entry.played_at_ts
+        entry.rl_played_at_ts = service_entry.rl_played_at_ts
 
 
 def _load_snapshot_service_entries_from_cache(
@@ -721,16 +803,18 @@ def _load_snapshot_service_entries_from_cache(
     except Exception:
         service_entries["beatleader"] = []
 
-    rl_maps_cache = _CACHE_DIR / "accsaber_reloaded_maps.json"
-    rl_score_cache = _CACHE_DIR / f"accsaber_reloaded_player_scores_{steam_id}.json" if steam_id else Path()
-    if rl_maps_cache.exists():
-        rl_steam_id = steam_id if rl_score_cache.exists() else None
-        try:
-            service_entries["accsaber_reloaded"] = load_accsaber_reloaded_maps(rl_steam_id, "all")
-        except Exception:
-            service_entries["accsaber_reloaded"] = []
-
+    service_entries["accsaber_reloaded"] = _cached_rl_maps(steam_id)
     return service_entries
+
+
+def _cached_rl_maps(steam_id):
+    if not (_CACHE_DIR / "accsaber_reloaded_maps.json").exists():
+        return []
+    scores = _CACHE_DIR / f"accsaber_reloaded_player_scores_{steam_id}.json"
+    try:
+        return load_accsaber_reloaded_maps(steam_id if scores.exists() else None, "all", check_new_batches=False)
+    except Exception:
+        return []
 
 
 def rebuild_ss_entries(entries: List[MapEntry], steam_id: Optional[str], mode: str) -> List[MapEntry]:
@@ -774,12 +858,23 @@ def _refresh_snapshot_entries_service_columns(
         }
         for service, items in service_entries.items()
     }
-    ss_score_idx = _build_ss_score_hash_index(ss_scores_raw) if ss_scores_raw else {}
-    bl_score_idx = _build_bl_score_hash_index(bl_scores_raw) if bl_scores_raw else {}
-    bl_replay_idx = _build_bl_replay_hash_index(bl_scores_raw) if bl_scores_raw else {}
-    bl_leaderboard_idx = _build_bl_leaderboard_hash_index(bl_scores_raw) if bl_scores_raw else {}
+    ss_stats = score_index(ss_scores_raw, _ss_stats)
+    bl_stats = score_index(bl_scores_raw, _bl_stats)
+    ss_score_idx = score_index(ss_scores_raw, _build_ss_score_hash_index) if ss_scores_raw else {}
+    bl_score_idx = score_index(bl_scores_raw, _build_bl_score_hash_index) if bl_scores_raw else {}
+    bl_replay_idx = score_index(bl_scores_raw, _build_bl_replay_hash_index) if bl_scores_raw else {}
+    bl_leaderboard_idx = score_index(bl_scores_raw, _build_bl_leaderboard_hash_index) if bl_scores_raw else {}
 
+    # BPM は同じ曲の別の難易度からも補完できる。
+    bpms = {key[0]: row["bpm"] for key, row in bl_stats.items() if row.get("bpm")}
+    for service in ("accsaber_reloaded", "beatleader"):
+        bpms.update({key[0]: item.bpm for key, item in service_indices[service].items() if item.bpm})
+
+    # スコアファイルがない場合、直接取得した自サービスの値を譜面情報だけで上書きしない。
+    rl_cached = steam_id and (_CACHE_DIR / f"accsaber_reloaded_player_scores_{steam_id}.json").exists()
     for entry in entries:
+        keep_rl = entry.source == "accsaber_reloaded" and not rl_cached
+        entry.ss_stats = entry.bl_stats = None
         entry.ss_stars = 0.0
         entry.ss_player_pp = 0.0
         entry.ss_player_acc = 0.0
@@ -800,19 +895,40 @@ def _refresh_snapshot_entries_service_columns(
         entry.acc_played_at_ts = 0
         entry.rl_category_value = ""
         entry.rl_complexity_value = 0.0
-        entry.rl_player_acc = 0.0
-        entry.rl_player_rank_value = 0
-        entry.rl_ap_value = 0.0
-        entry.rl_played_at_ts = 0
-
-        _apply_entry_snapshot_service_field(entry, entry)
+        if keep_rl:
+            entry.rl_ap_value = entry.acc_rl_ap
+        else:
+            entry.rl_stats = None
+            entry.rl_player_acc = 0.0
+            entry.rl_player_rank_value = 0
+            entry.rl_ap_value = 0.0
+            entry.rl_played_at_ts = 0
 
         key = ((entry.song_hash or "").upper(), entry.mode or "Standard", entry.difficulty or "")
-        if not key[0] or not key[2]:
+        entry.bpm = bpms.get(key[0]) or entry.bpm
+        if not key[0] or not entry.mode or not key[2]:
             continue
+        own_board = service_indices.get(entry.source, {}).get(key)
+        if not entry.memo_chart_known and not (
+            own_board and own_board.memo_chart_known and entry.leaderboard_id
+            and entry.leaderboard_id == own_board.leaderboard_id
+        ):
+            continue
+        # hash・モード・難易度が一致した譜面だけを使用する。
+        ranked = service_indices["beatleader"].get(key)
+        acc = service_indices["accsaber_reloaded"].get(key)
+        saved = bl_stats.get(key, {})
+        for field in ("njs", "nps"):
+            value = (ranked and ranked.memo_chart_known and getattr(ranked, field)) or saved.get(field)
+            value = value or (acc and acc.memo_chart_known and getattr(acc, field))
+            if value:
+                setattr(entry, field, value)
+        _apply_entry_snapshot_service_field(entry, entry)
         for service in ("scoresaber", "beatleader", "accsaber", "accsaber_reloaded"):
+            if keep_rl and service == "accsaber_reloaded":
+                continue
             service_entry = service_indices.get(service, {}).get(key)
-            if service_entry is not None:
+            if service_entry is not None and service_entry.memo_chart_known:
                 _apply_entry_snapshot_service_field(entry, service_entry)
 
         ss_match = ss_score_idx.get(key)
@@ -837,6 +953,8 @@ def _refresh_snapshot_entries_service_columns(
             entry.stars = own_service_entry.stars
             if own_service_entry.max_pp > 0:
                 entry.max_pp = own_service_entry.max_pp
+        entry.ss_stats = ss_stats.get(key)
+        entry.bl_stats = bl_stats.get(key)
         own_match = ss_match if entry.source == "scoresaber" else bl_match if entry.source == "beatleader" else None
         if own_match is not None:
             entry.player_pp = own_match[0]

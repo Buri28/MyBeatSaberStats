@@ -66,3 +66,28 @@ def format_modifiers(modifiers: object) -> str:
     if len(text) > 2 and len(text) % 2 == 0:
         return ",".join(text[i:i + 2] for i in range(0, len(text), 2))
     return text
+
+
+# AccSaber Reloaded のスコアは modifierIds（ID の一覧）で持つ。対応は公開 API の /v1/modifiers（2026-12-29 に取得）。
+_ACCSABER_MODIFIER_CODES = {
+    "846fabf6-b331-4c26-9964-e0aa648777bc": "NF",
+    "61de395c-43a3-4b0a-a2bb-773e91a6e52a": "NO",
+    "c87e7432-bfd2-453f-a6cc-fd5c0e58ba7a": "NB",
+    "773ad9b1-90fa-4d43-b2f9-2e516f0582a7": "SS",
+    "49bfdaec-8fa0-4449-9596-1e25e23ba9c1": "FS",
+    "edaef1d2-8d4c-4327-8a89-85f9ba5550d1": "GN",
+    "40bd4b07-936e-41ab-a4d5-2edaa193e425": "DA",
+    "c156e2d8-6852-4488-8e73-927f44e6ed93": "PM",
+    "76f58934-3f00-473d-8a8a-5d8ae4c1ed09": "SF",
+    "019dbb49-6a7f-74c0-b442-43c17958d045": "IF",
+    "019e25f7-c77b-7e50-babf-27e44ae1edd3": "OP",
+    "019fd24c-c7f7-7feb-a21d-9e6031afffb3": "SA",
+    "e142c5c7-e438-49a4-97c5-82315f3ecba3": "SC",
+}
+
+
+def accsaber_mods(modifier_ids: object) -> str:
+    """AccSaber Reloaded の modifierIds を "NF,FS" の形にする。対応表に無い ID は "??" にする。"""
+    if not isinstance(modifier_ids, list):
+        return ""
+    return ",".join(_ACCSABER_MODIFIER_CODES.get(str(i), "??") for i in modifier_ids)

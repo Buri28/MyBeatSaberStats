@@ -13,6 +13,7 @@ from ..beatsaver_cache import BEATSAVER_API_BASE
 from ..http_client import make_session, request_scope
 from ..playlist_view import (
     MapEntry,
+    _metric,
     _CACHE_DIR,
     _build_bl_hash_index,
     _build_bl_leaderboard_hash_index,
@@ -28,6 +29,8 @@ from ..playlist_view import (
     load_ss_maps,
 )
 from ..fileio import atomic_write_text
+from . import score_files
+from .score_files import score_index
 
 
 _BL_LEADERBOARD_CACHE_PATH = _CACHE_DIR / "beatleader_leaderboards_by_hash.json"
@@ -277,7 +280,7 @@ def load_bplist_maps(
         ranked = load_bl_maps(steam_id)
         idx = _build_bl_hash_index(ranked)
     elif service in ("accsaber_rl", "accsaber"):
-        ranked = load_accsaber_reloaded_maps(steam_id, "all", on_progress=on_progress)
+        ranked = load_accsaber_reloaded_maps(steam_id, "all", on_progress=on_progress, check_new_batches=False)
         idx = _build_ss_hash_index(ranked)
     else:
         idx = {}
@@ -286,10 +289,10 @@ def load_bplist_maps(
     # ranked 一覧に無い譜面 (unranked など) でもプレイ済み状態を出せるように、
     # ローカルの player score cache からスコア情報を引けるようにしておく。
     ss_scores_raw, bl_scores_raw = _load_cached_player_score_dicts(steam_id)
-    ss_score_idx = _build_ss_score_hash_index(ss_scores_raw)
-    bl_score_idx = _build_bl_score_hash_index(bl_scores_raw)
-    bl_replay_idx = _build_bl_replay_hash_index(bl_scores_raw)
-    bl_leaderboard_idx = _build_bl_leaderboard_hash_index(bl_scores_raw)
+    ss_score_idx = score_index(ss_scores_raw, _build_ss_score_hash_index)
+    bl_score_idx = score_index(bl_scores_raw, _build_bl_score_hash_index)
+    bl_replay_idx = score_index(bl_scores_raw, _build_bl_replay_hash_index)
+    bl_leaderboard_idx = score_index(bl_scores_raw, _build_bl_leaderboard_hash_index)
 
     def _make_open_entry(song_name: str, song_hash: str, diff_name: str, mode: str, known=False) -> MapEntry:
         """ranked 索引に無い譜面を、cache 済みスコアで補完しつつ MapEntry 化する。"""
@@ -377,7 +380,7 @@ def load_bplist_maps(
             )
             if played_keys:
                 for _, mode, diff_name in played_keys:
-                    entries.append(_make_open_entry(song_name, song_hash, diff_name, mode))
+                    entries.append(_make_open_entry(song_name, song_hash, diff_name, mode, known=True))
             else:
                 entries.append(_make_open_entry(song_name, song_hash, "", ""))
             continue
@@ -386,10 +389,10 @@ def load_bplist_maps(
             characteristic = _normalize_bplist_characteristic(diff.get("characteristic"))
             diff_name = _normalize_bplist_difficulty(diff.get("name") or diff.get("difficulty"))
             key = (song_hash, characteristic, diff_name)
-            if key in idx:
+            known = bool(diff.get("characteristic") and (diff.get("name") or diff.get("difficulty")))
+            if known and key in idx:
                 entries.append(idx[key])
             else:
-                known = bool(diff.get("characteristic"))
                 entries.append(_make_open_entry(song_name, song_hash, diff_name, characteristic, known))
     _assign_key(pending_start, pending_key)
 
@@ -485,25 +488,13 @@ def _load_beatsaver_maps(
     ss_scores_raw: Dict[str, dict] = {}
     bl_scores_raw: Dict[str, dict] = {}
     if steam_id:
-        ss_path = _CACHE_DIR / f"scoresaber_player_scores_{steam_id}.json"
-        if ss_path.exists():
-            try:
-                ss_data = json.loads(ss_path.read_text(encoding="utf-8"))
-                ss_scores_raw = ss_data.get("scores", {})
-            except Exception:
-                pass
-        bl_path = _CACHE_DIR / f"beatleader_player_scores_{steam_id}.json"
-        if bl_path.exists():
-            try:
-                bl_data = json.loads(bl_path.read_text(encoding="utf-8"))
-                bl_scores_raw = bl_data.get("scores", {})
-            except Exception:
-                pass
+        ss_scores_raw = score_files.load_scores(_CACHE_DIR / f"scoresaber_player_scores_{steam_id}.json", "ss_scores")
+        bl_scores_raw = score_files.load_scores(_CACHE_DIR / f"beatleader_player_scores_{steam_id}.json", "bl_scores")
 
-    ss_score_idx = _build_ss_score_hash_index(ss_scores_raw)
-    bl_score_idx = _build_bl_score_hash_index(bl_scores_raw)
-    bl_replay_idx = _build_bl_replay_hash_index(bl_scores_raw)
-    bl_leaderboard_idx = _build_bl_leaderboard_hash_index(bl_scores_raw)
+    ss_score_idx = score_index(ss_scores_raw, _build_ss_score_hash_index)
+    bl_score_idx = score_index(bl_scores_raw, _build_bl_score_hash_index)
+    bl_replay_idx = score_index(bl_scores_raw, _build_bl_replay_hash_index)
+    bl_leaderboard_idx = score_index(bl_scores_raw, _build_bl_leaderboard_hash_index)
     if on_progress:
         on_progress(0, 1, "Preparing... BL ranked index")
     bl_ranked_idx = _build_bl_hash_index(load_bl_maps())
@@ -645,10 +636,13 @@ def _load_beatsaver_maps(
                     cleared=cleared,
                     nf_clear=nf_clear,
                     player_acc=nps_value,
+                    njs=_metric(diff.get("njs")),
+                    nps=_metric(nps_value),
+                    bpm=_metric(metadata.get("bpm")),
                     player_rank=votes,
                     leaderboard_id=bl_leaderboard_id,
                     source="beatsaver",
-                    memo_chart_known=bool(version.get("diffs") and diff.get("characteristic")),
+                    memo_chart_known=bool(version.get("diffs") and diff.get("characteristic") and diff.get("difficulty")),
                     score_source=score_source,
                     duration_seconds=duration_seconds,
                     played_at_ts=played_at_ts,

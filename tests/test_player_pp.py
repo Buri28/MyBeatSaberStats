@@ -103,20 +103,20 @@ def test_display_missing_zero_diff_and_refresh():
     b = snapshot(beatleader_pass_pp=10.125, beatleader_tech_pp=20.25, beatleader_acc_pp=3.0)
     top = PlayerPPTable()
     top.set_snapshots(a)
-    assert [top.item(0, i).text() for i in range(3)] == ["—", "25.00", "0.00"]
+    assert [top.item(0, i).text() for i in range(3)] == ["-", "25.00", "0.00"]
     table = PlayerPPTable(compare=True)
     table.set_snapshots(a, b)
     assert table.item(2, 3).text() == "+10.12"
     assert table.item(1, 3).text() == "-4.75"
-    assert table.item(0, 3).text() == "—"
+    assert table.item(0, 3).text() == "-"
     assert table.item(2, 3).background().color() == diff_positive_bg()
     assert table.item(1, 3).background().color() == diff_negative_bg()
     table.set_snapshots(b, a)
-    assert table.item(0, 3).text() == "—"
+    assert table.item(0, 3).text() == "-"
     table.set_snapshots(snapshot(beatleader_pass_pp=1.001), snapshot(beatleader_pass_pp=1.009))
     assert table.item(2, 3).text() == "+0.00"
     assert table.item(2, 3).background().color() == diff_neutral_bg()
     table.set_snapshots(None)
-    assert table.item(0, 1).text() == table.item(0, 3).text() == "—"
+    assert table.item(0, 1).text() == table.item(0, 3).text() == "-"
     top.close()
     table.close()

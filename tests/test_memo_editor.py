@@ -253,16 +253,16 @@ def test_preset_menu_buttons(dialog):
     try:
         m = dialog("前と後")._memo
         menu, buttons, labels = _preset_menu(m)
-        assert set(buttons) == {*COLORS, *SYMBOLS, "PPv2.9 を挿入", "PPv3 を挿入", "リウェイト（PPv2.9）"}
+        assert set(buttons) == {*COLORS, *SYMBOLS, "PPv2.9 を挿入", "PPv3 を挿入", "リウェイト履歴"}
         assert labels == ["難易度名を挿入", "記号"]
-        assert not buttons["リウェイト（PPv2.9）"].isEnabled()
-        assert "記録がありません" in buttons["リウェイト（PPv2.9）"].toolTip()
+        assert not buttons["リウェイト履歴"].isEnabled()
+        assert "キャッシュにありません" in buttons["リウェイト履歴"].toolTip()
         menu.close()
         line = "<color=#35C878>Easy</color>⭐4.19→⭐4.99"
         m.reweights = lambda: line
         select(m, 1, 1)
         menu, buttons, _ = _preset_menu(m)
-        buttons["リウェイト（PPv2.9）"].click()
+        buttons["リウェイト履歴"].click()
         assert m.source == f"前\n{line}\nと後"
         m.input.insertPlainText("X")  # カーソルは入れた行の後
         assert m.source.index("X") > m.source.index("4.99")
@@ -271,13 +271,17 @@ def test_preset_menu_buttons(dialog):
 
 
 def test_reweight_lines():
-    from mybeatsaberstats.playlist.memo_presets import COLORS, colored, reweight_lines
+    from mybeatsaberstats.playlist.memo_presets import COLORS, in_memo, reweight_lines
     assert reweight_lines({}) == ""
-    day = "2026-12-13"
-    text = reweight_lines({"Easy": [[day, 4.19, 4.99]], "Expert+": [[day, 11.48, 12.78], [day, 12.6, 13.0]]})
-    assert text == ("<color=#35C878>Easy</color>⭐4.19→⭐4.99\n"
-                    "<color=#BC78FF>Expert+</color>⭐11.48→⭐12.78→⭐12.60→⭐13.00")
-    assert len(reweight_lines({n: [[day, 1, 2]] for n in COLORS}).splitlines()) == 5
+    easy = ["⭐4.59(v2.9)", "⭐5.21", "⭐3.46(v3)"]
+    text = reweight_lines({"Easy": easy, "Expert+": ["⭐9.28(v2.9)", "⭐9.21(v3)"]})
+    assert text == ("<color=#35C878>Es</color>⭐4.59(v2.9)→⭐5.21→⭐3.46(v3)\n"
+                    "<color=#BC78FF>E+</color>⭐9.28(v2.9)→⭐9.21(v3)")
+    assert len(reweight_lines({n: ["⭐1.00(v2.9)"] for n in COLORS}).splitlines()) == 5
+    assert in_memo(f"前\n{text}", "Easy", easy)
+    old = "<color=#35C878>Easy</color>⭐4.59→⭐5.21"  # 旧形式で挿入した行
+    assert in_memo(old, "Easy", ["⭐4.59(v2.9)", "⭐5.21"])
+    assert not in_memo(old, "Easy", easy)  # PPv3 の★は本文に無いので、ツールチップに出す
 
 
 @pytest.mark.parametrize("available", [(), ("ppv2",), ("ppv3",), ("ppv2", "ppv3")])

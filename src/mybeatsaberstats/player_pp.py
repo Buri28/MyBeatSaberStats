@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem
 
 from .tooltips import set_tooltip
-from .numfmt import fmt, trunc
+from .numfmt import MISSING, fmt, trunc
 from .theme import (table_stylesheet, diff_positive_bg, diff_negative_bg,
                     diff_neutral_bg, diff_text_color, label_cell_color, label_cell_text_color)
 
@@ -66,7 +66,7 @@ class PlayerPPPanel(QTableWidget):
             name.setForeground(label_cell_text_color())
             self.setItem(row, 0, name)
             value = getattr(snapshot, field, None)
-            item = QTableWidgetItem("—" if value is None else fmt(value, 2, comma=True))
+            item = QTableWidgetItem(MISSING if value is None else fmt(value, 2, comma=True))
             if value is not None:
                 item.setData(Qt.ItemDataRole.UserRole, value)
             set_tooltip(
@@ -109,15 +109,15 @@ class PlayerPPTable(QTableWidget):
             av = getattr(a, field, None)
             bv = getattr(b, field, None)
             if not self.compare:
-                self.setItem(0, row, QTableWidgetItem("—" if av is None else fmt(av, 2, comma=True)))
+                self.setItem(0, row, QTableWidgetItem(MISSING if av is None else fmt(av, 2, comma=True)))
                 continue
             item = QTableWidgetItem(label)
             item.setBackground(label_cell_color())
             item.setForeground(label_cell_text_color())
             self.setItem(row, 0, item)
             for col, value in ((1, av), (2, bv)):
-                self.setItem(row, col, QTableWidgetItem("—" if value is None else fmt(value, 2, comma=True)))
-            diff = QTableWidgetItem("—")
+                self.setItem(row, col, QTableWidgetItem(MISSING if value is None else fmt(value, 2, comma=True)))
+            diff = QTableWidgetItem(MISSING)
             if av is not None and bv is not None:
                 # Match the existing metric comparison: compare displayed precision.
                 delta = trunc(bv, 2) - trunc(av, 2)

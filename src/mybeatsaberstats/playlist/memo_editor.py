@@ -137,7 +137,7 @@ class MemoEditor(QWidget):
         set_text(button("clear", "", "Clear formatting", "装飾解除", lambda: self.decorate(None)),
                  "Clear", "装飾解除")
         set_text(button("br", "", "Insert <br>", "改行タグを挿入", self.line_break), "Break", "改行")
-        # 開いた側が、この譜面の難易度名・リウェイトの推移（1 難易度 1 行の文）を返す関数を入れる
+        # 開いた側が、この譜面の難易度名・リウェイト履歴（1 難易度 1 行の文）を返す関数を入れる
         self.ratings = None
         self.reweights = lambda: ""
         quick = button("quick", "", "Insert or apply color", "挿入・選択文字の色変更", self.open_presets)
@@ -346,13 +346,13 @@ class MemoEditor(QWidget):
                 set_tooltip(b, f"No cached {desc} ranked stars for this map and mode",
                             f"この譜面・モードの {desc} のランク対象の★がキャッシュにありません")
         reweights = self.reweights()
-        b = item(2, 26, 14, ui_text("PPv2.9 reweights", "リウェイト（PPv2.9）"), lambda: self.insert_lines(reweights))
+        b = item(2, 26, 14, ui_text("Reweight history", "リウェイト履歴"), lambda: self.insert_lines(reweights))
         b.setEnabled(bool(reweights))
         if reweights:
-            set_tooltip(b, "Insert the ScoreSaber PPv2.9 star rating changes of this map",
-                        "この譜面の ScoreSaber PPv2.9 の★の推移を挿入します")
+            set_tooltip(b, "Insert the ScoreSaber star rating history of this map (PPv2.9 → PPv3)",
+                        "この譜面の ScoreSaber の★の履歴（PPv2.9 → PPv3）を挿入します")
         else:
-            set_tooltip(b, "This map has no PPv2.9 reweight records", "この譜面には、PPv2.9 のリウェイトの記録がありません")
+            set_tooltip(b, "No reweight history is cached for this map", "この譜面のリウェイト履歴がキャッシュにありません")
         grid.addWidget(QLabel(ui_text("Symbols", "記号")), 3, 0, 1, 40)
         for i, symbol in enumerate(SYMBOLS):
             item(4 + i // 8, i % 8 * 5, 5, symbol, lambda checked=False, s=symbol: self.preset(s))

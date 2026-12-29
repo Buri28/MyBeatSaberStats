@@ -9,6 +9,15 @@ import math
 from decimal import ROUND_DOWN, ROUND_HALF_EVEN, Decimal, InvalidOperation
 from typing import Optional
 
+#: 値が無いことを示す記号。一覧・表・ラベルの欠損はすべてこの1文字（半角ハイフン）にする。
+#: 正当な 0・空欄に意味がある列（FC・Mods など）・説明文（「未取得」など）には使わない。
+MISSING = "-"
+
+
+def or_missing(value: object) -> str:
+    """表示する値を文字列にする。None と空文字は MISSING にする（0 はそのまま）。"""
+    return MISSING if value is None or value == "" else str(value)
+
 # float の計算誤差を消すための桁。0.29 * 100 = 28.999999999999996 を 29 として扱う。
 _NOISE_PLACES = Decimal("1e-9")
 

@@ -31,4 +31,5 @@ def load_playlist_window_payload(path: Path = PLAYLIST_WINDOW_PATH) -> Dict[str,
 
 def save_playlist_window_payload(payload: Dict[str, Any], path: Path = PLAYLIST_WINDOW_PATH) -> None:
     """PlaylistWindow の state JSON を UTF-8 で保存する。"""
-    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 一覧の全行を含み十数 MB になるため、字下げはしない（字下げすると C 実装を使えず、保存中に画面が止まる）
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False), encoding="utf-8")

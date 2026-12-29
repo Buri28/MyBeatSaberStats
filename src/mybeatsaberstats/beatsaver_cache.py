@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Optional
+from typing import Callable, Dict, Iterable, Optional, Tuple
 
 import requests
 
@@ -20,6 +22,8 @@ _BEATSAVER_HASH_BATCH_SIZE = 50
 # 画面のスレッドと裏のメタ取得スレッドが同時に保存すると、片方の更新が消える。
 # 保存は「ディスクの最新を読み直す → 変わった譜面だけ反映 → 書く」をこのロックの中で行う。
 _CACHE_LOCK = threading.RLock()
+# 同時に開いた一覧でも、取得直前に直前のバッチの保存結果を確認する。
+_FETCH_LOCK = threading.Lock()
 
 
 # BeatSaver の API ベース URL。
@@ -58,9 +62,29 @@ def _parse_iso_datetime_to_ts(value: object) -> int:
     return int(dt.timestamp())
 
 
+#: 前に読み込んだ内容: (ファイル, 更新日時, サイズ, hash → 項目)。十数 MB あるため、更新されるまで解析し直さない
+_parsed_cache: Optional[Tuple[Path, int, int, Dict[str, dict]]] = None
+
+
 def load_beatsaver_meta_cache() -> Dict[str, dict]:
+    """hash → メタデータを返す（複製なので、呼び出し側で書き換えてよい）。"""
+    global _parsed_cache
+    path = _CACHE_PATH
     try:
-        raw = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
+        stat = path.stat()
+    except OSError:
+        return {}
+    parsed = _parsed_cache
+    if parsed is None or parsed[:3] != (path, stat.st_mtime_ns, stat.st_size):
+        # 更新日時を先に調べているので、読む直前に更新されても、次の呼び出しで読み直す
+        parsed = (path, stat.st_mtime_ns, stat.st_size, _read_beatsaver_meta_cache(path))
+        _parsed_cache = parsed
+    return {song_hash: dict(entry) for song_hash, entry in parsed[3].items()}
+
+
+def _read_beatsaver_meta_cache(path: Path) -> Dict[str, dict]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
     if not isinstance(raw, dict):
@@ -72,8 +96,17 @@ def load_beatsaver_meta_cache() -> Dict[str, dict]:
     for song_hash, entry in entries.items():
         normalized_hash = _normalize_hash(song_hash)
         if normalized_hash and isinstance(entry, dict):
-            normalized[normalized_hash] = dict(entry)
+            if entry.get("hash") and _normalize_hash(entry["hash"]) != normalized_hash:
+                # 別の曲のメタデータが保存されている項目は使用しない。
+                continue
+            normalized[normalized_hash] = entry
     return normalized
+
+
+def _matching_meta(cache: Dict[str, dict], song_hash: str) -> dict:
+    """別の曲の値を要求ハッシュで保存し直さない。対象外の古い項目は変更しない。"""
+    meta = cache.get(song_hash, {})
+    return meta if not meta.get("hash") or _normalize_hash(meta["hash"]) == song_hash else {}
 
 
 def _save_beatsaver_meta_changes(changes: Dict[str, dict], replaced: Optional[set] = None) -> None:
@@ -89,13 +122,14 @@ def _save_beatsaver_meta_changes(changes: Dict[str, dict], replaced: Optional[se
         latest = load_beatsaver_meta_cache()
         for song_hash, entry in changes.items():
             if song_hash in replaced:
-                latest[song_hash] = entry
+                latest[song_hash] = {**entry, **_merge_metrics(_matching_meta(latest, song_hash), entry)}
             else:
-                latest[song_hash] = _merge_meta_entry(latest.get(song_hash) or {}, entry)
+                latest[song_hash] = _merge_meta_entry(_matching_meta(latest, song_hash), entry)
         _save_beatsaver_meta_cache(latest)
 
 
 def _save_beatsaver_meta_cache(entries: Dict[str, dict]) -> None:
+    global _parsed_cache
     payload = {
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "entries": dict(sorted(entries.items())),
@@ -103,20 +137,61 @@ def _save_beatsaver_meta_cache(entries: Dict[str, dict]) -> None:
     try:
         _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(_CACHE_PATH, json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        stat = _CACHE_PATH.stat()
+        _parsed_cache = (_CACHE_PATH, stat.st_mtime_ns, stat.st_size,
+                         {key: dict(value) for key, value in entries.items()})
     except Exception:
         return
 
 
+def _metric(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _merge_metrics(existing: dict, incoming: dict) -> dict:
+    """同じハッシュの曲と譜面について、取得できた項目だけを更新する。"""
+    result = {}
+    bpm = _metric(incoming.get("beatsaver_bpm")) or _metric(existing.get("beatsaver_bpm"))
+    if bpm:
+        result["beatsaver_bpm"] = bpm
+    charts = {}
+    for source in (existing, incoming):
+        data = source.get("beatsaver_charts")
+        if not isinstance(data, dict):
+            continue
+        for chart, values in data.items():
+            if isinstance(values, dict):
+                for field in ("njs", "nps"):
+                    value = _metric(values.get(field))
+                    if value:
+                        charts.setdefault(chart, {})[field] = value
+    if charts:
+        result["beatsaver_charts"] = charts
+    return result
+
+
 def _merge_meta_entry(existing: dict, incoming: dict) -> dict:
     merged = dict(existing)
+    merged.update(_merge_metrics(existing, incoming))
     for key, value in incoming.items():
         if key == "hash":
+            continue
+        if key in ("beatsaver_bpm", "beatsaver_charts"):
             continue
         if isinstance(value, bool):
             # Python では False == 0 なので、下の falsy 判定に入れると
             # beatsaver_curated / beatsaver_verified_mapper の False が
             # 「未設定」と誤判定されて書き込まれない。bool は常に採用する。
             merged[key] = value
+            continue
+        if key == "beatsaver_duration" and value == 0:
+            merged.setdefault(key, 0)
             continue
         if value in (None, "", 0, 0.0):
             continue
@@ -138,7 +213,7 @@ def upsert_beatsaver_meta_cache(meta_entries: Iterable[dict]) -> Dict[str, dict]
                 continue
             incoming = dict(meta)
             incoming["hash"] = song_hash
-            existing = cache.get(song_hash, {})
+            existing = _matching_meta(cache, song_hash)
             merged = _merge_meta_entry(existing, incoming)
             if merged != existing:
                 cache[song_hash] = merged
@@ -201,6 +276,15 @@ def _meta_from_map_payload(payload: dict, fallback_hash: str = "", fallback_key:
         "mapper": str(metadata.get("levelAuthorName") or (payload.get("uploader") or {}).get("name") or ""),
         "beatsaver_curated": bool(payload.get("curatedAt")),
         "beatsaver_verified_mapper": bool((payload.get("uploader") or {}).get("verifiedMapper")),
+        "beatsaver_duration": int(metadata.get("duration") or 0),
+        **({
+            "beatsaver_bpm": metadata.get("bpm"),
+            "beatsaver_charts": {
+                f"{d['characteristic']}:{d['difficulty']}": {"njs": d.get("njs"), "nps": d.get("nps")}
+                for d in version.get("diffs") or []
+                if isinstance(d, dict) and d.get("characteristic") and d.get("difficulty")
+            },
+        } if version.get("hash") and (not wanted_hash or song_hash == wanted_hash) else {}),
     }
 
 
@@ -245,12 +329,12 @@ def _has_full_beatsaver_meta(entry: Optional[dict]) -> bool:
 
 
 def _fetch_beatsaver_map_by_hash(session: requests.Session, song_hash: str) -> Optional[dict]:
-    return _fetch_beatsaver_maps_by_hashes(session, [song_hash]).get(_normalize_hash(song_hash))
+    return (_fetch_beatsaver_maps_by_hashes(session, [song_hash]) or {}).get(_normalize_hash(song_hash))
 
 
 def _fetch_beatsaver_maps_by_hashes(
     session: requests.Session, song_hashes: list[str]
-) -> Dict[str, dict]:
+) -> Optional[Dict[str, dict]]:
     """BeatSaver の一括ハッシュ取得 API で、複数譜面のメタ情報をまとめて取る。
 
     /maps/hash/{hash1,hash2,...} は 1 リクエストで最大 50 件を返せる。
@@ -280,7 +364,7 @@ def _fetch_beatsaver_maps_by_hashes(
             f"bulk hash lookup failed hashes={len(normalized)}",
             exc,
         )
-        return {}
+        return None  # 通信失敗と該当なしを区別する
 
     results: Dict[str, dict] = {}
 
@@ -320,11 +404,28 @@ def _fetch_beatsaver_maps_by_hashes(
     return results
 
 
+def _lookup_done(meta: dict) -> bool:
+    return bool(meta.get("beatsaver_charts_checked")) or (_metric(meta.get("beatsaver_retry_after")) or 0) > time.time()
+
+
 def update_beatsaver_meta_cache(
     song_hashes: Iterable[str],
     session: Optional[requests.Session] = None,
     seed_map: Optional[Dict[str, str]] = None,
     on_progress: Optional[Callable[[int, int], None]] = None,
+    *,
+    chart_hashes: Iterable[str] = (),
+) -> Dict[str, dict]:
+    with _FETCH_LOCK:
+        return _update_cache(song_hashes, session, seed_map, on_progress, set(map(_normalize_hash, chart_hashes)))
+
+
+def _update_cache(
+    song_hashes: Iterable[str],
+    session: Optional[requests.Session],
+    seed_map: Optional[Dict[str, str]],
+    on_progress: Optional[Callable[[int, int], None]],
+    chart_hashes: set[str],
 ) -> Dict[str, dict]:
     cache = load_beatsaver_meta_cache()
     normalized_seeds = {
@@ -338,7 +439,7 @@ def update_beatsaver_meta_cache(
     for song_hash, beatsaver_key in normalized_seeds.items():
         if not beatsaver_key:
             continue
-        existing = cache.get(song_hash)
+        existing = _matching_meta(cache, song_hash)
         if _has_full_beatsaver_meta(existing):
             continue
         seeded = _seed_meta_from_hash_and_key(song_hash, beatsaver_key)
@@ -349,12 +450,14 @@ def update_beatsaver_meta_cache(
                 changes[song_hash] = merged
 
     missing_hashes = []
-    for raw_hash in song_hashes:
-        song_hash = _normalize_hash(raw_hash)
+    for song_hash in dict.fromkeys(map(_normalize_hash, song_hashes)):
         if not song_hash:
             continue
-        existing = cache.get(song_hash)
-        if _has_full_beatsaver_meta(existing):
+        existing = _matching_meta(cache, song_hash)
+        if _lookup_done(existing):
+            continue
+        # 曲長を保存していない旧形式の項目も取り直す
+        if song_hash not in chart_hashes and _has_full_beatsaver_meta(existing) and "beatsaver_duration" in existing:
             continue
         missing_hashes.append(song_hash)
 
@@ -366,21 +469,26 @@ def update_beatsaver_meta_cache(
             batch = missing_hashes[offset:offset + _BEATSAVER_HASH_BATCH_SIZE]
             fetched = _fetch_beatsaver_maps_by_hashes(active_session, batch)
             for song_hash in batch:
-                meta = fetched.get(song_hash)
-                if meta is not None:
+                meta = (fetched or {}).get(song_hash)
+                existing = _matching_meta(cache, song_hash)
+                if meta is None:
+                    # 失敗後は次の読み込みまで再試行せず、再起動直後の連続要求も抑える。
+                    delay = 300 if fetched is None else 86400
+                    changes[song_hash] = {**changes.get(song_hash, {}), "hash": song_hash,
+                                          "beatsaver_lookup_failed": fetched is None,
+                                          "beatsaver_retry_after": time.time() + delay}
+                    cache[song_hash] = {**existing, **changes[song_hash]}
+                elif song_hash in chart_hashes:
+                    # 難易度の補完では既存の曲情報と取得済みの値を優先する。
+                    patch = _merge_meta_entry(meta, existing)
+                    patch.update(hash=song_hash, beatsaver_charts_checked=True, beatsaver_lookup_failed=False)
+                    changes[song_hash] = patch
+                    cache[song_hash] = _merge_meta_entry(existing, patch)
+                else:
+                    meta = {**meta, **_merge_metrics(existing, meta), "beatsaver_charts_checked": True}
                     cache[song_hash] = meta
                     changes[song_hash] = meta
                     replaced.add(song_hash)
-                elif song_hash in normalized_seeds:
-                    seeded = _seed_meta_from_hash_and_key(song_hash, normalized_seeds[song_hash])
-                    if seeded is not None:
-                        # シードは中身が空の骨組みなので、素で代入すると既存の
-                        # カバー URL や曲名を消してしまう。必ずマージすること
-                        # （バッチ取得が 1 回失敗すると最大 50 件が巻き添えになる）。
-                        merged = _merge_meta_entry(cache.get(song_hash) or {}, seeded)
-                        if merged != cache.get(song_hash):
-                            cache[song_hash] = merged
-                            changes[song_hash] = merged
                 done += 1
                 if on_progress is not None:
                     on_progress(done, total)

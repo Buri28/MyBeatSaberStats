@@ -54,6 +54,15 @@ EXPECTED = {
 }
 
 
+@pytest.fixture(autouse=True)
+def restore_style_sheet():
+    """画面が適用したテーマを後のテストに残さない（残ると部品の幅が変わる）。"""
+    qapp = QApplication.instance() or QApplication([])
+    sheet = qapp.styleSheet()
+    yield
+    qapp.setStyleSheet(sheet)
+
+
 @pytest.fixture
 def app():
     return QApplication.instance() or QApplication([])
@@ -137,15 +146,20 @@ def test_main_header_texts_fit_after_language_change(app, tmp_path, monkeypatch)
             labels = (window._player_label, window._snapshot_label)
             label_need = max(l.fontMetrics().horizontalAdvance(l.text()) + 2 for l in labels)
             assert labels[0].width() == labels[1].width() == max(55, label_need)
-            buttons = (window.snapshot_button, window.snapshot_latest_button)
-            button_need = max(b.fontMetrics().horizontalAdvance(b.text()) + 18 for b in buttons)
-            assert buttons[0].width() == buttons[1].width() == max(86, button_need)
+            buttons = (window.snapshot_button, window.snapshot_latest_button, window.snapshot_delete_button)
+            upper, latest, delete = buttons
+            upper_need = max(86, upper.fontMetrics().horizontalAdvance(upper.text()) + 18)
+            half_need = max(b.fontMetrics().horizontalAdvance(b.text()) + 18 for b in (latest, delete))
+            assert upper.width() == max(upper_need + upper_need % 2, 2 * half_need + 2)
+            assert delete.text() == "Delete"
             for language in ("ja", "en", "ja"):
                 apply_tooltip_language(language)
                 labels = (window._player_label, window._snapshot_label)
-                buttons = (window.snapshot_button, window.snapshot_latest_button)
+                buttons = (window.snapshot_button, window.snapshot_latest_button, window.snapshot_delete_button)
                 assert labels[0].width() == labels[1].width()
-                assert buttons[0].width() == buttons[1].width()
+                assert latest.width() == delete.width()
+                assert upper.width() == latest.width() + 2 + delete.width()
+                assert delete.text() == ("削除" if language == "ja" else "Delete")
                 for widget in labels + buttons:
                     # ボタンは左右の余白（8px×2）の分も要る
                     padding = 16 if widget in buttons else 0
@@ -196,14 +210,14 @@ def test_playlist_window_uses_same_terms(playlist_window, tmp_path, monkeypatch,
     window = playlist_window()
     tabs = window._source_tabs
     assert [tabs.tabText(i) for i in range(tabs.count())] == expected["tabs"]
-    assert window.windowTitle() == expected["playlist_title"]
+    assert window.windowTitle() == expected["playlist_title"] + " - ScoreSaber"
     # メイン画面の「マップ」ボタンとタブ名が同じ言葉
     assert expected["maps_button"].endswith(expected["tabs"][1])
     # 開いたあとで言語を切り替えてもタブ名・タイトルが付いてくる
     other = "en" if language == "ja" else "ja"
     apply_tooltip_language(other)
     assert [tabs.tabText(i) for i in range(tabs.count())] == EXPECTED[other]["tabs"]
-    assert window.windowTitle() == EXPECTED[other]["playlist_title"]
+    assert window.windowTitle() == EXPECTED[other]["playlist_title"] + " - ScoreSaber"
 
 
 def test_terms_table_has_both_languages():

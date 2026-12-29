@@ -18,15 +18,19 @@ import tempfile
 import threading
 from urllib.parse import quote
 import zipfile
-from dataclasses import dataclass, field, asdict, replace
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import cmp_to_key
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import requests
 
+from shiboken6 import isValid
 from PySide6.QtCore import (
-    Qt, QObject, Signal, QUrl, QSize, QDate, QTimer, QEvent,
+    Qt, QObject, Signal, QUrl, QSize, QDate, QTimer, QEvent, QCollator,
     QPersistentModelIndex, QPointF, QRect, QRectF,
 )
 from PySide6.QtGui import QColor, QImage, QPainter, QFont, QPixmap, QDesktopServices, QIcon, QPalette, QPen, QPolygonF
@@ -88,17 +92,17 @@ from .tooltips import (
     PLAYLIST_WINDOW_TITLE, add_language_listener, localize_button_box, make_label, set_placeholder, set_text,
     set_tooltip, set_window_title, term, ui_text,
 )
-from .numfmt import fmt
-from .modifiers import parse_modifiers
+from .numfmt import MISSING, fmt, or_missing
+from .modifiers import accsaber_mods, classify_play, parse_modifiers
 from .snapshot import BASE_DIR, RESOURCES_DIR
 from .accsaber_reloaded import is_pending_difficulty as _is_rl_pending_difficulty
 from . import ss_realm, tinyhonyakurouter_client, mtran, ollama
 from .playlist import map_memo
 from .playlist.memo_markup import display_html
 from .playlist.memo_editor import MemoEditor
-from .playlist.memo_presets import ranked_lines, reweight_lines
+from .playlist.memo_presets import in_memo, ranked_lines, reweight_lines
 from .playlist.reweight_panel import ReweightPanel
-from .playlist import installed_maps
+from .playlist import gc_pause, installed_maps, score_files
 from .playlist.batch_config import (
     BatchConfig as _BatchConfig,
     load_enabled_playlist_batch_configs as _load_enabled_playlist_batch_configs,
@@ -111,7 +115,10 @@ from .playlist.window_state import (
     save_playlist_window_payload,
 )
 from .beatleader_mapper_cache import build_bl_mapper_played_cache_from_local, load_bl_mapper_played_cache, refresh_bl_mapper_played_cache
-from .beatsaver_cache import BEATSAVER_API_BASE, load_beatsaver_meta_cache, update_beatsaver_meta_cache, upsert_beatsaver_meta_cache, _has_full_beatsaver_meta
+from .beatsaver_cache import (
+    BEATSAVER_API_BASE, _has_full_beatsaver_meta, _lookup_done, _matching_meta, _metric,
+    load_beatsaver_meta_cache, update_beatsaver_meta_cache, upsert_beatsaver_meta_cache,
+)
 from .settings_store import (
     load_beatsaber_dir as _load_beatsaber_dir_setting,
     load_mapper_load_new_after_maps as _load_mapper_load_new_after_maps_setting,
@@ -119,7 +126,11 @@ from .settings_store import (
     save_beatsaber_dir as _save_beatsaber_dir_setting,
     save_playlist_export_dir as _save_playlist_export_dir_setting,
 )
-from .ss_reweight_history import chart_history, load_charts, lookup_chart, star_chain
+from . import ss_reweight_history
+from .ss_reweight_history import (
+    SHORT_NAMES, chart_history, load_charts, load_stars, lookup_chart, lookup_history, reweight_history, star_trend,
+    PPV3_PERIOD, load_periods, star_delta,
+)
 from .theme import detect_system_dark, is_crystal, is_dark, table_stylesheet
 from .http_client import make_session, get_shared_session as _get_shared_session
 
@@ -171,12 +182,15 @@ class _SwapSortArrowStyle(QProxyStyle):
 
     @staticmethod
     def _arrow_rect(option, widget) -> QRect:
-        """Memo 列の矢印が見出しの文字に重なる幅なら、右端の余白へ寄せた位置を返す。"""
+        """Memo 列と Miss の列の矢印が見出しの文字に重なる幅なら、右端の余白へ寄せた位置を返す。"""
         rect = QRect(option.rect)
-        if isinstance(widget, QHeaderView) and option.section == _COL_MEMO:
+        col = option.section if isinstance(widget, QHeaderView) else -1
+        if col == _COL_MEMO or _STATS_START <= col < _STATS_END:
             # 矢印は列の右端から 20px の位置に幅 12 で描かれる。見出しのドラッグ中の像は原点が違うので相対で動かす
-            text_width = widget.fontMetrics().horizontalAdvance(_COL_LABELS[_COL_MEMO])
-            if widget.sectionSize(_COL_MEMO) - 20 < text_width:
+            text_width = widget.fontMetrics().horizontalAdvance(_COL_LABELS[col] if col == _COL_MEMO else _MISS_HEADER)
+            if col != _COL_MEMO:
+                text_width += 20  # サービスのアイコンと余白
+            if widget.sectionSize(col) - 20 < text_width:
                 rect.translate(7, 0)
         return rect
 
@@ -913,10 +927,12 @@ def export_playlist_configs(
                 step += 1
             else:
                 base_maps = {"ss": ss_maps, "bl": bl_maps, "rl": rl_maps, "acc": rl_maps}.get(config.source, [])
-            # SS / BL / AccSaber の列（ss_player_pp など）で並べる設定は、列の値を先に埋める。
+            # SS / BL / AccSaber の列（ss_player_pp・FC・Miss など）で並べる設定は、列の値を先に埋める。
             # 埋めないと全部 0 になり、出力が曲名順になっていた（画面では埋めてから並べている）。
             # list そのものを覚える（id() は捨てた list の番号が使い回されることがある）
-            if config.sort_mode.startswith(("ss_", "bl_", "rl_", "acc_")) and not any(
+            needs_fill = config.sort_mode.startswith(("ss_", "bl_", "rl_", "acc_", "fc_", "mods_", "njs_", "nps_", "bpm_")) or (
+                config.source in ("rl", "acc") and config.sort_mode.startswith("status_"))
+            if needs_fill and not any(
                 base_maps is filled for filled in service_filled
             ):
                 _refresh_snapshot_entries_service_columns(base_maps, steam_id, pp_mode)
@@ -1131,10 +1147,10 @@ def show_bl_mapper_top_dialog(parent: Optional[QWidget], cache_data: dict, limit
         table.setRowCount(len(visible_rows))
         for row, (mapper_name, count_value) in enumerate(visible_rows, start=1):
             rank_item = _NumItem(str(row), float(row))
-            rank_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            rank_item.setTextAlignment(_ALIGN_RIGHT)
             mapper_item = QTableWidgetItem(mapper_name)
             played_item = _NumItem(f"{count_value:,}", float(count_value))
-            played_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            played_item.setTextAlignment(_ALIGN_RIGHT)
             table.setItem(row - 1, 0, rank_item)
             table.setItem(row - 1, 1, mapper_item)
             table.setItem(row - 1, 2, played_item)
@@ -1243,6 +1259,9 @@ class MapEntry:
     beatleader_local1_replay_url: str = ""
     beatleader_attempts: int = 0
     beatleader_replays_watched: int = 0
+    ss_stats: Optional[dict] = None
+    bl_stats: Optional[dict] = None
+    rl_stats: Optional[dict] = None
     ss_stars: float = 0.0
     ss_player_pp: float = 0.0
     ss_player_acc: float = 0.0
@@ -1269,18 +1288,24 @@ class MapEntry:
     rl_played_at_ts: int = 0
     # Display-only fallbacks (e.g. missing difficulty → ExpertPlus) are not map data.
     memo_chart_known: bool = True
+    njs: Optional[float] = None
+    nps: Optional[float] = None
+    bpm: Optional[float] = None
 
     @property
     def status_str(self) -> str:
         """一覧表示用のステータス文字列を返す。"""
+        return self.status_text(self.cleared, self.nf_clear, self.player_mods)
+
+    def status_text(self, cleared, nf_clear, mods):
         queued_suffix = "[Q]" if self.pending else ""
-        if self.cleared:
+        if cleared:
             return f"{STATUS_CLEARED}{queued_suffix}"
-        if self.nf_clear:
-            if not self.player_mods or "NF" in parse_modifiers(self.player_mods):
+        if nf_clear:
+            if not mods or "NF" in parse_modifiers(mods):
                 return f"{STATUS_NF}{queued_suffix}"
             # SS / NA など、NF 以外の修飾子でクリアにならない場合
-            return f"{STATUS_WARN}{self.player_mods}{queued_suffix}"
+            return f"{STATUS_WARN}{mods}{queued_suffix}"
         return f"{STATUS_UNPLAYED}{queued_suffix}"
 
     @property
@@ -1307,15 +1332,68 @@ class MapEntry:
 
     def to_dict(self) -> dict:
         """永続化用に MapEntry を辞書化する。"""
-        return asdict(self)
+        values = self.__dict__
+        return {name: values[name] for name in _ENTRY_FIELDS}
 
     @classmethod
     def from_dict(cls, data: dict) -> "MapEntry":
         """保存済み辞書から MapEntry を復元する。"""
-        known = {field_name for field_name in cls.__dataclass_fields__.keys()}  # type: ignore[attr-defined]
-        fields = {key: value for key, value in data.items() if key in known}
+        fields = {key: value for key, value in data.items() if key in _ENTRY_FIELDS}
         fields.setdefault("memo_chart_known", False)  # Legacy snapshots lack provenance.
         return cls(**fields)
+
+
+#: MapEntry の項目名（定義順）。一覧の全行で使用するため、1 行ごとに作り直さない
+_ENTRY_FIELDS: Dict[str, None] = dict.fromkeys(MapEntry.__dataclass_fields__)
+#: 各サービスの列を埋めるときに変わる項目。これ以外が変わった行は、行全体を描き直す
+_SERVICE_FIELDS = frozenset(
+    name for name in _ENTRY_FIELDS if name.startswith(("ss_", "bl_", "rl_", "beatleader_"))
+) | {
+    "acc_category_value", "acc_complexity_value", "acc_player_acc", "acc_player_rank_value", "acc_ap_value",
+    "njs", "nps", "bpm", "acc_played_at_ts", "stars", "max_pp", "player_pp",
+}
+#: 列を埋めている間に、譜面の選択や BeatSaver の情報の取得で画面側が補う項目。空の値では上書きしない
+_UI_FILLED_FIELDS = frozenset(
+    name for name in _ENTRY_FIELDS if name.startswith("beatsaver_") or name.endswith("_url")
+) | {"leaderboard_id", "song_author", "mapper", "njs", "nps", "bpm"}
+_REPLAY_URL_FIELDS = tuple(name for name in _ENTRY_FIELDS if name.endswith("_replay_url"))
+
+
+def _same_charts(before: List[MapEntry], after: List[MapEntry]) -> bool:
+    """2 つの一覧が、同じ譜面を同じ順に並べたものか。"""
+    return len(before) == len(after) and all(
+        a.song_hash == b.song_hash and a.difficulty == b.difficulty and a.mode == b.mode and a.source == b.source
+        for a, b in zip(before, after)
+    )
+
+
+def _filled_replay_urls(entries: List[MapEntry]) -> Dict[int, Dict[str, str]]:
+    """選択したときに調べたリプレイのリンクを、持っている entry の分だけ返す（id(entry) → 項目名 → リンク）。"""
+    filled = {}
+    for entry in entries:
+        values = entry.__dict__
+        urls = {name: values[name] for name in _REPLAY_URL_FIELDS if values[name]}
+        if urls:
+            filled[id(entry)] = urls
+    return filled
+
+
+def _copy_changed_fields(target: MapEntry, new: MapEntry, old_urls: Optional[Dict[str, str]] = None) -> set[str]:
+    """new の値を target に写し、変わった項目名を返す。
+
+    old_urls は、列を埋め始める前からあったリプレイのリンク。順位が変わって古くなることがあるため残さない。
+    """
+    current, values = target.__dict__, new.__dict__
+    if current == values:
+        return set()
+    changed = {
+        name for name, value in values.items()
+        if current.get(name) != value
+        and (value or name not in _UI_FILLED_FIELDS or (old_urls and old_urls.get(name) == current.get(name)))
+    }
+    for name in changed:
+        current[name] = values[name]
+    return changed
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1390,6 +1468,17 @@ def _parse_local_date_filter(value: object, *, end_of_day: bool = False) -> Opti
     return dt.astimezone().astimezone(timezone.utc)
 
 
+def _apply_chart_metrics(entry: MapEntry, meta: dict) -> None:
+    if entry.song_hash and str(meta.get("hash") or "").upper() == entry.song_hash.upper():
+        entry.bpm = entry.bpm or _metric(meta.get("beatsaver_bpm"))
+        charts = meta.get("beatsaver_charts")
+        if entry.memo_chart_known and isinstance(charts, dict):
+            chart = charts.get(f"{entry.mode}:{entry.difficulty}")
+            if isinstance(chart, dict):
+                entry.njs = _metric(entry.njs) or _metric(chart.get("njs"))
+                entry.nps = _metric(entry.nps) or _metric(chart.get("nps"))
+
+
 def _apply_beatsaver_meta(entry: MapEntry, meta: Optional[dict]) -> None:
     """BeatSaver metadata を entry の不足フィールドへ補完する。"""
     beatsaver_key = str(entry.beatsaver_key or (meta or {}).get("beatsaver_key") or "").strip()
@@ -1404,6 +1493,11 @@ def _apply_beatsaver_meta(entry: MapEntry, meta: Optional[dict]) -> None:
     if not meta:
         return
 
+    _apply_chart_metrics(entry, meta)
+
+    # ScoreSaber のランク情報などには曲長が無いため、BeatSaver の値で補う
+    if entry.duration_seconds <= 0:
+        entry.duration_seconds = int(meta.get("beatsaver_duration") or 0)
     if not entry.beatsaver_cover_url:
         entry.beatsaver_cover_url = str(meta.get("beatsaver_cover_url") or "")
     if not entry.beatsaver_preview_url:
@@ -1416,14 +1510,15 @@ def _apply_beatsaver_meta(entry: MapEntry, meta: Optional[dict]) -> None:
         entry.beatsaver_description = str(meta.get("beatsaver_description") or "")
     if entry.beatsaver_uploaded_ts <= 0:
         entry.beatsaver_uploaded_ts = int(meta.get("beatsaver_uploaded_ts") or 0)
-    if entry.beatsaver_votes <= 0:
-        entry.beatsaver_votes = int(meta.get("beatsaver_votes") or 0)
-    if entry.beatsaver_upvotes <= 0:
-        entry.beatsaver_upvotes = int(meta.get("beatsaver_upvotes") or 0)
-    if entry.beatsaver_downvotes <= 0:
-        entry.beatsaver_downvotes = int(meta.get("beatsaver_downvotes") or 0)
-    if entry.beatsaver_rating <= 0:
-        entry.beatsaver_rating = float(meta.get("beatsaver_rating") or 0.0)
+    # 保存済みの 0 票を別時点の票数で上書きしない。旧キャッシュでは 0 のキーが省略される。
+    if not _beatsaver_votes_known(entry):
+        total = meta.get("beatsaver_votes") or 0
+        up = meta.get("beatsaver_upvotes") or 0
+        down = meta.get("beatsaver_downvotes") or 0
+        if _valid_vote_counts(total, up, down):
+            entry.beatsaver_votes, entry.beatsaver_upvotes, entry.beatsaver_downvotes = total, up, down
+    if not _valid_rating(entry.beatsaver_rating):
+        entry.beatsaver_rating = _valid_rating(meta.get("beatsaver_rating"))
     if meta.get("beatsaver_curated"):
         entry.beatsaver_curated = True
     if meta.get("beatsaver_verified_mapper"):
@@ -1436,6 +1531,37 @@ def _apply_beatsaver_meta(entry: MapEntry, meta: Optional[dict]) -> None:
         cached_mapper = str(meta.get("mapper") or "").strip()
         if cached_mapper:
             entry.mapper = cached_mapper
+
+
+def _valid_vote_counts(total, up, down) -> bool:
+    return (all(type(n) is int and n >= 0 for n in (total, up, down))
+            and total > 0 and up + down == total)
+
+
+def _beatsaver_votes_known(entry: MapEntry) -> bool:
+    return entry.source == "beatsaver" or _valid_vote_counts(
+        entry.beatsaver_votes, entry.beatsaver_upvotes, entry.beatsaver_downvotes)
+
+
+def _beatsaver_sort_value(entry: MapEntry, value: float) -> float:
+    """未取得の票数は実際の 0 票より小さく扱う。"""
+    return value if _beatsaver_votes_known(entry) and value is not None else -1
+
+
+def _valid_rating(value) -> float:
+    try:
+        rating = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return rating if 0 < rating <= 100 else 0.0
+
+
+def _beatsaver_rating_percent(entry: MapEntry) -> float:
+    """BeatSaver の Rating を % で返す。BeatSaver の一覧は player_pp に % を持ち、ほかの一覧は取得した metadata を使う。"""
+    if entry.source == "beatsaver":
+        return _valid_rating(entry.player_pp)
+    rating = _valid_rating(entry.beatsaver_rating)
+    return rating * 100.0 if rating <= 1.0 else rating
 
 
 def _enrich_entries_with_beatsaver_cache(entries: List[MapEntry]) -> List[MapEntry]:
@@ -1469,6 +1595,9 @@ def _cache_beatsaver_meta_from_entries(entries: List[MapEntry]) -> List[MapEntry
             continue
         meta_entries.append({
             "hash": song_hash,
+            **({"beatsaver_bpm": entry.bpm} if entry.source == "beatsaver" else {}),
+            **({"beatsaver_charts": {f"{entry.mode}:{entry.difficulty}": {"njs": entry.njs, "nps": entry.nps}}}
+               if entry.source == "beatsaver" and entry.memo_chart_known and (entry.njs or entry.nps) else {}),
             "beatsaver_key": str(entry.beatsaver_key or "").strip(),
             "beatsaver_page_url": str(entry.beatsaver_page_url or "").strip(),
             "beatsaver_download_url": str(entry.beatsaver_download_url or "").strip(),
@@ -1489,6 +1618,25 @@ def _cache_beatsaver_meta_from_entries(entries: List[MapEntry]) -> List[MapEntry
     return _enrich_entries_with_beatsaver_cache(entries)
 
 
+def _missing_chart_hashes(entries: List[MapEntry], cache: Dict[str, dict]) -> OrderedDict[str, None]:
+    """同じ曲の全行を調べ、未取得の難易度がある曲を表示順に返す。"""
+    missing = OrderedDict()
+    for entry in entries:
+        key = (entry.song_hash or "").upper()
+        if not key or not (entry.memo_chart_known and entry.mode and entry.difficulty):
+            continue
+        if _metric(entry.njs) and _metric(entry.nps):
+            continue
+        if not _lookup_done(_matching_meta(cache, key)):
+            missing[key] = None
+    return missing
+
+
+def _needs_beatsaver_duration(entry: MapEntry, meta: Optional[dict]) -> bool:
+    """曲長が無く、BeatSaver の曲長もまだ取得していないか。"""
+    return entry.duration_seconds <= 0 and "beatsaver_duration" not in (meta or {})
+
+
 def _collect_beatsaver_cache_targets(entries: List[MapEntry]) -> Tuple[List[str], Dict[str, str]]:
     """BeatSaver API 補完が必要な hash と seed key を収集する。"""
     missing_hashes: List[str] = []
@@ -1505,7 +1653,7 @@ def _collect_beatsaver_cache_targets(entries: List[MapEntry]) -> Tuple[List[str]
         has_link = bool(entry.beatsaver_key or entry.beatsaver_page_url or entry.beatsaver_download_url)
         # beatsaver_curated キーが存在しない旧キャッシュエントリも API 再取得対象に含める
         needs_refresh = "beatsaver_curated" not in (cache.get(song_hash) or {})
-        if not has_link or needs_refresh:
+        if not has_link or needs_refresh or _needs_beatsaver_duration(entry, cache.get(song_hash)):
             missing_hashes.append(song_hash)
     return missing_hashes, seed_map
 
@@ -1720,6 +1868,37 @@ def load_beatsaver_maps(
 # 数値ソート対応アイテム
 # ──────────────────────────────────────────────────────────────────────────────
 
+# 1 つの一覧で数十万回使うため、値の組み合わせは 1 回だけ作る
+_ALIGN_LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+_ALIGN_RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+
+
+class _StarDeltaItem(QTableWidgetItem):
+    """★の増減のセル。値の無い行は、昇順・降順のどちらでも下に並べる。同じ値は曲名の順。"""
+
+    def __init__(self, delta: Optional[float], name: str) -> None:
+        text = MISSING if delta is None else f"{delta:+.2f}" if delta else "0.00"
+        super().__init__(text)
+        self.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.delta = delta
+        self._name = name.lower()
+
+    def __lt__(self, other: "QTableWidgetItem") -> bool:  # type: ignore[override]
+        if not isinstance(other, _StarDeltaItem):
+            return False
+        table = self.tableWidget()
+        descending = table is not None and (
+            table.horizontalHeader().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder)
+        if self.delta is None and other.delta is None:
+            # Qt の降順は比較が反転するので、曲名の順を保つように反転しておく
+            return self._name > other._name if descending else self._name < other._name
+        if self.delta is None:
+            return descending
+        if other.delta is None:
+            return not descending
+        return (self.delta, self._name) < (other.delta, other._name)
+
+
 class _NumItem(QTableWidgetItem):
     def __init__(self, text: str, sort_val: float = 0.0) -> None:
         """表示文字列とは別に数値ソート値を保持するセル項目。"""
@@ -1765,7 +1944,7 @@ def _diff_item(difficulty: str) -> QTableWidgetItem:
     """難易度短縮表記と色付き背景を持つセル項目を返す。"""
     short, color = _DIFF_INFO.get(difficulty, (difficulty[:4], QColor("#aaaaaa")))
     _diff_val = {"Easy": 1, "Normal": 3, "Hard": 5, "Expert": 7, "ExpertPlus": 9}
-    item = _NumItem(short, float(_diff_val.get(difficulty, 0)))
+    item = _NumItem(short or MISSING, float(_diff_val.get(difficulty, 0)))
     item.setBackground(color)
     item.setForeground(QColor("#DDDDDD") if is_dark() else QColor("#000000"))
     item.setToolTip(difficulty)
@@ -1780,7 +1959,7 @@ def _diff_item(difficulty: str) -> QTableWidgetItem:
 def _mode_item(mode: str) -> QTableWidgetItem:
     """プレイモード短縮表記のセル項目を返す。"""
     short = _MODE_INFO.get(mode, mode[:4])
-    item = _NumItem(short, float(_MODE_ORDER.get(mode, 0)))
+    item = _NumItem(short or MISSING, float(_MODE_ORDER.get(mode, 0)))
     item.setToolTip(mode)
     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
     return item
@@ -1789,7 +1968,7 @@ def _mode_item(mode: str) -> QTableWidgetItem:
 def _format_duration(seconds: int) -> str:
     """秒数を一覧表示用の hh:mm:ss / mm:ss 文字列へ変換する。"""
     if seconds <= 0:
-        return "-"
+        return MISSING
     minutes, sec = divmod(seconds, 60)
     hours, minutes = divmod(minutes, 60)
     if hours > 0:
@@ -1800,7 +1979,7 @@ def _format_duration(seconds: int) -> str:
 def _duration_item(seconds: int) -> QTableWidgetItem:
     """曲長セル用の数値ソート付き項目を返す。"""
     item = _NumItem(_format_duration(seconds), float(seconds))
-    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    item.setTextAlignment(_ALIGN_RIGHT)
     return item
 
 
@@ -1826,14 +2005,14 @@ def _preview_text_to_html(text: str) -> str:
 def _format_played_at(ts: int) -> str:
     """プレイ日時 Unix 秒を一覧表示文字列へ変換する。"""
     if ts <= 0:
-        return "-"
-    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+        return MISSING
+    return datetime.fromtimestamp(ts).isoformat(" ", "minutes")
 
 
 def _played_at_item(ts: int) -> QTableWidgetItem:
     """プレイ日時列用の数値ソート付きセル項目を返す。"""
     item = _NumItem(_format_played_at(ts), float(ts))
-    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    item.setTextAlignment(_ALIGN_RIGHT)
     return item
 
 
@@ -1849,15 +2028,15 @@ def _played_status_item(ts: int, played: bool) -> QTableWidgetItem:
     """日時がない場合は Played / - を含めて状態表示するセル項目を返す。"""
     if ts > 0:
         return _played_at_item(ts)
-    item = _NumItem("Played" if played else "-", 0.0 if played else -1.0)
-    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    item = _NumItem("Played" if played else MISSING, 0.0 if played else -1.0)
+    item.setTextAlignment(_ALIGN_RIGHT)
     return item
 
 
 def _format_source_date(ts: int, *, include_time: bool = False) -> str:
     """譜面の作成日・ランク日を表示用文字列へ変換する。"""
     if ts <= 0:
-        return "-"
+        return MISSING
     fmt = "%Y-%m-%d %H:%M" if include_time else "%Y-%m-%d"
     return datetime.fromtimestamp(ts).strftime(fmt)
 
@@ -1866,7 +2045,7 @@ def _source_date_item(ts: int, *, include_time: bool = False) -> QTableWidgetIte
     """Source Date 列用の数値ソート付きセル項目を返す。"""
     sort_value = float(ts) if ts > 0 else -1.0
     item = _NumItem(_format_source_date(ts, include_time=include_time), sort_value)
-    item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    item.setTextAlignment(_ALIGN_LEFT)
     return item
 
 
@@ -1878,11 +2057,13 @@ def _sort_dir_from_mode(sort_mode: str) -> str:
         "acc_ap_high", "accsvc_acc_high", "acc_rank_high", "acc_complexity_desc", "acc_cat_desc", "acc_played_desc",
         "rl_ap_high", "rl_acc_high", "rl_rank_high", "rl_complexity_desc", "rl_cat_desc", "rl_played_desc",
         "pp_high", "ap_high", "acc_high", "rank_high", "star_desc", "fc_desc", "duration_desc",
-        "bs_rate_high", "bs_upvotes_high", "bs_downvotes_high",
+        "bs_rate_high", "bs_upvotes_high", "bs_downvotes_high", "reweight_desc",
         "bl_watched_desc", "bl_mapper_played_desc",
         "bl_maps_watched_desc", "bl_maps_played_desc",
         "status_desc", "song_desc", "date_desc", "playtime_desc", "diff_desc", "mode_desc", "cat_desc",
         "mapper_desc", "author_desc", "memo_desc",
+        "njs_desc", "nps_desc", "bpm_desc",
+        "ss_fc_desc", "bl_fc_desc", "rl_fc_desc", "ss_miss_desc", "bl_miss_desc", "rl_miss_desc", "mods_desc", "dl_desc", "del_desc",
     ) else "asc"
 
 
@@ -2013,40 +2194,25 @@ def _make_playlist_cover(
 def _make_bplist(title: str, entries: List[MapEntry], image: str = "") -> dict:
     """MapEntry の並びから bplist を作る。
 
-    - 同じ曲（hash）は 1 つにまとめ、難易度を並べる（最初に出てきた位置に置く）。
-    - 難易度が分からない行があれば、その曲は難易度を付けずに曲全体として出す。
+    - 1 行を 1 項目（難易度 1 つ）にし、渡された順に並べる。同じ曲（hash）の行もまとめない。
+    - 難易度が分からない行は、難易度を付けずに曲全体として出す。
       以前は ExpertPlus を補っていたので、E+ の無い譜面だと壊れたエントリになっていた。
     - hash が無く BeatSaver の key だけ分かる曲は key で出す。どちらも無ければ出さない。
     """
     songs: List[dict] = []
-    by_id: Dict[str, dict] = {}
-    whole_song: set = set()
     for e in entries:
         song_hash = (e.song_hash or "").strip().upper()
         key = str(getattr(e, "beatsaver_key", "") or "").strip()
-        song_id = f"hash:{song_hash}" if song_hash else (f"key:{key.lower()}" if key else "")
-        if not song_id:
+        if not song_hash and not key:
             continue
-        song = by_id.get(song_id)
-        if song is None:
-            song = {"songName": e.song_name, "difficulties": []}
-            if song_hash:
-                song["hash"] = song_hash
-            else:
-                song["key"] = key
-            by_id[song_id] = song
-            songs.append(song)
-        if not e.difficulty:
-            whole_song.add(song_id)
-            continue
-        diff_item = {"characteristic": e.mode or "Standard", "name": e.difficulty}
-        if diff_item not in song["difficulties"]:
-            song["difficulties"].append(diff_item)
-    for song_id in whole_song:
-        by_id[song_id].pop("difficulties", None)
-    for song in songs:
-        if "difficulties" in song and not song["difficulties"]:
-            song.pop("difficulties")
+        song: dict = {"songName": e.song_name}
+        if e.difficulty:
+            song["difficulties"] = [{"characteristic": e.mode or "Standard", "name": e.difficulty}]
+        if song_hash:
+            song["hash"] = song_hash
+        else:
+            song["key"] = key
+        songs.append(song)
     return {
         "playlistTitle": title,
         "playlistAuthor": "MyBeatSaberStats",
@@ -2082,25 +2248,28 @@ def _save_bplist(parent: QWidget, title: str, entries: List[MapEntry], init_dir:
 def _fetch_rl_ap_index(
     player_id: str,
     session: Optional[requests.Session] = None,
-) -> Dict[str, Tuple[float, int, int]]:
-    """AccSaber Reloaded プレイヤーの mapDifficultyId → (ap, rank, played_at_ts) インデックスを取得する。
+) -> Dict[str, Tuple[float, int, int, float, dict]]:
+    """AccSaber Reloaded プレイヤーの mapDifficultyId → (ap, rank, played_at_ts, accuracy, stats) インデックスを取得する。
 
     キャッシュが存在する場合はキャッシュから読み込む。
     """
     if not player_id:
         return {}
 
-    def _build_index(scores: list) -> Dict[str, Tuple[float, int, int]]:
-        result: Dict[str, Tuple[float, int, int]] = {}
+    def _build_index(scores: list) -> Dict[str, Tuple[float, int, int, float, dict]]:
+        result: Dict[str, Tuple[float, int, int, float, dict]] = {}
         for score in scores:
             diff_id = score.get("mapDifficultyId")
             ap = float(score.get("ap") or 0)
             rank = int(score.get("rank") or 0)
             played_at_ts = _parse_iso_datetime_to_ts(score.get("timeSet"))
             if diff_id and ap > 0:
-                prev_ap = result.get(diff_id, (0.0, 0, 0))[0]
+                prev_ap = result.get(diff_id, (0.0, 0, 0, 0.0))[0]
                 if prev_ap < ap:
-                    result[diff_id] = (ap, rank, played_at_ts)
+                    miss, bad = score.get("misses"), score.get("badCuts")
+                    stats = {"fc": score.get("fullCombo"), "mods": accsaber_mods(score.get("modifierIds")),
+                             "misses": miss + bad if miss is not None and bad is not None else None}
+                    result[diff_id] = (ap, rank, played_at_ts, float(score.get("accuracy") or 0) * 100, stats)
         return result
 
     from .accsaber_reloaded import load_player_scores_from_cache as _load_rl_score_cache
@@ -2132,20 +2301,26 @@ def load_accsaber_reloaded_maps(
     steam_id: Optional[str] = None,
     category: str = "all",
     on_progress=None,
+    check_new_batches: bool = True,
 ) -> List[MapEntry]:
-    """AccSaber Reloaded のマップ一覧を構築し、API 別リクエスト数をログへ出す。"""
+    """AccSaber Reloaded のマップ一覧を構築し、API 別リクエスト数をログへ出す。
+
+    check_new_batches=False（画面の表示）では、保存済みの全マップをそのまま使用し、通信しない。
+    保存済みの全マップは Snapshot の取得と update_all_maps_cache_if_stale() が更新する。
+    """
     from .http_client import request_scope
 
     with request_scope(f"AccSaber マップ取得 category={category}"):
-        return _load_accsaber_reloaded_maps(steam_id, category, on_progress)
+        return _load_accsaber_reloaded_maps(steam_id, category, on_progress, check_new_batches)
 
 
 def _load_accsaber_reloaded_maps(
     steam_id: Optional[str] = None,
     category: str = "all",
     on_progress=None,
+    check_new_batches: bool = True,
 ) -> List[MapEntry]:
-    """AccSaber Reloaded の全マップを API から取得し BL ランク情報を付与する。
+    """AccSaber Reloaded の全マップ（保存済みが無ければ API から取得）に BL ランク情報を付与する。
 
     category: "all" | "true" | "standard" | "tech"
     on_progress(done: int, total: int, label: str) — 進捗コールバック（省略可）
@@ -2168,6 +2343,26 @@ def _load_accsaber_reloaded_maps(
         uuid = _NON_OVERALL_IDS.get(category, "")
         target_cat_uuids = {uuid} if uuid else set()
 
+    # 元のファイルがどれも更新されていなければ、前に作った一覧を使用する
+    def _sources() -> Tuple[Tuple[str, bool, int, int], ...]:
+        names = ["accsaber_reloaded_maps.json", "beatleader_ranked_maps.json"]
+        if steam_id:
+            names += [f"accsaber_reloaded_player_scores_{steam_id}.json",
+                      f"beatleader_player_scores_{steam_id}.json", f"scoresaber_player_scores_{steam_id}.json"]
+        return _file_signature(*(_CACHE_DIR / name for name in names))
+
+    logic = _snapshot_logic()
+    sources = _sources()
+    cache_key = ("acc", steam_id or "", category, sources)
+    if not check_new_batches:
+        cached_entries = logic._MAP_ENTRIES_CACHE.get(cache_key)
+        if cached_entries is not None:
+            if on_progress:
+                on_progress(1, 1, "Done")
+            return _enrich_entries_with_beatsaver_cache(_clone_entries(cached_entries))
+    # スコアが保存されていないプレイヤーの AP は API から取得するため、更新されたかをファイルでは判定できない
+    reusable = not steam_id or sources[2][1]
+
     # AccSaber Reloaded の全マップを取得（キャッシュ優先）
     session = make_session()
 
@@ -2176,49 +2371,34 @@ def _load_accsaber_reloaded_maps(
             on_progress(page, total, f"Fetching AccSaber maps... {page}/{total}")
 
     from .accsaber_reloaded import (
-        fetch_all_maps_full,
+        fetch_and_store_all_maps,
+        load_all_maps_from_cache,
         load_all_maps_with_recent_batch_fallback as _load_rl_cache,
     )
-    all_maps = _load_rl_cache(session=session)
+    all_maps = _load_rl_cache(session=session) if check_new_batches else load_all_maps_from_cache()
     if all_maps is None:
-        all_maps = fetch_all_maps_full(session=session, on_progress=_rl_progress)
+        all_maps = fetch_and_store_all_maps(session, on_progress=_rl_progress)
     elif on_progress:
         on_progress(1, 1, "Loaded AccSaber maps from cache")
 
     # RL プレイヤースコア (AP, rank) を mapDifficultyId でインデックス化
-    # mapDifficultyId -> (ap, rank)
-    rl_ap_index: Dict[str, Tuple[float, int, int]] = {}
+    rl_ap_index: Dict[str, Tuple[float, int, int, float, dict]] = {}
     if steam_id:
         if on_progress:
             on_progress(0, 1, "Fetching RL player scores (AP)...")
         try:
             rl_ap_index = _fetch_rl_ap_index(steam_id, session=session)
         except Exception:
-            pass  # AP 取得失敗時は 0 のまま
+            reusable = False  # AP 取得失敗時は 0 のまま（次の表示で取得し直す）
         if on_progress:
             on_progress(1, 1, "Done")
 
-    # BL プレイヤースコアを読み込む
+    # BL プレイヤースコアと、SS プレイヤースコア（BL スコアが無い場合のフォールバック）を読み込む
     bl_scores: Dict[str, dict] = {}
-    if steam_id:
-        bp = _CACHE_DIR / f"beatleader_player_scores_{steam_id}.json"
-        if bp.exists():
-            try:
-                bd = json.loads(bp.read_text(encoding="utf-8"))
-                bl_scores = bd.get("scores", {})
-            except Exception:
-                pass
-
-    # SS プレイヤースコアを読み込む（BL スコアが無い場合のフォールバック）
     ss_scores: Dict[str, dict] = {}
     if steam_id:
-        sp = _CACHE_DIR / f"scoresaber_player_scores_{steam_id}.json"
-        if sp.exists():
-            try:
-                sd = json.loads(sp.read_text(encoding="utf-8"))
-                ss_scores = sd.get("scores", {})
-            except Exception:
-                pass
+        bl_scores = score_files.load_scores(_CACHE_DIR / f"beatleader_player_scores_{steam_id}.json", "bl_scores")
+        ss_scores = score_files.load_scores(_CACHE_DIR / f"scoresaber_player_scores_{steam_id}.json", "ss_scores")
 
     # BL ランクマップキャッシュを hash インデックス化（スター取得用）
     bl_ranked = load_bl_maps()
@@ -2293,7 +2473,7 @@ def _load_accsaber_reloaded_maps(
 
             # RL AP・rank（mapDifficultyId による精定値）
             rl_diff_id = diff.get("id") or ""
-            rl_score = rl_ap_index.get(rl_diff_id, (0.0, 0, 0))
+            rl_score = rl_ap_index.get(rl_diff_id, (0.0, 0, 0, 0.0))
             ap = rl_score[0]
             rl_rank = rl_score[1]
             rl_played_at_ts = rl_score[2]
@@ -2320,19 +2500,31 @@ def _load_accsaber_reloaded_maps(
                 player_rank=rl_rank if rl_rank else rank,
                 leaderboard_id=bl_lb_id,
                 source="accsaber_reloaded",
-                memo_chart_known=bool(diff.get("characteristic")),
+                memo_chart_known=bool(diff.get("characteristic") and diff.get("difficulty") in _RL_DIFF_TO_BS),
+                bpm=_metric((diff.get("metadata") or {}).get("bpm")),
+                nps=_metric(diff.get("nps")),
+                njs=_metric(diff.get("njs")),
                 acc_category=acc_cat,
                 acc_rl_ap=ap,
+                rl_stats=rl_score[4] if len(rl_score) > 4 else None,
+                rl_player_acc=rl_score[3],
+                rl_player_rank_value=rl_rank,
+                rl_played_at_ts=rl_played_at_ts,
                 acc_complexity=complexity,
                 player_mods=score_mods,
                 score_source=score_src,
-                duration_seconds=bl_entry.duration_seconds if bl_entry else 0,
+                # BL の未ランク譜面は、AccSaber の譜面情報の曲長を使用する
+                duration_seconds=(bl_entry.duration_seconds if bl_entry else 0)
+                or _normalize_duration_seconds((diff.get("metadata") or {}).get("duration")),
                 played_at_ts=rl_played_at_ts if rl_played_at_ts else played_at_ts,
                 source_date_ts=ranked_date_ts,
                 pending=pending,
                 beatsaver_key=str(song.get("beatsaverCode") or ""),
             ))
 
+    # 作っている間に元のファイルが更新された場合は、次の表示で作り直す
+    if reusable and sources[0][1] and _sources() == sources:
+        logic._remember_entries(cache_key, entries)
     if on_progress:
         on_progress(1, 1, "Done")
     return _enrich_entries_with_beatsaver_cache(entries)
@@ -2347,11 +2539,47 @@ class _LoadSignals(QObject):
     error = Signal(str)            # エラーメッセージ
     progress = Signal(int, int, str)  # done, total, label
     batch = Signal(int, list)      # 段階表示用: (generation, 1 ページ分の List[MapEntry])
+    from_worker = Signal(int, str, tuple)  # 読み込みスレッドからの通知: (generation, 上の名前, 引数)
+
+
+class _WorkerSignal:
+    """読み込みスレッドに渡す emit。どの読み込みの通知かを付けて送る。"""
+
+    def __init__(self, signals: _LoadSignals, generation: int, name: str) -> None:
+        self._signals, self._generation, self._name = signals, generation, name
+
+    def emit(self, *args) -> None:
+        self._signals.from_worker.emit(self._generation, self._name, args)
+
+
+class _WorkerSignals:
+    """1 回の読み込みの通知口。中止した読み込みの遅れた通知を、次の読み込みの結果と区別するためのもの。"""
+
+    def __init__(self, signals: _LoadSignals, generation: int) -> None:
+        self.finished = _WorkerSignal(signals, generation, "finished")
+        self.error = _WorkerSignal(signals, generation, "error")
+        self.progress = _WorkerSignal(signals, generation, "progress")
+        self.batch = _WorkerSignal(signals, generation, "batch")
 
 
 class _SnapshotRefreshSignals(QObject):
-    # 復元後にサービス列を最新化した結果を返す: (generation, refreshed List[MapEntry])
+    # サービス列を埋めた結果を返す: (generation, refreshed List[MapEntry])
     done = Signal(int, list)
+    failed = Signal(int, str)  # (generation, エラーメッセージ)
+    accsaber_updated = Signal()  # 保存済みの AccSaber の全マップが更新された
+
+
+class _RenderJob:
+    """1 つの表の分割描画。前から順に描く行（next_row 以降）と、描いた後で描き直す行（refill）を持つ。"""
+
+    def __init__(self, entries: List[MapEntry], next_row: int, populate: Callable[[int, MapEntry], None]) -> None:
+        self.entries = entries
+        self.next_row = next_row
+        self.populate = populate
+        self.started = False
+        self.refill: List[int] = []
+        self.details_only = False
+        self.full_ids: set[int] = set()  # サービス列以外も変わった entry
 
 
 class _ToggleSwitch(QCheckBox):
@@ -2456,11 +2684,22 @@ _BATCH_PRESETS: List[_BatchPreset] = [
 ]
 
 
+def _text_sort_key() -> Callable[[str], object]:
+    """表の文字の列（QTableWidgetItem の比較）と同じ順にするキーを作る。"""
+    return cmp_to_key(QCollator().compare)
+
+
+def _bl_watched_sort_value(entry: MapEntry) -> int:
+    """BL の Watched 列の並べ替えの値。BeatLeader に無い譜面は実際の 0 回より小さく扱う。"""
+    return entry.beatleader_replays_watched if entry.bl_leaderboard_id or entry.beatleader_page_url else -1
+
+
 def _sort_entries(
     entries: List[MapEntry],
     sort_mode: str,
     mapper_played_counts: Optional[Dict[str, int]] = None,
     memo_keys: Optional[Dict[str, Tuple[int, int]]] = None,
+    score_service: str = "",
 ) -> List[MapEntry]:
     """sort_mode に従って MapEntry をソートした新しいリストを返す。
 
@@ -2481,6 +2720,7 @@ def _sort_entries(
 
         result.sort(key=memo_key)
         return result
+    text_key = _text_sort_key()
     if mapper_played_counts is None:
         mapper_played_counts = _build_bl_mapper_played_counts(entries)
     if sort_mode == "ss_pp_high":
@@ -2596,31 +2836,53 @@ def _sort_entries(
     elif sort_mode == "rank_high":
         result.sort(key=lambda e: (-(e.player_rank or 0), e.stars, e.song_name))
     elif sort_mode == "bs_rate_high":
-        result.sort(key=lambda e: (-e.player_pp, e.song_name.lower()))
+        result.sort(key=lambda e: (-(_beatsaver_rating_percent(e) or -1), e.song_name.lower()))
     elif sort_mode == "bs_rate_low":
-        result.sort(key=lambda e: (e.player_pp, e.song_name.lower()))
+        result.sort(key=lambda e: ((_beatsaver_rating_percent(e) or -1), e.song_name.lower()))
     elif sort_mode == "bs_upvotes_high":
-        result.sort(key=lambda e: (-e.beatsaver_upvotes, e.song_name.lower()))
+        result.sort(key=lambda e: (-_beatsaver_sort_value(e, e.beatsaver_upvotes), e.song_name.lower()))
     elif sort_mode == "bs_upvotes_low":
-        result.sort(key=lambda e: (e.beatsaver_upvotes, e.song_name.lower()))
+        result.sort(key=lambda e: (_beatsaver_sort_value(e, e.beatsaver_upvotes), e.song_name.lower()))
     elif sort_mode == "bs_downvotes_high":
-        result.sort(key=lambda e: (-e.beatsaver_downvotes, e.song_name.lower()))
+        result.sort(key=lambda e: (-_beatsaver_sort_value(e, e.beatsaver_downvotes), e.song_name.lower()))
     elif sort_mode == "bs_downvotes_low":
-        result.sort(key=lambda e: (e.beatsaver_downvotes, e.song_name.lower()))
+        result.sort(key=lambda e: (_beatsaver_sort_value(e, e.beatsaver_downvotes), e.song_name.lower()))
     elif sort_mode == "star_desc":
         result.sort(key=lambda e: (-e.stars, e.song_name))
+    elif sort_mode.rpartition("_")[0] in _FC_SORT_SERVICES:
+        prefix, _, direction = sort_mode.rpartition("_")
+        sign = -1 if direction == "desc" else 1
+        service = _FC_SORT_SERVICES[prefix]
+        # サービス指定のない一覧の SS の FC 順は、画面と同じく BL の FC を次の順にする。
+        second = "beatleader" if service == "scoresaber" and not score_service else ""
+        result.sort(key=lambda e: (
+            sign * (2 * bool(_fc_text(e, service)) + bool(second and _fc_text(e, second))),
+            e.stars, e.song_name))
     elif sort_mode == "fc_desc":
-        result.sort(key=lambda e: (-int(e.full_combo), e.stars, e.song_name))
+        result.sort(key=lambda e: (-int(bool(_fc_text(e, score_service))), e.stars, e.song_name))
     elif sort_mode == "fc_asc":
-        result.sort(key=lambda e: (int(e.full_combo), e.stars, e.song_name))
-    elif sort_mode == "status_desc":
-        result.sort(key=lambda e: (-(30 if e.cleared else 20 if e.nf_clear else 10), e.song_name.lower()))
-    elif sort_mode == "status_asc":
-        result.sort(key=lambda e: ((30 if e.cleared else 20 if e.nf_clear else 10), e.song_name.lower()))
+        result.sort(key=lambda e: (int(bool(_fc_text(e, score_service))), e.stars, e.song_name))
+    elif sort_mode in ("mods_desc", "mods_asc"):
+        result.sort(key=lambda e: text_key(_mods_text(e, score_service)), reverse=sort_mode == "mods_desc")
+    elif sort_mode.rpartition("_")[0] in _METRIC_COLUMNS:
+        field, _, direction = sort_mode.rpartition("_")
+        result.sort(key=lambda e: _metric_value(e, field) or -1, reverse=direction == "desc")
+    elif sort_mode in _MISS_SORT_COLUMNS:
+        sign = -1 if sort_mode.endswith("_desc") else 1
+        column = _MISS_SORT_COLUMNS[sort_mode]
+        result.sort(key=lambda e: (sign * _stats_value(e, column, -1), e.stars, e.song_name.lower()))
+    elif sort_mode in ("status_desc", "status_asc"):
+        sign = -1 if sort_mode == "status_desc" else 1
+
+        def status_key(e):
+            cleared, nf, _ = _score_status(e, score_service)
+            return sign * (2 if cleared else 1 if nf else 0), e.song_name.lower()
+
+        result.sort(key=status_key)
     elif sort_mode == "song_desc":
-        result.sort(key=lambda e: e.song_name.lower(), reverse=True)
+        result.sort(key=lambda e: text_key(e.song_name), reverse=True)
     elif sort_mode == "song_asc":
-        result.sort(key=lambda e: e.song_name.lower())
+        result.sort(key=lambda e: text_key(e.song_name))
     elif sort_mode in ("diff_desc", "diff_asc"):
         _dord = {"Easy": 1, "Normal": 3, "Hard": 5, "Expert": 7, "ExpertPlus": 9}
         result.sort(key=lambda e: (_dord.get(e.difficulty, 0), e.song_name.lower()), reverse=(sort_mode == "diff_desc"))
@@ -2633,13 +2895,13 @@ def _sort_entries(
     elif sort_mode == "cat_asc":
         result.sort(key=lambda e: e.acc_category.lower())
     elif sort_mode == "mapper_desc":
-        result.sort(key=lambda e: e.mapper.lower(), reverse=True)
+        result.sort(key=lambda e: text_key(e.mapper), reverse=True)
     elif sort_mode == "mapper_asc":
-        result.sort(key=lambda e: e.mapper.lower())
+        result.sort(key=lambda e: text_key(e.mapper))
     elif sort_mode == "author_desc":
-        result.sort(key=lambda e: e.song_author.lower(), reverse=True)
+        result.sort(key=lambda e: text_key(e.song_author), reverse=True)
     elif sort_mode == "author_asc":
-        result.sort(key=lambda e: e.song_author.lower())
+        result.sort(key=lambda e: text_key(e.song_author))
     elif sort_mode == "date_desc":
         result.sort(
             key=lambda e: (
@@ -2656,9 +2918,9 @@ def _sort_entries(
     elif sort_mode == "duration_asc":
         result.sort(key=lambda e: (e.duration_seconds, e.song_name.lower()))
     elif sort_mode == "bl_watched_desc":
-        result.sort(key=lambda e: (-e.beatleader_replays_watched, e.song_name.lower()))
+        result.sort(key=lambda e: (-_bl_watched_sort_value(e), e.song_name.lower()))
     elif sort_mode == "bl_watched_asc":
-        result.sort(key=lambda e: (e.beatleader_replays_watched, e.song_name.lower()))
+        result.sort(key=lambda e: (_bl_watched_sort_value(e), e.song_name.lower()))
     elif sort_mode == "bl_mapper_played_desc":
         result.sort(key=lambda e: (-_bl_mapper_played_count_value(e, mapper_played_counts), e.mapper.lower(), e.song_name.lower()))
     elif sort_mode == "bl_mapper_played_asc":
@@ -2669,9 +2931,9 @@ def _sort_entries(
     elif sort_mode == "bl_maps_played_asc":
         result.sort(key=lambda e: (_bl_maps_played_sort_value(e), e.song_name.lower()))
     elif sort_mode == "bl_maps_watched_desc":
-        result.sort(key=lambda e: (-e.beatleader_replays_watched, e.song_name.lower()))
+        result.sort(key=lambda e: (-_bl_watched_sort_value(e), e.song_name.lower()))
     elif sort_mode == "bl_maps_watched_asc":
-        result.sort(key=lambda e: (e.beatleader_replays_watched, e.song_name.lower()))
+        result.sort(key=lambda e: (_bl_watched_sort_value(e), e.song_name.lower()))
     elif sort_mode == "playtime_desc":
         result.sort(
             key=lambda e: (
@@ -2831,7 +3093,28 @@ def _apply_config_filter(
         result.append(e)
     if cfg.highest_diff_only:
         result = _filter_highest_difficulty_only(result)
-    return _sort_entries(result, cfg.sort_mode, mapper_played_counts)
+    if cfg.sorts_by_reweight:
+        period = cfg.reweight_period
+        if period not in dict(load_periods(_CACHE_DIR)):
+            raise ValueError(ui_text("Reweight data unavailable: ", "リウェイトの記録がありません: ") + str(period))
+        charts = load_charts(_CACHE_DIR)
+        stars = load_stars(_CACHE_DIR)
+        if period == PPV3_PERIOD and not all(stars):
+            raise ValueError(ui_text("Both PPv2.9 and PPv3 stars are required.",
+                                     "PPv2.9 と PPv3 の両方の★が必要です。"))
+        # _StarDeltaItem と同じ順序。増減のない記録（0.00）と未取得を区別する。
+        ranked, missing = [], []
+        for entry in result:
+            delta = star_delta(charts, stars, period, entry.song_hash, entry.mode, entry.difficulty)
+            if delta is None:
+                missing.append(entry)
+            else:
+                ranked.append((delta, entry))
+        ranked.sort(key=lambda pair: (pair[0], pair[1].song_name.lower()),
+                    reverse=cfg.sort_mode == "reweight_desc")
+        return [entry for _, entry in ranked] + sorted(missing, key=lambda e: e.song_name.lower())
+    return _sort_entries(result, cfg.sort_mode, mapper_played_counts,
+                         score_service=_SOURCE_SCORE_SERVICES.get(cfg.source, ""))
 
 
 def _pregenerate_covers(configs: "List[_BatchConfig]") -> Dict[str, str]:
@@ -2914,8 +3197,19 @@ def _config_export_tag(cfg: "_BatchConfig") -> str:
         "cat_desc": "CatDesc", "cat_asc": "CatAsc",
         "mapper_desc": "MapperDesc", "mapper_asc": "MapperAsc",
         "author_desc": "AuthorDesc", "author_asc": "AuthorAsc",
+        **{f"{k}_{d}": k.upper() + d.title() for k in _METRIC_COLUMNS for d in ("asc", "desc")},
+        **{f"{k}_{d}": k.split("_")[0].upper() + "FC" + d.title()
+           for k in _FC_SORT_SERVICES for d in ("asc", "desc")},
+        "ss_miss_desc": "SSMissDesc", "ss_miss_asc": "SSMissAsc",
+        "bl_miss_desc": "BLMissDesc", "bl_miss_asc": "BLMissAsc",
+        "rl_miss_desc": "AccSaberMissDesc", "rl_miss_asc": "AccSaberMissAsc",
+        "mods_desc": "ModsDesc", "mods_asc": "ModsAsc",
     }
-    parts.append(_sort_tags.get(cfg.sort_mode, cfg.sort_mode))
+    if cfg.sorts_by_reweight:
+        direction = "Desc" if cfg.sort_mode == "reweight_desc" else "Asc"
+        parts.append(f"Reweight-{cfg.reweight_period}-{direction}")
+    else:
+        parts.append(_sort_tags.get(cfg.sort_mode, cfg.sort_mode))
     return "_".join(parts)
 
 
@@ -3013,6 +3307,17 @@ _SORT_SYMBOL: Dict[str, str] = {
     "mapper_asc":    "Mapper↑",
     "author_desc":   "Author↓",
     "author_asc":    "Author↑",
+    **{f"{k}_{d}": k.upper() + arrow for k in ("njs", "nps", "bpm") for d, arrow in (("asc", "↑"), ("desc", "↓"))},
+    **{f"{svc}_fc_{d}": svc.upper() + " FC" + arrow for svc in ("ss", "bl", "rl")
+       for d, arrow in (("asc", "↑"), ("desc", "↓"))},
+    "ss_miss_desc":  "Miss↓",
+    "ss_miss_asc":   "Miss↑",
+    "bl_miss_desc":  "Miss↓",
+    "bl_miss_asc":   "Miss↑",
+    "rl_miss_desc":  "Miss↓",
+    "rl_miss_asc":   "Miss↑",
+    "mods_desc":     "Mods↓",
+    "mods_asc":      "Mods↑",
 }
 _CAT_LABEL: Dict[str, str] = {
     "true": "True", "standard": "Standard", "tech": "Tech",
@@ -3022,9 +3327,11 @@ _SRC_LABEL: Dict[str, str] = {
 }
 
 
-def _sort_indicator_from_mode(sort_mode: str) -> Tuple[int, Qt.SortOrder]:
+def _sort_indicator_from_mode(sort_mode: str, service: str = "") -> Tuple[int, Qt.SortOrder]:
     """sort_mode に対応する列番号と Qt ソート順を返す。"""
     sort_col_map = {
+        "reweight_desc": (_STAR_DELTA_COL, Qt.SortOrder.DescendingOrder),
+        "reweight_asc": (_STAR_DELTA_COL, Qt.SortOrder.AscendingOrder),
         "status_desc": (_COL_STATUS, Qt.SortOrder.DescendingOrder),
         "status_asc": (_COL_STATUS, Qt.SortOrder.AscendingOrder),
         "song_desc": (_COL_SONG, Qt.SortOrder.DescendingOrder),
@@ -3113,8 +3420,8 @@ def _sort_indicator_from_mode(sort_mode: str) -> Tuple[int, Qt.SortOrder]:
         "bs_downvotes_low": (_COL_BS_DOWNVOTES, Qt.SortOrder.AscendingOrder),
         "star_asc": (_COL_SS_STARS, Qt.SortOrder.AscendingOrder),
         "star_desc": (_COL_SS_STARS, Qt.SortOrder.DescendingOrder),
-        "fc_desc": (_COL_FC, Qt.SortOrder.DescendingOrder),
-        "fc_asc": (_COL_FC, Qt.SortOrder.AscendingOrder),
+        "fc_desc": (_FC_COLUMNS[service or "scoresaber"], Qt.SortOrder.DescendingOrder),
+        "fc_asc": (_FC_COLUMNS[service or "scoresaber"], Qt.SortOrder.AscendingOrder),
         "mapper_desc": (_COL_MAPPER, Qt.SortOrder.DescendingOrder),
         "mapper_asc": (_COL_MAPPER, Qt.SortOrder.AscendingOrder),
         "author_desc": (_COL_AUTHOR, Qt.SortOrder.DescendingOrder),
@@ -3122,6 +3429,9 @@ def _sort_indicator_from_mode(sort_mode: str) -> Tuple[int, Qt.SortOrder]:
     }
     if sort_mode == "playlist_order":
         return (-1, Qt.SortOrder.AscendingOrder)
+    for prefix, col in _EXTRA_SORT_COLUMNS.items():
+        if sort_mode in (f"{prefix}_desc", f"{prefix}_asc"):
+            return (col, Qt.SortOrder.DescendingOrder if sort_mode.endswith("_desc") else Qt.SortOrder.AscendingOrder)
     return sort_col_map.get(sort_mode, (_COL_STATUS, Qt.SortOrder.DescendingOrder))
 
 
@@ -3161,7 +3471,7 @@ def _playlist_title(
     src = _SRC_LABEL.get(cfg.source, cfg.source.upper())
     if cfg.source == "ss" and pp_mode == ss_realm.PPV3:
         src = f"{src} PPv3"
-    sort_sym = _SORT_SYMBOL.get(cfg.sort_mode, cfg.sort_mode)
+    sort_sym = cfg.reweight_label or _SORT_SYMBOL.get(cfg.sort_mode, cfg.sort_mode)
 
     # --- カテゴリ / ★ 部分 ---
     if star_group is not None:
@@ -3360,12 +3670,127 @@ _COL_AUTHOR = 39
 _COL_BL_MAPPER_PLAYED = 40
 _COL_BL_MAPS_PLAYED = 41
 _COL_BL_MAPS_WATCHED = 42
-_COL_COUNT = 43
+_STATS_START = 43
+_SCORE_SERVICES = {"scoresaber": "SS", "beatleader": "BL", "accsaber_reloaded": "AccSaber"}
+_MISS_HEADER = "Miss"
+_STATS_COLUMNS = [(name, "misses", f"{name} Miss", f"{name} ミス数") for name in _SCORE_SERVICES.values()]
+_STATS_END = _STATS_START + len(_STATS_COLUMNS)
+_METRIC_COLUMNS = {key: _STATS_END + i for i, key in enumerate(("njs", "nps", "bpm"))}
+_OLD_COLUMN_COUNT = _STATS_END + len(_METRIC_COLUMNS)
+# 旧統合 FC の番号は AccSaber 単独表示に残し、SS と BL は別々に保存する。
+_FC_COLUMNS = {"scoresaber": _OLD_COLUMN_COUNT, "beatleader": _OLD_COLUMN_COUNT + 1, "accsaber_reloaded": _COL_FC}
+_COL_COUNT = _OLD_COLUMN_COUNT + 2
+_FC_SORT_SERVICES = {"ss_fc": "scoresaber", "bl_fc": "beatleader", "rl_fc": "accsaber_reloaded"}
+# Batch の取得元ごとの、Status・FC・Mods に使うサービス（画面の _column_service と同じ）。bs は特定のサービスに限らない
+_SOURCE_SCORE_SERVICES = {"ss": "scoresaber", "bl": "beatleader", "rl": "accsaber_reloaded", "acc": "accsaber_reloaded"}
+# sort_mode の _desc / _asc より前の部分と列の対応
+_EXTRA_SORT_COLUMNS = {
+    **_METRIC_COLUMNS,
+    **{key: _FC_COLUMNS[svc] for key, svc in _FC_SORT_SERVICES.items()},
+    "ss_miss": _STATS_START, "bl_miss": _STATS_START + 1, "rl_miss": _STATS_START + 2,
+    "mods": _COL_MOD, "dl": _COL_ONECLICK, "del": _COL_DELETE,
+}
+_MISS_SORT_COLUMNS = {
+    f"{prefix}_{direction}": col for prefix, col in _EXTRA_SORT_COLUMNS.items() if _STATS_START <= col < _STATS_END
+    for direction in ("desc", "asc")
+}
+# ★の増減の列。時期を選んだときだけ表示する。列の表示・列幅の保存の対象ではないため、_COL_COUNT に含めない
+_STAR_DELTA_COL = _COL_COUNT
+_STAR_DELTA_HEADER = "★±"
+# 一覧と表示項目で同じ順を使用する。Played と 👀 は画面ごとに片方だけ表示する。
+# Mods は表示項目では基本に入れるが、一覧では BeatSaver と ScoreSaber の間に置く。
+_GENERAL_COLUMNS = (_COL_STATUS, _COL_COVER, _COL_SONG, _COL_MEMO, _COL_ONECLICK, _COL_DELETE,
+                    _COL_SOURCE_DATE, _COL_DURATION, _COL_DIFF, _COL_MODE)
+_BS_COLUMNS = (_COL_BS_RATE, _COL_BS_UPVOTES, _COL_BS_DOWNVOTES, _COL_MAPPER, _COL_AUTHOR)
+_SS_COLUMNS = (_COL_SS_STARS, _COL_SS_PLAYED, _COL_SS_RANK, _COL_SS_ACC, _COL_SS_PP,
+               _FC_COLUMNS["scoresaber"], _STATS_START)
+_BL_COLUMNS = (_COL_BL_STARS, _COL_BL_PLAYED, _COL_BL_MAPS_PLAYED, _COL_BL_RANK, _COL_BL_ACC, _COL_BL_PP,
+               _FC_COLUMNS["beatleader"], _STATS_START + 1, _COL_BL_MAPPER_PLAYED, _COL_BL_WATCHED, _COL_BL_MAPS_WATCHED)
+_RL_COLUMNS = (_COL_RL_CAT, _COL_RL_COMPLEXITY, _COL_RL_PLAYED, _COL_RL_RANK, _COL_RL_ACC, _COL_RL_AP,
+               _FC_COLUMNS["accsaber_reloaded"], _STATS_START + 2)
+_DEFAULT_COLUMN_ORDER = (
+    *_GENERAL_COLUMNS, *_BS_COLUMNS, _COL_MOD, *_SS_COLUMNS, *_BL_COLUMNS, *_RL_COLUMNS,
+    *_METRIC_COLUMNS.values(), *range(_COL_ACC_PLAYED, _COL_ACC_RANK + 1),
+)
+# 「その他」があったときの既定順。このまま保存されている並びは、今の既定順に置き換える。
+_OLD_DEFAULT_COLUMN_ORDER = (
+    0, 1, 2, 3, 6, 7, 8, 9, 33, 34, 35, 38, 39, 12, 10, 11, 13, 14, 49, 43,
+    17, 15, 41, 16, 18, 19, 50, 44, 40, 20, 42, 28, 29, 27, 32, 30, 31, 45, 46, 47, 48,
+    4, 5, 36, 37, 21, 22, 23, 24, 25, 26,
+)
+_OLD_COLUMN_MAP = {
+    45: _COL_SS_ACC, 46: _FC_COLUMNS["scoresaber"], 47: _STATS_START,
+    50: _COL_BL_ACC, 51: _FC_COLUMNS["beatleader"], 52: _STATS_START + 1,
+    **dict(zip(range(_COL_ACC_PLAYED, _COL_ACC_RANK + 1), range(_COL_RL_PLAYED, _COL_RL_RANK + 1))),
+}
+_REV2_COLUMN_MAP = {44: _STATS_START, 46: _STATS_START + 1}
+
+
+def _score_status(e: MapEntry, service: str):
+    cleared, nf, mods = e.cleared, e.nf_clear, e.player_mods
+    if service == "accsaber_reloaded":
+        cleared, nf, mods = bool(e.rl_ap_value or e.acc_rl_ap or e.rl_played_at_ts), False, ""
+    elif service and service != e.source:
+        stats = e.ss_stats if service == "scoresaber" else e.bl_stats
+        mods = (stats or {}).get("mods", "")
+        played = bool((stats or {}).get("best"))
+        cleared = played and classify_play(mods) == "clear"
+        nf = played and not cleared
+    return cleared, nf, mods
+
+
+def _mods_text(e: MapEntry, service: str) -> str:
+    """Mods 列に表示する文字列を返す。"""
+    if not service:
+        return e.player_mods
+    detail = {"scoresaber": e.ss_stats, "beatleader": e.bl_stats, "accsaber_reloaded": e.rl_stats}[service] or {}
+    # AccSaber の player_mods は SS / BL の記録から取った値のため、代わりに使わない
+    fallback = e.player_mods if e.source == service and service != "accsaber_reloaded" else ""
+    return detail.get("mods", fallback)
+
+
+def _metric_value(entry, field):
+    if not entry.song_hash or (field != "bpm" and not (entry.memo_chart_known and entry.mode and entry.difficulty)):
+        return None
+    return _metric(getattr(entry, field))
+
+
+def _stats_value(e: MapEntry, col: int, default=None):
+    """_STATS_COLUMNS の列（Miss）の値を返す。"""
+    name, key, _, _ = _STATS_COLUMNS[col - _STATS_START]
+    value = ({"SS": e.ss_stats, "BL": e.bl_stats, "AccSaber": e.rl_stats}[name] or {}).get(key)
+    return default if value is None else value
+
+
+def _fc_text(entry, service=""):
+    if service:
+        stats = {"scoresaber": entry.ss_stats, "beatleader": entry.bl_stats,
+                 "accsaber_reloaded": entry.rl_stats}[service]
+        fc = (stats or {}).get("fc")
+        if fc is None and entry.source == service and service != "accsaber_reloaded":
+            fc = entry.full_combo
+        return "FC" if fc else ""
+    ss = (entry.ss_stats or {}).get("fc")
+    bl = (entry.bl_stats or {}).get("fc")
+    if ss is None and entry.source == "scoresaber":
+        ss = entry.full_combo
+    if bl is None and entry.source == "beatleader":
+        bl = entry.full_combo
+    if ss and bl:
+        return "FC"
+    return "SS" if ss else "BL" if bl else ""
+
+
+
+#: 一覧を表示してから、各サービスの列の読み込みを始めるまでの時間
+_COLUMNS_START_DELAY_MS = 50
+#: 1 回に描く行数。描く間は画面の操作を受け付けないため、少しずつ描く
+_RENDER_CHUNK_ROWS = 120
 
 # Memo / DL / Del 列の既定幅
 _BUTTON_COLUMN_WIDTH = 46
 # 列幅の保存値の版。版の無い保存値の Memo 列は、以前の既定幅（60）のままなら今の既定幅に直す
-_COLUMN_WIDTHS_REV = 1
+_COLUMN_WIDTHS_REV = 3
 _OLD_MEMO_COLUMN_WIDTH = 60
 
 _COL_LABELS = [
@@ -3375,6 +3800,8 @@ _COL_LABELS = [
     "Played", "Category", "Cmplx", "Acc %", "AP", "Rank",
     "Played", "Category", "Cmplx", "Acc %", "AP", "Rank",
     "Rating", "⇧", "⇩", "FC", "Mods", "Mapper", "Author", "MP", "Played", "Watched",
+    *(label for _, _, label, _ in _STATS_COLUMNS),
+    *(key.upper() for key in _METRIC_COLUMNS), "FC", "FC",
 ]
 
 
@@ -3437,9 +3864,12 @@ def _update_download_icon() -> QIcon:
     return _UPDATE_DOWNLOAD_ICON
 
 
-def _memo_icon(has_memo: bool, dark: bool, reweighted: bool = False) -> QIcon:
-    """鉛筆アイコンを描く。メモがあれば色付き、無ければ薄い輪郭だけにする。"""
-    key = (has_memo, dark, reweighted)
+def _memo_icon(has_memo: bool, dark: bool, reweighted: bool = False, trend: int = 0) -> QIcon:
+    """鉛筆アイコンを描く。メモがあれば色付き、無ければ薄い輪郭だけにする。
+
+    reweighted は左上の★、trend は右下の矢印（1：上向きの赤、-1：下向きの青、0：なし）。
+    """
+    key = (has_memo, dark, reweighted, trend)
     icon = _MEMO_ICON_CACHE.get(key)
     if icon is not None:
         return icon
@@ -3469,15 +3899,29 @@ def _memo_icon(has_memo: bool, dark: bool, reweighted: bool = False) -> QIcon:
     painter.setPen(Qt.PenStyle.NoPen)
     painter.drawPolygon(QPolygonF([QPointF(-43, 0), QPointF(-33, -6), QPointF(-33, 6)]))
     if reweighted:
-        # 鉛筆の右下の余白に描画し、列幅・ボタン幅は維持する。
+        # 鉛筆の左上の余白に描画し、列幅・ボタン幅は維持する。
         painter.resetTransform()
         painter.setPen(QPen(QColor("#593700"), 4, Qt.PenStyle.SolidLine,
                             Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.setBrush(QColor("#FFDA38" if dark else "#FFB400"))
         painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in (
-            (71, 47), (78, 62), (93, 64), (82, 76), (85, 92),
-            (71, 84), (56, 92), (59, 76), (48, 64), (64, 62),
+            (22, 4), (28, 16), (40, 18), (31, 28), (34, 41),
+            (22, 35), (10, 41), (13, 28), (4, 18), (16, 16),
         )]))
+    if trend:
+        # 鉛筆の右下の余白に、軸のある線の矢印を描く。
+        painter.resetTransform()
+        if trend > 0:
+            color = "#FF4D55" if dark else "#DC2338"
+            tip, tail, barb = 58, 90, 73
+        else:
+            color = "#2F9BFF" if dark else "#0A6CD8"
+            tip, tail, barb = 90, 58, 75
+        painter.setPen(QPen(QColor(color), 9, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(QPointF(75, tail), QPointF(75, tip))
+        painter.drawPolyline(QPolygonF([QPointF(60, barb), QPointF(75, tip), QPointF(90, barb)]))
     painter.end()
     icon = QIcon(pixmap)
     _MEMO_ICON_CACHE[key] = icon
@@ -3645,6 +4089,8 @@ class PlaylistWindow(QMainWindow):
         self._default_numeric_delegate = _NoEditItemDelegate(self)
         self._transparent_selection_delegate = _TransparentSelectionItemDelegate(self)
         self._maps_rate_delegate = _PercentageBarDelegate(self, max_value=100.0, gradient_min=0.0)
+        self._visible_columns = {}
+        self._column_orders = {}
         self._snapshot_table = self._create_playlist_table()
         self._maps_table = self._create_playlist_table()
         # 既定の列幅を適用（保存済み state があれば後で上書きされる）
@@ -3697,7 +4143,18 @@ class PlaylistWindow(QMainWindow):
         self._register_secondary_buttons(self._btn_mapper_top)
         _selection_status_layout.addSpacing(8)
         _selection_status_layout.addWidget(self._btn_mapper_top)
+        self._columns_status_label = make_label("Loading service columns...", "各サービスの列を読み込み中...")
+        self._columns_status_label.setMinimumHeight(18)
+        self._columns_status_label.setStyleSheet("color: #aaa;")
+        self._columns_status_label.setVisible(False)
+        _selection_status_layout.addSpacing(12)
+        _selection_status_layout.addWidget(self._columns_status_label)
         _selection_status_layout.addStretch()
+        self._btn_columns = QPushButton()
+        set_text(self._btn_columns, "Columns", "表示項目")
+        self._btn_columns.clicked.connect(self._choose_columns)
+        _selection_status_layout.addWidget(self._btn_columns)
+        _selection_status_layout.addSpacing(8)
 
         # ステータスバー埋め込み型の進捗表示（Search 等をモーダルにせず操作可能にする）。
         self._inline_progress_label = QLabel("")
@@ -4016,14 +4473,21 @@ class PlaylistWindow(QMainWindow):
         self._replay_viewer_group = QButtonGroup(self)
         self._rb_replay_bl = QRadioButton("BL")
         set_tooltip(self._rb_replay_bl, "Open replays in the BeatLeader viewer", "リプレイを BeatLeader のビューアで開きます")
+        self._rb_replay_legacy = QRadioButton()
+        set_text(self._rb_replay_legacy, "BL(OD)", "BL(旧)")
+        set_tooltip(self._rb_replay_legacy, "Open replays in the legacy BeatLeader viewer", "リプレイを BeatLeader の旧ビューアで開きます")
         self._rb_replay_arc = QRadioButton("Arc")
         set_tooltip(self._rb_replay_arc, "Open replays in ArcViewer", "リプレイを ArcViewer で開きます")
-        self._replay_viewer_group.addButton(self._rb_replay_bl)
-        self._replay_viewer_group.addButton(self._rb_replay_arc)
+        self._replay_buttons = {
+            "bl": self._rb_replay_bl,
+            "bl_legacy": self._rb_replay_legacy,
+            "arc": self._rb_replay_arc,
+        }
+        for button in self._replay_buttons.values():
+            self._replay_viewer_group.addButton(button)
+            _preview_link_row3.addWidget(button)
         self._rb_replay_bl.setChecked(True)
-        self._rb_replay_bl.toggled.connect(self._on_replay_viewer_changed)
-        _preview_link_row3.addWidget(self._rb_replay_bl)
-        _preview_link_row3.addWidget(self._rb_replay_arc)
+        self._replay_viewer_group.buttonToggled.connect(self._on_replay_viewer_changed)
         _preview_link_row3.addStretch(1)
 
         _preview_media_layout.addStretch(1)
@@ -4247,13 +4711,31 @@ class PlaylistWindow(QMainWindow):
         self._load_signals.error.connect(self._on_load_error)
         self._load_signals.progress.connect(self._on_load_progress)
         self._load_signals.batch.connect(self._on_load_batch)
+        self._load_signals.from_worker.connect(self._on_worker_signal)
         # 復元後のサービス列最新化（バックグラウンド）用。
         self._snapshot_refresh_signals = _SnapshotRefreshSignals()
         self._snapshot_refresh_signals.done.connect(self._on_snapshot_service_refresh_done)
+        self._snapshot_refresh_signals.failed.connect(self._on_snapshot_service_refresh_failed)
+        self._snapshot_refresh_signals.accsaber_updated.connect(self._on_accsaber_maps_updated)
+        # 読み込んだ直後で、サービス列の値がまだ無いか（一覧は先に表示し、列は空欄にしておく）
+        self._snapshot_columns_pending = False
+        # サービス列を埋められなかった一覧か（出力できないようにする）
+        self._snapshot_columns_failed = False
+        # 列が空の間に選んだ並べ替え（列, 向き）。値が同じ行の順も揃うよう、埋めた後に同じ順で並べ直す
+        self._pending_sorts: Optional[List[Tuple[int, Qt.SortOrder]]] = None
+        # 列を埋めた・描き終えた後に、画面の状態を保存するか
+        self._save_state_after_fill = False
+        # 裏の表の値が変わったため、Snapshot タブに戻ったときに絞り込み直すか
+        self._snapshot_refilter_needed = False
+        # 最後に読み込んだ Open のファイルとサービス
+        self._snapshot_loaded_open: Optional[Tuple[Path, str]] = None
+        self._pending_load_open: Optional[Tuple[Path, str]] = None
         self._snapshot_restore_generation = 0
         # 裏で更新中の方式（更新していなければ None）
         self._snapshot_refresh_mode: Optional[str] = None
+        self._replay_urls_before_refresh: Dict[int, Dict[str, str]] = {}
         ss_realm.add_listener(self._on_pp_mode_changed)
+        ss_reweight_history.add_listener(self._apply_reweight_setting)
         self._preview_signals = _PreviewSignals()
         self._preview_signals.loaded.connect(self._on_preview_loaded)
         self._preview_signals.error.connect(self._on_preview_error)
@@ -4311,6 +4793,9 @@ class PlaylistWindow(QMainWindow):
         self._memo_dir: Optional[Path] = None
         self._memo_index: Dict[str, List[map_memo.MemoFile]] = {}
         self._reweight_charts = load_charts(_CACHE_DIR)
+        self._reweight_stars = load_stars(_CACHE_DIR)
+        self._star_delta_sorts: Dict[str, str] = {}  # タブごとの★の増減の並び（保存しない）
+        self._show_reweights = ss_reweight_history.load_show()
         self._memo_index_error = ""
         self._memo_states: Dict[str, Tuple[List[map_memo.MemoFile], map_memo.MemoState]] = {}
         self._memo_search_texts: Dict[str, Tuple[List[map_memo.MemoFile], Tuple[str, ...]]] = {}
@@ -4333,13 +4818,19 @@ class PlaylistWindow(QMainWindow):
         self._bl_mapper_stats_silent = False
         self._deferred_maps_restore_scheduled = False
         self._bl_api_session = make_session()
-        self._replay_viewer_mode = "bl"  # "bl" | "arc"
+        self._replay_viewer_mode = "bl"
         self._bl_top_replay_cache = {}
         self._bl_preview_replay_index = None
         self._bl_preview_leaderboard_index = None
         # ScoreSaber リプレイ用: (hash, mode, diff) -> (leaderboard_id, own_score_id)
         self._ss_preview_score_index = None
         self._ss_top_replay_cache = {}
+        self._chart_pending: OrderedDict[str, None] = OrderedDict()
+        self._chart_attempted: set[str] = set()
+        self._chart_active: set[str] = set()
+        self._chart_timer = QTimer(self)
+        self._chart_timer.setSingleShot(True)
+        self._chart_timer.timeout.connect(self._queue_missing_charts)
         self._beatsaver_meta_pending_hashes = []
         self._beatsaver_meta_pending_set = set()
         self._beatsaver_meta_pending_seed_map = {}
@@ -4350,8 +4841,8 @@ class PlaylistWindow(QMainWindow):
         self._preview_description_text = ""
         self._preview_title_full_text = ui_text("No map selected", "マップが選択されていません")
         self._preview_title_is_placeholder = True
-        self._table_render_token = 0
-        self._table_render_active = False
+        self._render_jobs: Dict[QTableWidget, _RenderJob] = {}
+        self._install_check_fixed = False
         self._pending_restore_entry = None
         self._initial_source_tab = initial_source_tab
         self._initial_restore_started = False
@@ -4694,6 +5185,24 @@ class PlaylistWindow(QMainWindow):
         self._star_max.valueChanged.connect(self._apply_filter)
         filter_row1.addWidget(self._star_max)
 
+        filter_row1.addSpacing(6)
+        filter_row1.addWidget(make_label("Reweight:", "リウェイト:"))
+        self._reweight_combo = QComboBox()
+        self._reweight_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self._reweight_combo.addItem(ui_text("None", "指定なし"), "")
+        set_tooltip(
+            self._reweight_combo,
+            "Select a period to show the ScoreSaber ★ change column.\n"
+            "Click its header to switch between buffs first and nerfs first.\n"
+            "v3: current PPv3 ★ minus the PPv2.9 ★ before PPv3.",
+            "時期を選ぶと、ScoreSaber の★の増減の列を表示します。\n"
+            "列の見出しをクリックすると、バフ順とナーフ順が切り替わります。\n"
+            "v3 は「現在の PPv3 の★ − v3 適用前の PPv2.9 の★」です。",
+        )
+        self._reweight_combo.currentIndexChanged.connect(lambda _index: self._apply_star_delta_period())
+        filter_row1.addWidget(self._reweight_combo)
+        self._update_reweight_periods()
+
         self._cat_filter_label = make_label("Category:", "カテゴリ:")
         self._cat_filter_label.setVisible(False)
         filter_row1.addWidget(self._cat_filter_label)
@@ -4937,6 +5446,7 @@ class PlaylistWindow(QMainWindow):
     def showEvent(self, event) -> None:  # type: ignore[override]
         """初回表示時にだけ保存済み状態の復元処理を起動する。"""
         super().showEvent(event)
+        self._chart_timer.start(200)
         # 一度閉じると closeEvent でイベントフィルタを外すため、再表示のたびに
         # 付け直して ↑↓ 等での一覧移動が効くようにする（重複登録を避けて再登録）。
         app = QApplication.instance()
@@ -5035,8 +5545,20 @@ class PlaylistWindow(QMainWindow):
 
     def _create_playlist_table(self) -> QTableWidget:
         """Playlist / Maps 共通の一覧テーブルを初期設定込みで生成する。"""
-        table = _PlaylistTableWidget(0, _COL_COUNT, self)
-        table.setHorizontalHeaderLabels(_COL_LABELS)
+        table = _PlaylistTableWidget(0, _COL_COUNT + 1, self)
+        table._mapper_counts = {}
+        table._column_profile = None
+        table._saved_widths = [0] * _COL_COUNT
+        table.setHorizontalHeaderLabels([*_COL_LABELS, _STAR_DELTA_HEADER])
+        # 見出しを最初に押したときはバフ順（増減の大きい順）
+        table.horizontalHeaderItem(_STAR_DELTA_COL).setData(
+            Qt.ItemDataRole.InitialSortOrderRole, Qt.SortOrder.DescendingOrder.value)
+        table.setColumnHidden(_STAR_DELTA_COL, True)
+        table.setColumnWidth(_STAR_DELTA_COL, 58)
+        for col, (_, _, label, ja) in enumerate(_STATS_COLUMNS, _STATS_START):
+            item = table.horizontalHeaderItem(col)
+            item.setText(_MISS_HEADER)
+            set_tooltip(item, label, ja)
         # Memo 列は、ほかの列から移って最初に押したときは新しい順
         memo_header = table.horizontalHeaderItem(_COL_MEMO)
         memo_header.setData(Qt.ItemDataRole.InitialSortOrderRole, Qt.SortOrder.DescendingOrder.value)
@@ -5072,12 +5594,17 @@ class PlaylistWindow(QMainWindow):
         table.verticalHeader().setVisible(False)
 
         hdr = table.horizontalHeader()
+        # 行選択時も全列の見出しを通常書体で表示する。
+        hdr.setHighlightSections(False)
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(True)
         hdr.setSectionsMovable(True)
+        self._apply_default_column_order(table)
         hdr.sectionClicked.connect(self._on_header_clicked)
         hdr.setStyle(_SwapSortArrowStyle())
 
+        for col in range(_STATS_START, _STATS_END):
+            table.setColumnWidth(col, 68)
         table.setColumnWidth(_COL_STATUS, 52)
         table.setColumnWidth(_COL_COVER, self._thumbnail_edge_size())
         table.setColumnWidth(_COL_SONG, 260)
@@ -5088,6 +5615,7 @@ class PlaylistWindow(QMainWindow):
         table.setColumnWidth(_COL_DURATION, 40)
         table.setColumnWidth(_COL_DIFF, 26)
         table.setColumnWidth(_COL_MODE, 42)
+        self._apply_default_metric_widths(table)
         table.setColumnWidth(_COL_SS_PLAYED, 110)
         table.setColumnWidth(_COL_SS_RANK, 60)
         table.setColumnWidth(_COL_SS_STARS, 52)
@@ -5113,7 +5641,8 @@ class PlaylistWindow(QMainWindow):
         table.setColumnWidth(_COL_BS_RATE, 76)
         table.setColumnWidth(_COL_BS_UPVOTES, 50)
         table.setColumnWidth(_COL_BS_DOWNVOTES, 50)
-        table.setColumnWidth(_COL_FC, 32)
+        for col in _FC_COLUMNS.values():
+            table.setColumnWidth(col, 46)
         table.setColumnWidth(_COL_MOD, 45)
         table.setColumnWidth(_COL_AUTHOR, 140)
         table.setColumnWidth(_COL_MAPPER, 120)
@@ -5142,13 +5671,17 @@ class PlaylistWindow(QMainWindow):
             self._refresh_memo_index()
             self._capture_memo_sort_keys(table)
             self._set_memo_sort_values(table, order)
+        if table is self._snapshot_table and self._pending_sorts is not None:
+            if not table.isSortingEnabled():
+                self._pending_sorts.pop()  # 描いている間は、最後に選んだ並べ替えだけが効く
+            self._pending_sorts.append((col, order))
         self._schedule_hydrate(table)
 
     def _visible_snapshot_service_columns(self) -> Dict[str, Tuple[int, ...]]:
         """Snapshot タブでサービス別に表示する列グループ定義を返す。"""
         return {
             "scoresaber": (_COL_SS_PLAYED, _COL_SS_RANK, _COL_SS_STARS, _COL_SS_ACC, _COL_SS_PP),
-            "beatleader": (_COL_BL_PLAYED, _COL_BL_RANK, _COL_BL_STARS, _COL_BL_ACC, _COL_BL_PP, _COL_BL_WATCHED),
+            "beatleader": (_COL_BL_PLAYED, _COL_BL_RANK, _COL_BL_STARS, _COL_BL_ACC, _COL_BL_PP),
             "accsaber": (_COL_ACC_PLAYED, _COL_ACC_CAT, _COL_ACC_COMPLEXITY, _COL_ACC_ACC, _COL_ACC_AP, _COL_ACC_RANK),
             "accsaber_reloaded": (_COL_RL_PLAYED, _COL_RL_CAT, _COL_RL_COMPLEXITY, _COL_RL_ACC, _COL_RL_AP, _COL_RL_RANK),
         }
@@ -5235,8 +5768,11 @@ class PlaylistWindow(QMainWindow):
             self._filtered = self._snapshot_filtered
             self._table_stack.setCurrentWidget(self._snapshot_table)
             self._show_last_load_text(self._snapshot_last_load_text)
-        if self._table.rowCount() != len(self._filtered):
+        if not self._is_maps_tab(index) and self._snapshot_refilter_needed:
+            self._apply_filter()
+        elif self._table.rowCount() != len(self._filtered):
             self._refresh_table(self._filtered)
+        self._update_columns_status()
         # 隠れている間に作り直された表は、見えている行のセルウィジェットがまだ無い
         self._schedule_hydrate(self._table)
         self._update_count_label()
@@ -5252,6 +5788,13 @@ class PlaylistWindow(QMainWindow):
 
     def _set_current_tab_sort_mode(self, sort_mode: str) -> None:
         """現在タブ側の保存用 sort_mode を更新する。"""
+        # ★の増減の並びは時期を選んでいる間だけのものなので保存しない（解除すると保存済みの並びに戻す）。
+        # タブやソースを切り替えても保てるように、タブごとにメモリに持つ
+        screen = "maps" if self._is_maps_tab() else "snapshot"
+        if sort_mode.startswith("reweight_"):
+            self._star_delta_sorts[screen] = sort_mode
+            return
+        self._star_delta_sorts.pop(screen, None)
         if self._is_maps_tab():
             self._maps_sort_mode = sort_mode
         else:
@@ -5259,7 +5802,15 @@ class PlaylistWindow(QMainWindow):
 
     def _apply_saved_sort_for_current_tab(self) -> None:
         """現在タブに保存されているソート状態をヘッダへ反映する。"""
-        sort_col, sort_order = _sort_indicator_from_mode(self._current_tab_sort_mode())
+        mode = self._current_tab_sort_mode()
+        screen = "maps" if self._is_maps_tab() else "snapshot"
+        service = self._column_service(screen)
+        sort_col, sort_order = _sort_indicator_from_mode(mode, service)
+        delta_sort = self._star_delta_sorts.get("maps" if self._is_maps_tab() else "snapshot")
+        if delta_sort and self._reweight_period():
+            sort_col = _STAR_DELTA_COL
+            sort_order = (Qt.SortOrder.DescendingOrder if delta_sort == "reweight_desc"
+                          else Qt.SortOrder.AscendingOrder)
         self._table.horizontalHeader().setSortIndicator(sort_col, sort_order)
         self._update_sort_label()
 
@@ -5268,8 +5819,11 @@ class PlaylistWindow(QMainWindow):
         self._beatsaver_meta_pending_hashes.clear()
         self._beatsaver_meta_pending_set.clear()
         self._beatsaver_meta_pending_seed_map.clear()
-        self._beatsaver_meta_inflight_hashes.clear()
+        self._chart_timer.stop()
+        self._chart_pending.clear()
+        # 読み込み中の要求は完了通知まで保持し、新しい一覧と重複させない。
         self._beatsaver_meta_total_hashes.clear()
+        self._beatsaver_meta_total_hashes.update(self._beatsaver_meta_inflight_hashes)
         self._beatsaver_meta_completed_hashes.clear()
         self._beatsaver_meta_active_hash = ""
         self._update_beatsaver_cache_status()
@@ -5279,7 +5833,7 @@ class PlaylistWindow(QMainWindow):
         total = len(self._beatsaver_meta_total_hashes)
         done = len(self._beatsaver_meta_completed_hashes)
         inflight = len(self._beatsaver_meta_inflight_hashes)
-        pending = len(self._beatsaver_meta_pending_set)
+        pending = len(self._beatsaver_meta_pending_set) + len(self._chart_pending)
         if error_text:
             set_text(self._beatsaver_cache_status_label, f"BeatSaver cache: {error_text}", f"BeatSaver キャッシュ: {error_text}")
             return
@@ -5308,7 +5862,7 @@ class PlaylistWindow(QMainWindow):
             set_text(self._bl_mapper_cache_status_label, f"Mapper cache: {error_text}", f"Mapper キャッシュ: {error_text}")
             return
         if not self._steam_id:
-            set_text(self._bl_mapper_cache_status_label, "Mapper cache: N/A", "Mapper キャッシュ: N/A")
+            set_text(self._bl_mapper_cache_status_label, f"Mapper cache: {MISSING}", f"Mapper キャッシュ: {MISSING}")
             return
         cache_data = load_bl_mapper_played_cache(self._steam_id)
         if cache_data is None:
@@ -5340,17 +5894,23 @@ class PlaylistWindow(QMainWindow):
             cache_entry = cache.get(song_hash)
             if _has_full_beatsaver_meta(cache_entry) or bool(entry.beatsaver_cover_url or entry.beatsaver_description):
                 resolved_hashes.add(song_hash)
+        resolved_hashes -= {
+            (entry.song_hash or "").upper()
+            for entry in entries
+            if _needs_beatsaver_duration(entry, cache.get((entry.song_hash or "").upper()))
+        }
         added = False
-        queue_hashes = list(missing_hashes)
-        for song_hash in seed_map:
-            if song_hash not in queue_hashes:
-                queue_hashes.append(song_hash)
-        for song_hash in queue_hashes:
+        chart_pending = getattr(self, "_chart_pending", {})
+        for song_hash in dict.fromkeys([*missing_hashes, *seed_map]):
             self._beatsaver_meta_total_hashes.add(song_hash)
+            if song_hash in chart_pending:
+                if prioritize:
+                    chart_pending.move_to_end(song_hash, last=False)
+                continue
             if song_hash in resolved_hashes:
                 self._beatsaver_meta_completed_hashes.add(song_hash)
-        for song_hash in queue_hashes:
-            if song_hash in resolved_hashes:
+            # 取得を終えた曲は、該当なしや通信失敗の場合も、一覧を再度読み込むまで予約しない。
+            if song_hash in self._beatsaver_meta_completed_hashes:
                 continue
             if song_hash in self._beatsaver_meta_pending_set or song_hash in self._beatsaver_meta_inflight_hashes:
                 continue
@@ -5394,15 +5954,71 @@ class PlaylistWindow(QMainWindow):
             ordered.append(entry)
         return ordered
 
+    def _queue_beatsaver_cache_for_shown_columns(self, key: str, entries: List[MapEntry]) -> None:
+        """BeatSaver の列を選択している一覧は、読み込み直さなくても metadata の取得を予約する。"""
+        if {_COL_BS_RATE, _COL_BS_UPVOTES, _COL_BS_DOWNVOTES} & set(self._visible_columns.get(self._column_key(key), ())):
+            self._queue_beatsaver_cache_entries(entries)
+
     def _queue_beatsaver_cache_for_current_entries(self) -> None:
         """現在表示中の entries を対象に BeatSaver metadata 取得を予約する。"""
         if not self._filtered:
             return
         self._queue_beatsaver_cache_entries(self._visible_first_entries())
 
+    def _clear_chart_queue(self) -> None:
+        if self._chart_pending:
+            self._beatsaver_meta_total_hashes.difference_update(self._chart_pending)
+            self._chart_pending.clear()
+            self._update_beatsaver_cache_status()
+
+    def _refresh_chart_cells(self, hashes: set[str]) -> None:
+        for table in (self._snapshot_table, self._maps_table):
+            sorting = table.isSortingEnabled()
+            table.setSortingEnabled(False)
+            try:
+                for row in range(table.rowCount()):
+                    item = table.item(row, _COL_SONG)
+                    entry = item.data(Qt.ItemDataRole.UserRole) if item else None
+                    if isinstance(entry, MapEntry) and (entry.song_hash or "").upper() in hashes:
+                        self._populate_metrics(table, row, entry)
+            finally:
+                table.setSortingEnabled(sorting)
+
+    def _queue_missing_charts(self) -> None:
+        """保存済みのサービス列とフィルタを反映してから、表示中の譜面だけを補う。"""
+        if not self.isVisible():
+            return
+        if self._beatsaver_meta_pending_hashes:
+            self._start_next_beatsaver_meta_batch()
+        if self._table_render_active or not self._filtered:
+            return
+        if not self._is_maps_tab() and (self._snapshot_columns_pending or self._snapshot_refresh_mode is not None):
+            return
+        if all(self._table.isColumnHidden(_METRIC_COLUMNS[k]) for k in ("njs", "nps")):
+            return
+        cache = load_beatsaver_meta_cache()
+        entries = self._visible_first_entries()
+        changed = set()
+        for entry in entries:
+            key = (entry.song_hash or "").upper()
+            before = entry.njs, entry.nps
+            _apply_chart_metrics(entry, cache.get(key, {}))
+            if before != (entry.njs, entry.nps):
+                changed.add(key)
+        if changed:
+            self._refresh_chart_cells(changed)
+        pending = _missing_chart_hashes(entries, cache)
+        for key in self._beatsaver_meta_pending_set | self._beatsaver_meta_inflight_hashes | self._chart_attempted:
+            pending.pop(key, None)
+        self._beatsaver_meta_total_hashes.difference_update(self._chart_pending)
+        self._chart_pending = pending
+        self._beatsaver_meta_total_hashes.update(pending)
+        self._beatsaver_meta_completed_hashes.difference_update(pending)
+        self._start_next_beatsaver_meta_batch()
+
     def _start_next_beatsaver_meta_batch(self) -> None:
         """BeatSaver metadata 取得キューの次バッチをバックグラウンド開始する。"""
-        if self._beatsaver_meta_inflight_hashes or not self._beatsaver_meta_pending_hashes:
+        if self._beatsaver_meta_inflight_hashes or not self.isVisible():
             self._update_beatsaver_cache_status()
             return
         batch_hashes: List[str] = []
@@ -5414,9 +6030,17 @@ class PlaylistWindow(QMainWindow):
             if song_hash in self._beatsaver_meta_inflight_hashes:
                 continue
             batch_hashes.append(song_hash)
+        chart_hashes = set()
+        while self._chart_pending and len(batch_hashes) < 20:
+            key, _ = self._chart_pending.popitem(last=False)
+            if key not in batch_hashes:
+                chart_hashes.add(key)
+                batch_hashes.append(key)
         if not batch_hashes:
             self._update_beatsaver_cache_status()
             return
+        self._chart_active = chart_hashes
+        self._chart_attempted.update(chart_hashes)
         self._beatsaver_meta_inflight_hashes = set(batch_hashes)
         self._beatsaver_meta_active_hash = batch_hashes[0]
         self._update_beatsaver_cache_status()
@@ -5428,12 +6052,14 @@ class PlaylistWindow(QMainWindow):
 
         def _task() -> None:
             try:
-                update_beatsaver_meta_cache(batch_hashes, seed_map=seed_map)
+                update_beatsaver_meta_cache(batch_hashes, seed_map=seed_map, chart_hashes=chart_hashes)
                 self._beatsaver_meta_signals.finished.emit(batch_hashes)
             except Exception as exc:  # noqa: BLE001
                 self._beatsaver_meta_signals.error.emit(str(exc))
 
-        threading.Thread(target=_task, daemon=True).start()
+        worker = threading.Thread(target=_task, daemon=True)
+        gc_pause.pause_while(worker.is_alive)
+        worker.start()
 
     def _on_beatsaver_meta_batch_finished(self, hashes: List[str]) -> None:
         """BeatSaver metadata 取得完了後に entries と UI を更新する。"""
@@ -5442,6 +6068,8 @@ class PlaylistWindow(QMainWindow):
         self._beatsaver_meta_inflight_hashes.clear()
         self._beatsaver_meta_active_hash = ""
         self._beatsaver_meta_completed_hashes.update(changed_hashes)
+        for key in changed_hashes:
+            self._chart_pending.pop(key, None)
         for dataset in (self._snapshot_all_entries, self._maps_all_entries):
             for entry in dataset:
                 song_hash = (entry.song_hash or "").upper()
@@ -5450,10 +6078,15 @@ class PlaylistWindow(QMainWindow):
         for song_hash in changed_hashes:
             self._beatsaver_meta_pending_seed_map.pop(song_hash, None)
         selected_entry = self._selected_entry()
-        self._refresh_rows_for_hashes(changed_hashes)
+        if changed_hashes == self._chart_active:
+            self._refresh_chart_cells(changed_hashes)
+        else:
+            self._refresh_rows_for_hashes(changed_hashes)
         self._update_beatsaver_cache_status()
         if selected_entry is not None and (selected_entry.song_hash or "").upper() in changed_hashes:
             self._update_preview_from_selection()
+        if any(cache.get(key, {}).get("beatsaver_lookup_failed") for key in changed_hashes):
+            self._clear_chart_queue()
         self._start_next_beatsaver_meta_batch()
 
     def _on_beatsaver_meta_batch_error(self, _msg: str) -> None:
@@ -5464,6 +6097,9 @@ class PlaylistWindow(QMainWindow):
             retried = set()
             self._beatsaver_meta_retried = retried
         for song_hash in list(self._beatsaver_meta_inflight_hashes):
+            if song_hash in self._chart_active:
+                self._beatsaver_meta_completed_hashes.add(song_hash)
+                continue
             if song_hash in retried or song_hash in self._beatsaver_meta_pending_set:
                 continue
             retried.add(song_hash)
@@ -5563,10 +6199,19 @@ class PlaylistWindow(QMainWindow):
         """右側の分割を既定値にする。"""
         self._right_splitter.setSizes(self._default_right_splitter_sizes())
 
-    # 既定の列幅（cache/playlist_window.json の実測値。0 は非表示列でスキップ）
+    # 既定の列幅（cache/playlist_window.json の実測値。0 は既定で非表示の列と、文字幅から決める NJS・NPS・BPM）。
+    # Snapshot は既定のウィンドウの大きさで、BPM まで横スクロールなしで収まる幅にする。
+    # 右端付近のわずかな差ではみ出すため、同じ項目の列幅はサービス間で揃える。
     _DEFAULT_SNAPSHOT_COLUMN_WIDTHS = [
-        52, 34, 215, _BUTTON_COLUMN_WIDTH, 0, 0, 78, 42, 26, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 110, 70, 58, 64, 52, 60, 0, 0, 0, 32, 45, 120, 109, 0, 0, 0,
+        52, 34, 210, _BUTTON_COLUMN_WIDTH, 0, 0, 78, 42, 26, 42,
+        110, 60, 52, 64, 52,  # ScoreSaber
+        110, 60, 52, 64, 52, 0,  # BeatLeader
+        0, 0, 0, 0, 0, 0,
+        110, 70, 58, 64, 52, 60,  # AccSaber
+        0, 0, 0, 46, 45, 120, 96, 0, 0, 0,
+        56, 56, 56,  # Miss（アイコンと並べ替えの矢印を含めて見出しが切れない幅）
+        0, 0, 0,  # NJS・NPS・BPM
+        46, 46,  # ScoreSaber・BeatLeader の FC
     ]
     _DEFAULT_MAPS_COLUMN_WIDTHS = [
         52, 34, 236, _BUTTON_COLUMN_WIDTH, _BUTTON_COLUMN_WIDTH, _BUTTON_COLUMN_WIDTH, 112, 42, 26, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -5575,32 +6220,127 @@ class PlaylistWindow(QMainWindow):
 
     def _apply_default_column_widths(self) -> None:
         """既定の列幅を Snapshot / Maps テーブルへ適用する（0 の非表示列はスキップ）。"""
-        self._apply_column_widths(self._snapshot_table, self._DEFAULT_SNAPSHOT_COLUMN_WIDTHS)
+        self._apply_default_snapshot_widths()
         self._apply_column_widths(self._maps_table, self._DEFAULT_MAPS_COLUMN_WIDTHS)
+
+    def _apply_default_snapshot_widths(self) -> None:
+        """Snapshot の一覧の列幅を既定値にする。カバーは現在の行高に合わせる。"""
+        table = self._snapshot_table
+        self._apply_column_widths(table, self._DEFAULT_SNAPSHOT_COLUMN_WIDTHS)
+        self._apply_default_metric_widths(table)
+        table._saved_widths[_COL_COVER] = self._thumbnail_edge_size()
+        table.setColumnWidth(_COL_COVER, table._saved_widths[_COL_COVER])
+
+    @staticmethod
+    def _apply_default_metric_widths(table) -> None:
+        """NJS・NPS・BPM の列幅を、値と見出しの文字幅から決めた既定値にする。"""
+        for field, col in _METRIC_COLUMNS.items():
+            sample = "999.9" if field == "bpm" else "99.9"
+            # 数値の左右余白と、見出しのソート矢印に必要な幅を確保する。
+            cell_width = table.fontMetrics().horizontalAdvance(sample) + 10
+            header_width = table.horizontalHeader().fontMetrics().horizontalAdvance(field.upper()) + 24
+            # 非表示の間も、保存に使う幅が以前の値のまま残らないようにする
+            table._saved_widths[col] = max(cell_width, header_width)
+            table.setColumnWidth(col, table._saved_widths[col])
 
     @staticmethod
     def _column_widths(table) -> list:
         """テーブルの全列幅をリストで返す。"""
-        return [table.columnWidth(i) for i in range(table.columnCount())]
+        return [table.columnWidth(i) for i in range(min(table.columnCount(), _COL_COUNT))]
+
+    @staticmethod
+    def _apply_default_column_order(table) -> None:
+        """列を既定の順に並べる。"""
+        PlaylistWindow._apply_column_order(table, _DEFAULT_COLUMN_ORDER)
+
+    def _remember_column_order(self, table):
+        profile = table._column_profile
+        if profile is None:
+            return
+        order = sorted(range(_COL_COUNT), key=table.horizontalHeader().visualIndex)
+        if tuple(order) == _DEFAULT_COLUMN_ORDER:
+            self._column_orders.pop(profile, None)
+        else:
+            self._column_orders[profile] = order
+
+    @staticmethod
+    def _apply_column_order(table, order):
+        header = table.horizontalHeader()
+        for visual, col in enumerate(order):
+            header.moveSection(header.visualIndex(col), visual)
+        if not table.isColumnHidden(_STAR_DELTA_COL):
+            PlaylistWindow._place_star_delta_column(table, True)
+
+    @staticmethod
+    def _place_star_delta_column(table, shown: bool) -> None:
+        """★の増減の列は、表示する間は ScoreSaber の★の右、表示しない間は末尾に置く。"""
+        header = table.horizontalHeader()
+        source = header.visualIndex(_STAR_DELTA_COL)
+        if shown:
+            stars = header.visualIndex(_COL_SS_STARS)
+            target = stars if source < stars else stars + 1
+        else:
+            target = header.count() - 1
+        header.moveSection(source, target)
+
+    @staticmethod
+    def _drop_stretched_miss_width(widths):
+        """Miss の列が右端だったときの保存値は余白まで伸びた幅なので、使わずに既定幅にする。"""
+        if isinstance(widths, list):
+            last = max((i for i, w in enumerate(widths) if w), default=-1)
+            if last >= _STATS_START:
+                return widths[:last] + [0] + widths[last + 1:]
+        return widths
 
     @staticmethod
     def _migrate_column_widths(widths):
         """版の無い保存値の Memo 列が以前の既定幅なら、今の既定幅に直す。ほかの列と、ユーザーが変えた幅は残す。"""
-        if isinstance(widths, list) and len(widths) == _COL_COUNT and widths[_COL_MEMO] == _OLD_MEMO_COLUMN_WIDTH:
+        if isinstance(widths, list) and len(widths) in (_STATS_START, _STATS_END, _OLD_COLUMN_COUNT, _COL_COUNT) and widths[_COL_MEMO] == _OLD_MEMO_COLUMN_WIDTH:
             return widths[:_COL_MEMO] + [_BUTTON_COLUMN_WIDTH] + widths[_COL_MEMO + 1:]
         return widths
+
+    @classmethod
+    def _migrate_snapshot_default_widths(cls, widths):
+        """Song と Miss の列の保存値が以前の既定幅なら、今の既定幅に直す。NJS・NPS・BPM が加わった初期表示を収めるため。"""
+        if not isinstance(widths, list):
+            return widths
+        old = {_COL_SONG: 215, **{col: 68 for col in range(_STATS_START, _STATS_END)}}
+        return [cls._DEFAULT_SNAPSHOT_COLUMN_WIDTHS[i] if len(widths) == _COL_COUNT and w == old.get(i) else w
+                for i, w in enumerate(widths)]
 
     @staticmethod
     def _apply_column_widths(table, widths) -> None:
         """保存済みの列幅をテーブルへ適用する（列数が一致する場合のみ）。"""
-        if isinstance(widths, list) and len(widths) == _COL_COUNT - 1:
+        if isinstance(widths, list) and len(widths) == _STATS_START - 1:
             # Memo 列を追加する前（42 列）の保存値。Memo の位置に既定幅を補い、ほかの列幅は引き継ぐ
             widths = widths[:_COL_MEMO] + [_BUTTON_COLUMN_WIDTH] + widths[_COL_MEMO:]
-        if not isinstance(widths, list) or len(widths) != table.columnCount():
+        old_fc = {}
+        if isinstance(widths, list) and len(widths) == 53:
+            old_fc = {_FC_COLUMNS["scoresaber"]: widths[46], _FC_COLUMNS["beatleader"]: widths[51]}
+        if isinstance(widths, list) and len(widths) in (47, 53):
+            ss, bl = (44, 46) if len(widths) == 47 else (47, 52)
+            widths = widths[:_STATS_START] + [widths[ss], widths[bl], 0]
+        if not isinstance(widths, list) or len(widths) not in (_STATS_START, _STATS_END, _OLD_COLUMN_COUNT, _COL_COUNT):
             return
-        for i, w in enumerate(widths):
+        for i, w in (*enumerate(widths), *old_fc.items()):
             if isinstance(w, int) and w > 0:
-                table.setColumnWidth(i, w)
+                if i == _COL_FC and len(widths) < _COL_COUNT:
+                    for col in _FC_COLUMNS.values():
+                        table._saved_widths[col] = 46 if w == 32 else w
+                        table.setColumnWidth(col, table._saved_widths[col])
+                else:
+                    table._saved_widths[i] = w
+                    table.setColumnWidth(i, w)
+
+    @staticmethod
+    def _saved_column_widths(table):
+        """右端は余白を除いた幅を、非表示列は最後に表示した幅を保存する。"""
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        try:
+            return [w or table._saved_widths[i] for i, w in enumerate(PlaylistWindow._column_widths(table))]
+        finally:
+            header.setStretchLastSection(True)
 
     def _save_window_state(self) -> None:
         """現在のウィンドウ状態と各タブの表示状態を保存する。"""
@@ -5616,9 +6356,16 @@ class PlaylistWindow(QMainWindow):
             payload["window_width"] = self.width()
             payload["window_height"] = self.height()
             payload["row_height"] = self._row_height
-            payload["snapshot_column_widths"] = self._column_widths(self._snapshot_table)
+            payload["snapshot_column_widths"] = self._saved_column_widths(self._snapshot_table)
+            payload["visible_columns"] = self._visible_columns
+            payload["visible_columns_rev"] = 4
+            # 表示列の配列はチェック欄の順。手動で移動した順だけを別に記録する。
+            for table in (self._snapshot_table, self._maps_table):
+                self._remember_column_order(table)
+            payload["column_orders"] = self._column_orders
+            payload.pop("maps_service", None)
             payload["column_widths_rev"] = _COLUMN_WIDTHS_REV
-            payload["maps_column_widths"] = self._column_widths(self._maps_table)
+            payload["maps_column_widths"] = self._saved_column_widths(self._maps_table)
             payload["last_load_text_snapshot"] = self._snapshot_last_load_text
             payload["last_load_text_maps"] = self._maps_last_load_text
             payload["highest_diff_only_snapshot"] = self._highest_diff_only_snapshot
@@ -5632,6 +6379,7 @@ class PlaylistWindow(QMainWindow):
             )
             if snapshot_state is not None:
                 snapshot_state["pp_mode"] = self._snapshot_pp_mode
+                snapshot_state["columns_pending"] = self._snapshot_columns_pending or self._snapshot_columns_failed
                 payload["snapshot_state"] = snapshot_state
             else:
                 payload.pop("snapshot_state", None)
@@ -5654,6 +6402,43 @@ class PlaylistWindow(QMainWindow):
         data = load_playlist_window_payload()
         if not data:
             return
+        orders = data.get("column_orders")
+        if isinstance(orders, dict):
+            self._column_orders = {
+                key: order for key, order in orders.items()
+                if isinstance(order, list) and all(type(c) is int for c in order)
+                and sorted(order) == list(range(_COL_COUNT))
+                and tuple(order) != _OLD_DEFAULT_COLUMN_ORDER
+            }
+        saved = data.get("visible_columns")
+        rev = data.get("visible_columns_rev")
+        if isinstance(saved, dict):
+            for screen in ("snapshot", "maps"):
+                services = ("",) if screen == "maps" else ("", *_SCORE_SERVICES)
+                for service in services:
+                    key = f"{screen}:{service}"
+                    fc_service = service
+                    cols = saved.get(key if rev in (3, 4) else screen)
+                    if screen == "maps" and rev == 3 and not cols:
+                        # BeatSaver の設定がない場合だけ、最後に選択したタブの列を引き継ぐ。
+                        cols = saved.get(f"maps:{data.get('maps_service')}")
+                        if data.get("maps_service") in _FC_COLUMNS:
+                            fc_service = data["maps_service"]
+                    if not isinstance(cols, list):
+                        continue
+                    ids = [c for c in cols if type(c) is int]
+                    if rev not in (3, 4):
+                        mapping = _REV2_COLUMN_MAP if rev == 2 else _OLD_COLUMN_MAP
+                        ids = [mapping.get(c, c if c < _STATS_START else -1) for c in ids]
+                    if rev != 4 and _COL_FC in ids:
+                        targets = [_FC_COLUMNS[fc_service]] if fc_service else [_FC_COLUMNS["scoresaber"], _FC_COLUMNS["beatleader"]]
+                        ids = [n for c in ids for n in (targets if c == _COL_FC else [c])]
+                    if screen == "maps":
+                        ids = [_COL_BL_MAPS_PLAYED if c == _COL_BL_PLAYED else c for c in ids]
+                    choices = self._column_choices(screen, service)
+                    valid = list(dict.fromkeys(c for c in ids if c in choices))
+                    if valid:
+                        self._visible_columns[key] = valid
         w = data.get("window_width")
         h = data.get("window_height")
         row_height = data.get("row_height")
@@ -5674,9 +6459,14 @@ class PlaylistWindow(QMainWindow):
             (self._snapshot_table, "snapshot_column_widths"),
             (self._maps_table, "maps_column_widths"),
         ):
+            table._column_profile = None
             widths = data.get(key)
             if "column_widths_rev" not in data:
                 widths = self._migrate_column_widths(widths)
+            if data.get("column_widths_rev") in (None, 1):
+                widths = self._drop_stretched_miss_width(widths)
+            if table is self._snapshot_table and data.get("column_widths_rev") in (None, 1, 2):
+                widths = self._migrate_snapshot_default_widths(widths)
             self._apply_column_widths(table, widths)
         if isinstance(row_height, int):
             self._row_height = max(18, min(row_height, 64))
@@ -5690,14 +6480,9 @@ class PlaylistWindow(QMainWindow):
         if isinstance(highest_diff_only_maps, bool):
             self._highest_diff_only_maps = highest_diff_only_maps
         replay_viewer_mode = data.get("replay_viewer_mode")
-        if replay_viewer_mode in ("bl", "arc"):
+        if isinstance(replay_viewer_mode, str) and replay_viewer_mode in self._replay_buttons:
             self._replay_viewer_mode = replay_viewer_mode
-            self._rb_replay_bl.blockSignals(True)
-            self._rb_replay_arc.blockSignals(True)
-            self._rb_replay_arc.setChecked(replay_viewer_mode == "arc")
-            self._rb_replay_bl.setChecked(replay_viewer_mode == "bl")
-            self._rb_replay_bl.blockSignals(False)
-            self._rb_replay_arc.blockSignals(False)
+            self._replay_buttons[replay_viewer_mode].setChecked(True)
         snapshot_state = data.get("snapshot_state")
         if isinstance(snapshot_state, dict):
             self._restored_snapshot_state = snapshot_state
@@ -6289,7 +7074,7 @@ class PlaylistWindow(QMainWindow):
         self._mtran_status_buttons.setVisible(failed)
         self._fit_mtran_status_layout(grow=True)
         # 文字の折り返しは表示の後で決まるので、もう一度合わせる
-        QTimer.singleShot(0, lambda: self._fit_mtran_status_layout(grow=True))
+        QTimer.singleShot(0, self, lambda: self._fit_mtran_status_layout(grow=True))
 
     def _fit_mtran_status_layout(self, *, grow: bool = False) -> None:
         """翻訳の状態の文とボタンを、譜面説明の欄に収める。
@@ -6485,9 +7270,10 @@ class PlaylistWindow(QMainWindow):
         self._snapshot_sort_mode = sort_mode
         if last_load_text:
             self._snapshot_last_load_text = last_load_text
-        if source_button is not None and not self._is_maps_tab():
+        if source_button is not None:
             self._last_snapshot_source_button = source_button
-            source_button.setChecked(True)
+            if not self._is_maps_tab():
+                source_button.setChecked(True)
 
         self._open_edit.setText(str(state.get("open_path") or ""))
         open_service = str(state.get("open_service") or "none")
@@ -6512,7 +7298,7 @@ class PlaylistWindow(QMainWindow):
         self._snapshot_pp_mode = ss_realm.normalize_mode(state.get("pp_mode") or ss_realm.PPV2)
         self._update_score_headers()
 
-        # 保存済みエントリは既に全サービス列の値を持っている（to_dict=asdict）。
+        # 保存済みエントリは既に全サービス列の値を持っている（to_dict）。
         # ここで巨大なスコアキャッシュ（数十MB）を同期パースして再計算すると
         # 「Loading saved view...」が長時間ブロックするため、まず保存値のまま即描画し、
         # サービス列の最新化はバックグラウンドで行って完了後に静かに差し替える。
@@ -6521,11 +7307,14 @@ class PlaylistWindow(QMainWindow):
         self._snapshot_loaded_source_key = self._snapshot_source_key
         self._snapshot_loaded_signature = None
         self._snapshot_loaded_steam_id = self._steam_id
+        # 列が埋まる前に閉じた一覧は、値がまだ無いので空欄で表示する
+        self._snapshot_columns_pending = bool(state.get("columns_pending"))
         if not self._is_maps_tab():
             self._activate_table_for_tab(self._source_tab_snapshot_idx)
             self._apply_saved_sort_for_current_tab()
             self._apply_filter()
         self._start_snapshot_service_refresh()
+        self._queue_beatsaver_cache_for_shown_columns("snapshot", self._snapshot_all_entries)
 
     def _on_pp_mode_changed(self) -> None:
         """PPv2 / PPv3 の選択が変わったとき、読み込み済みの一覧の ScoreSaber の値を差し替える。"""
@@ -6539,8 +7328,12 @@ class PlaylistWindow(QMainWindow):
             self._update_score_headers()
             self._update_count_label()
 
-    def _start_snapshot_service_refresh(self) -> None:
-        """Snapshot のサービス列を、選択中の方式で UI をブロックせずに最新化する。"""
+    def _start_snapshot_service_refresh(self, *, loaded: bool = False, accsaber_updated: bool = False) -> None:
+        """Snapshot のサービス列を、選択中の方式で UI をブロックせずに埋める・最新化する。
+
+        loaded: 読み込んだ直後の一覧。行そのものは最新なので、列だけを埋める。
+        accsaber_updated: AccSaber の全マップが更新された。AccSaber の一覧は行から読み込み直す。
+        """
         entries = self._snapshot_all_entries
         source_key = self._snapshot_loaded_source_key
         if not entries and source_key != "ss":
@@ -6550,50 +7343,155 @@ class PlaylistWindow(QMainWindow):
         self._snapshot_refresh_mode = mode
         self._snapshot_restore_generation += 1
         generation = self._snapshot_restore_generation
-        steam_id = self._steam_id
+        # 列がまだ空の一覧は、途中でプレイヤーが変わっても、読み込んだプレイヤーの値で埋める
+        steam_id = self._snapshot_loaded_steam_id if self._snapshot_columns_pending else self._steam_id
         # スレッド側でのミューテーションが表示中のオブジェクトに干渉しないよう複製で処理する。
-        entries_copy = [copy.copy(entry) for entry in entries]
+        entries_copy = _clone_entries(entries)
+        self._replay_urls_before_refresh = _filled_replay_urls(entries)
 
         open_ss = source_key == "open" and self._svc_combo.currentData() == "scoresaber"
+        # 保存した表示から復元した一覧（署名が None）は、行を保ったまま列だけを最新化する
+        reload_rows = accsaber_updated and self._snapshot_loaded_signature is not None
+        loaded_open = self._snapshot_loaded_open if source_key == "open" else None
+        self._update_columns_status()
 
         def _task() -> None:
             refreshed = entries_copy
             try:
-                if source_key == "ss" and (mode_changed or mode == ss_realm.PPV3):
+                if source_key == "ss" and (mode_changed or (mode == ss_realm.PPV3 and not loaded)):
                     refreshed = load_ss_maps(steam_id, mode=mode)
+                elif reload_rows and source_key == "acc_rl":
+                    refreshed = load_accsaber_reloaded_maps(steam_id, "all", check_new_batches=False)
+                elif reload_rows and loaded_open is not None and loaded_open[1] == "accsaber_rl":
+                    refreshed = load_bplist_maps(*loaded_open, steam_id)
                 elif mode_changed and (open_ss or any(entry.source == "scoresaber" for entry in entries_copy)):
                     refreshed = _snapshot_logic().rebuild_ss_entries(entries_copy, steam_id, mode)
                 _refresh_snapshot_entries_service_columns(refreshed, steam_id, mode)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
+                self._snapshot_refresh_signals.failed.emit(generation, str(exc))
                 return
             self._snapshot_refresh_signals.done.emit(generation, refreshed)
+            # 表示を待たせないよう、列を埋めた後に確認する（保存済みの情報が古いときだけ通信する）
+            from .accsaber_reloaded import update_all_maps_cache_if_stale
+            if update_all_maps_cache_if_stale():
+                self._snapshot_refresh_signals.accsaber_updated.emit()
 
-        threading.Thread(target=_task, daemon=True).start()
+        def _start() -> None:
+            if generation != self._snapshot_restore_generation:
+                return  # 別の一覧の読み込みが始まっている
+            worker = threading.Thread(target=_task, daemon=True)
+            gc_pause.pause_while(worker.is_alive)
+            worker.start()
+
+        # 大きなファイルの解析中は画面も止まるため、一覧の先頭を表示してから始める
+        QTimer.singleShot(_COLUMNS_START_DELAY_MS, self, _start)
+
+    def _update_columns_status(self) -> None:
+        """サービス列を読み込んでいる間は、その旨を表示し、値の揃っていない一覧を出力できないようにする。"""
+        busy = self._snapshot_refresh_mode is not None and bool(self._snapshot_all_entries) and not self._is_maps_tab()
+        self._columns_status_label.setVisible(busy)
+        self._btn_export.setEnabled(not busy and (not self._snapshot_columns_failed or self._is_maps_tab()))
+
+    def _on_accsaber_maps_updated(self) -> None:
+        """保存済みの AccSaber の全マップが更新されたとき、表示中の一覧に反映する。"""
+        if not self._btn_load.isEnabled() or self._snapshot_refresh_mode is not None:
+            # 別の読み込みの途中。更新前のファイルを読んでいることがあるため、終わってから反映する
+            QTimer.singleShot(500, self, self._on_accsaber_maps_updated)
+            return
+        self._start_snapshot_service_refresh(accsaber_updated=True)
+
+    def _on_snapshot_service_refresh_failed(self, generation: int, message: str) -> None:
+        """サービス列を埋められなかったとき、一覧は残し、読み込み直後ならエラーを表示する。"""
+        if generation != self._snapshot_restore_generation:
+            return
+        self._snapshot_refresh_mode = None
+        self._chart_timer.start(200)
+        was_pending, self._snapshot_columns_pending = self._snapshot_columns_pending, False
+        if was_pending:
+            # 値の揃っていない一覧を、出力・保存したり、次に開いたときに使い回したりしない
+            self._snapshot_columns_failed = True
+            self._snapshot_loaded_signature = None
+            self._save_state_after_fill = False
+        self._update_columns_status()
+        if was_pending:
+            self._refill_table(self._snapshot_table)
+            QMessageBox.critical(self, _LOAD_ERROR_TITLE(), message)
 
     def _on_snapshot_service_refresh_done(self, generation: int, entries: List[MapEntry]) -> None:
-        """バックグラウンドで最新化した Snapshot エントリを表示へ反映する。"""
-        # 復元後にユーザーが別ソースを Load 済みなら世代が進んでおり、反映しない。
+        """バックグラウンドで埋めた Snapshot のサービス列を表示へ反映する。"""
+        # 復元・読み込みの後にユーザーが別ソースを Load 済みなら世代が進んでおり、反映しない。
         if generation != self._snapshot_restore_generation:
             return
         mode = self._snapshot_refresh_mode or self._snapshot_pp_mode
         self._snapshot_refresh_mode = None
-        if self._snapshot_loaded_steam_id != self._steam_id:
+        self._chart_timer.start(200)
+        was_pending, self._snapshot_columns_pending = self._snapshot_columns_pending, False
+        self._snapshot_columns_failed = False
+        self._update_columns_status()
+        # 読み込んだ直後の列は、一覧と同じプレイヤーの値なので、途中でプレイヤーが変わっても埋める
+        if self._snapshot_loaded_steam_id != self._steam_id and not was_pending:
             return
         try:
+            mode_changed = mode != self._snapshot_pp_mode
             self._snapshot_pp_mode = mode
             self._update_score_headers()
-            self._snapshot_all_entries = entries
-            self._snapshot_filtered = list(entries)
-            if not self._is_maps_tab():
-                # アクティブなバッファも新しいリストへ差し替えてから再フィルタ／再描画する。
-                self._all_entries = self._snapshot_all_entries
-                self._apply_filter()
-                self._sync_active_table_state()
+            if _same_charts(self._snapshot_all_entries, entries):
+                self._apply_refreshed_values(entries, refill_all=was_pending or mode_changed)
+            else:
+                self._replace_snapshot_entries(entries)
         except Exception:  # noqa: BLE001
             import traceback
             traceback.print_exc()
+        if self._snapshot_table not in self._render_jobs:
+            self._save_state_if_needed()
+
+    def _replace_snapshot_entries(self, entries: List[MapEntry]) -> None:
+        """Snapshot の一覧を、行の構成が違う新しい一覧に差し替える。"""
+        self._snapshot_all_entries = entries
+        self._snapshot_filtered = list(entries)
+        if self._is_maps_tab():
+            # 裏の表に前の一覧の行を残さない。タブを切り替えたときに描く
+            self._render_jobs.pop(self._snapshot_table, None)
+            self._snapshot_table.setRowCount(0)
+            self._snapshot_refilter_needed = True
+            return
+        # アクティブなバッファも新しいリストへ差し替えてから再フィルタ／再描画する。
+        self._all_entries = self._snapshot_all_entries
+        self._apply_filter()
+        self._sync_active_table_state()
+
+    def _apply_refreshed_values(self, entries: List[MapEntry], refill_all: bool) -> None:
+        """同じ並びの entries の値を表示中の行へ写し、変わったセルだけを描き直す（選択とスクロール位置を保つ）。"""
+        self._reload_reweights()
+        changed_ids: set[int] = set()
+        full_ids: set[int] = set()
+        stars_changed = False
+        for current, new in zip(self._snapshot_all_entries, entries):
+            changed = _copy_changed_fields(current, new, self._replay_urls_before_refresh.get(id(current)))
+            if changed:
+                changed_ids.add(id(current))
+                stars_changed = stars_changed or "stars" in changed
+                if not changed <= _SERVICE_FIELDS:
+                    full_ids.add(id(current))
+        if self._is_maps_tab():
+            # 絞り込みの条件は Maps タブのものになっているため、Snapshot タブに戻ったときに絞り込み直す
+            self._snapshot_refilter_needed = self._snapshot_refilter_needed or stars_changed or bool(changed_ids and not refill_all) or bool(full_ids)
+        elif changed_ids:
+            # ★などが変わって、絞り込みの結果が変わることがある
+            result, _ = self._filter_entries()
+            if len(result) != len(self._filtered) or any(a is not b for a, b in zip(result, self._filtered)):
+                self._apply_filter()
+                return
+        self._update_count_label()
+        self._refill_table(self._snapshot_table, None if refill_all else changed_ids, full_ids)
+
+    def _save_state_if_needed(self) -> None:
+        """読み込んだ一覧を、列を埋めて描き終えてから 1 回だけ保存する。"""
+        if self._save_state_after_fill and self._snapshot_refresh_mode is None:
+            self._save_state_after_fill = False
+            self._save_window_state()
 
     def _restore_saved_maps_state(self) -> None:
         """保存済み Maps 一覧状態を読み戻して必要なら表示へ反映する。"""
@@ -6671,7 +7569,7 @@ class PlaylistWindow(QMainWindow):
         for entry in restored_entries:
             _apply_beatsaver_meta(entry, None)
 
-        self._maps_all_entries = restored_entries
+        self._maps_all_entries = _enrich_entries_with_beatsaver_cache(restored_entries)
         # 保存状態には前回表示時点の played 情報しか入っていないため、
         # Maps 読み込み完了時（_on_load_finished_impl）と同じく
         # キャッシュ済みの SS / BL スコアをここでも再適用する。
@@ -6686,6 +7584,7 @@ class PlaylistWindow(QMainWindow):
             self._activate_table_for_tab(self._source_tab_maps_idx)
             self._apply_saved_sort_for_current_tab()
             self._apply_filter()
+        self._queue_beatsaver_cache_for_shown_columns("maps", self._maps_all_entries)
 
     def changeEvent(self, event) -> None:  # type: ignore[override]
         """ウィンドウが非アクティブになったら開いている編集エディタを閉じる。
@@ -6706,6 +7605,8 @@ class PlaylistWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         """終了時に現在のウィンドウ状態を保存してから閉じる。"""
+        self._chart_timer.stop()
+        self._clear_chart_queue()
         self._abort_mtran_requests()
         if self._mtran_dialog is not None:
             self._mtran_dialog.close()
@@ -6838,7 +7739,7 @@ class PlaylistWindow(QMainWindow):
         self._rb_exp_split.setChecked(True)
 
         # ソートインジケータを sort_mode に合わせて設定
-        sort_col, sort_order = _sort_indicator_from_mode(sort_mode)
+        sort_col, sort_order = _sort_indicator_from_mode(sort_mode, self._column_service("snapshot"))
         self._table.horizontalHeader().setSortIndicator(sort_col, sort_order)
         self._update_sort_label()
 
@@ -7025,33 +7926,211 @@ class PlaylistWindow(QMainWindow):
             )
         self._update_table_visual_mode()
 
+    def _column_service(self, screen):
+        if screen == "maps":
+            return ""
+        if self._snapshot_source_key == "open":
+            if self._svc_combo.currentData() == "none":
+                return ""
+            return self._current_snapshot_service_name()
+        return {"ss": "scoresaber", "bl": "beatleader", "acc": "accsaber_reloaded",
+                "acc_rl": "accsaber_reloaded"}.get(self._snapshot_source_key, "scoresaber")
+
+    def _column_key(self, screen):
+        return f"{screen}:{self._column_service(screen)}"
+
+    def _column_choices(self, key, service=None):
+        if service is None:
+            service = self._column_service(key)
+        allowed = {*_GENERAL_COLUMNS, _COL_MOD, *_BS_COLUMNS, *_METRIC_COLUMNS.values()}
+        if key != "maps":
+            allowed.difference_update((_COL_ONECLICK, _COL_DELETE))
+        if not service or service == "scoresaber":
+            allowed.update(_SS_COLUMNS)
+        if not service or service == "beatleader":
+            allowed.update(_BL_COLUMNS)
+            if key == "maps":
+                allowed.difference_update((_COL_BL_PLAYED, _COL_BL_WATCHED))
+            else:
+                allowed.difference_update((_COL_BL_MAPS_PLAYED, _COL_BL_MAPS_WATCHED))
+        if not service or service == "accsaber_reloaded":
+            allowed.update(_RL_COLUMNS)
+            if not service:
+                allowed.discard(_COL_FC)  # AccSaber の FC は単独表示のときだけ
+        return [col for col in _DEFAULT_COLUMN_ORDER if col in allowed]
+
+    def _column_groups(self):
+        """左から右へ、各段は上から下へ一覧と同じ順に配置する。"""
+        return (
+            ((("General", "基本"), (*_GENERAL_COLUMNS, _COL_MOD)), (("BeatSaver", "BeatSaver"), _BS_COLUMNS)),
+            ((("ScoreSaber", "ScoreSaber"), _SS_COLUMNS),),
+            ((("BeatLeader", "BeatLeader"), _BL_COLUMNS),),
+            ((("AccSaber Reloaded", "AccSaber Reloaded"), _RL_COLUMNS),),
+            ((("Metrics", "譜面情報"), tuple(_METRIC_COLUMNS.values())),),
+        )
+
+    def _column_choice_label(self, col: int) -> str:
+        """表示項目の画面の項目名。一覧の見出しと同じ表記にする（サービス名はジャンルの見出しに出る）。"""
+        return self._table.horizontalHeaderItem(col).text()
+
+    def _choose_columns(self):
+        key = "maps" if self._is_maps_tab() else "snapshot"
+        profile = self._column_key(key)
+        dialog = QDialog(self)
+        set_window_title(dialog, "Columns", "表示項目")
+        layout = QVBoxLayout(dialog)
+        columns = QHBoxLayout()
+        layout.addLayout(columns)
+        checks = {}
+        choices = self._column_choices(key)
+        for stack in self._column_groups():
+            stack_layout = None
+            for (title, title_ja), cols in stack:
+                cols = [col for col in cols if col in choices]
+                if not cols:
+                    continue
+                if stack_layout is None:
+                    stack_layout = QVBoxLayout()
+                    columns.addLayout(stack_layout)
+                box = QGroupBox(ui_text(title, title_ja))
+                box_layout = QVBoxLayout(box)
+                # 見出しが先頭の項目に詰まらないようにし、長い見出しが切れない幅を確保する
+                margins = box_layout.contentsMargins()
+                margins.setTop(margins.top() + box.fontMetrics().height() // 2)
+                box_layout.setContentsMargins(margins)
+                box.setMinimumWidth(box.fontMetrics().horizontalAdvance(box.title()) + 40)
+                for col in cols:
+                    check = checks[col] = QCheckBox(self._column_choice_label(col))
+                    check.setProperty("column", col)
+                    check.setChecked(not self._table.isColumnHidden(col))
+                    box_layout.addWidget(check)
+                stack_layout.addWidget(box)
+            if stack_layout is not None:
+                stack_layout.addStretch()
+        layout.addWidget(make_label("Misses include bad cuts. FC requires a recorded full combo for that service.",
+                                    "Miss の列は、Miss とバッドカットを合計した数です。\nFC は各サービスに達成記録がある場合に表示します。"))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        localize_button_box(buttons)
+        reset = buttons.addButton(ui_text("Defaults", "初期表示に戻す"), QDialogButtonBox.ButtonRole.ResetRole)
+        reset.clicked.connect(lambda: dialog.done(2))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        def validate():
+            buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(any(c.isChecked() for c in checks.values()))
+        for check in checks.values():
+            check.toggled.connect(validate)
+        result = dialog.exec()
+        dialog.deleteLater()
+        if not result:
+            return
+        if result == 2:
+            self._visible_columns.pop(profile, None)
+            self._column_orders.pop(profile, None)
+            self._apply_default_column_order(self._table)
+            if key == "snapshot":
+                # 変更した列幅が残ると、初期表示の列が収まらず横スクロールが出る
+                self._apply_default_snapshot_widths()
+        else:
+            self._visible_columns[profile] = [col for col, check in checks.items() if check.isChecked()]
+        self._update_table_visual_mode()
+        if not (key == "snapshot" and self._snapshot_columns_pending) and any(
+            not self._table.isColumnHidden(c) for c in (*range(_STATS_START, _STATS_END), *_FC_COLUMNS.values())
+        ):
+            self._refill_table(self._table, details_only=True)
+        self._hydrate_visible_row_widgets(self._table)
+        self._queue_beatsaver_cache_for_shown_columns(key, self._all_entries)
+        self._save_window_state()
+
+    def _shown_columns(self, screen, service):
+        """一覧に表示する列。表示項目を選んでいない画面では既定の列を返す。"""
+        is_bs = self._rb_bs.isChecked()
+        is_maps = screen == "maps"
+        allowed = set(self._column_choices(screen, service))
+        visible = allowed.intersection(self._visible_columns.get(self._column_key(screen), ()))
+        if not visible:
+            visible.update((_COL_STATUS, _COL_SONG, _COL_MEMO, _COL_SOURCE_DATE, _COL_DURATION,
+                            _COL_DIFF, _COL_MODE, _COL_MAPPER))
+            if is_bs or not is_maps:
+                visible.add(_COL_COVER)
+            if service:
+                visible.update(self._visible_snapshot_service_columns()[service])
+            elif is_bs:
+                visible.update((_COL_ONECLICK, _COL_DELETE, _COL_BS_RATE, _COL_BS_UPVOTES, _COL_BS_DOWNVOTES))
+            else:
+                visible.update(self._visible_snapshot_service_columns().get(self._current_snapshot_service_name(), ()))
+            if is_maps:
+                visible.update(_METRIC_COLUMNS.values())
+                visible.update((_COL_BL_MAPPER_PLAYED, _COL_BL_MAPS_PLAYED))
+            else:
+                if service != "accsaber_reloaded":
+                    visible.add(_COL_MOD)
+                if service:
+                    visible.add(_FC_COLUMNS[service])
+                else:
+                    visible.update((_FC_COLUMNS["scoresaber"], _FC_COLUMNS["beatleader"]))
+                shown_service = service or self._current_snapshot_service_name()
+                visible.add(_STATS_START + list(_SCORE_SERVICES).index(shown_service))
+                visible.update(_METRIC_COLUMNS.values())
+                if service not in ("scoresaber", "beatleader"):
+                    # AccSaber（Category と Cmplx がある）とサービスを選んでいない Open（FC が 2 列ある）は、
+                    # BPM まで表示すると既定の幅に収まらない
+                    visible.discard(_METRIC_COLUMNS["bpm"])
+        return visible & allowed
+
     def _update_table_visual_mode(self) -> None:
         """現在ソースとタブに応じて一覧テーブルの表示列を切り替える。"""
-        is_bs = self._rb_bs.isChecked()
-        show_cover = is_bs or not self._is_maps_tab()
-        snapshot_groups = self._visible_snapshot_service_columns()
-        active_snapshot_service = self._current_snapshot_service_name()
-        for service_name, cols in snapshot_groups.items():
-            hide_group = is_bs or service_name != active_snapshot_service
-            for col in cols:
-                self._table.setColumnHidden(col, hide_group)
-        for col in (_COL_BS_RATE, _COL_BS_UPVOTES, _COL_BS_DOWNVOTES):
-            self._table.setColumnHidden(col, not is_bs)
         is_maps = self._is_maps_tab()
-        self._table.setColumnHidden(_COL_BL_MAPPER_PLAYED, not is_maps)
-        self._table.setColumnHidden(_COL_BL_MAPS_PLAYED, not is_maps)
-        self._table.setColumnHidden(_COL_BL_MAPS_WATCHED, not is_maps)
-        self._table.setColumnHidden(_COL_FC, is_maps)
-        self._table.setColumnHidden(_COL_MOD, is_maps)
+        if is_maps != (self._table is self._maps_table):
+            return  # タブ変更のシグナル中。テーブルの切り替え後に再適用する。
+        screen = "maps" if is_maps else "snapshot"
+        service = self._column_service(screen)
         if is_maps:
-            self._table.setColumnHidden(_COL_BL_PLAYED, True)
-        self._table.setColumnHidden(_COL_COVER, not show_cover)
-        self._table.setColumnHidden(_COL_ONECLICK, not is_bs)
-        self._table.setColumnHidden(_COL_DELETE, not is_bs)
-        self._table.setItemDelegateForColumn(
-            _COL_BS_RATE,
-            self._maps_rate_delegate if is_bs else self._default_numeric_delegate,
-        )
+            self._setWindowTitle_source(SOURCE_BS)
+        elif self._snapshot_source_key == "open":
+            path = self._open_edit.text().strip()
+            self._setWindowTitle_source(f"Open: {Path(path).name}" if path else SOURCE_OPEN)
+        else:
+            self._setWindowTitle_source({"scoresaber": SOURCE_SS, "beatleader": SOURCE_BL,
+                                         "accsaber_reloaded": SOURCE_ACC_RL}[service])
+        visible = self._shown_columns(screen, service)
+        table = self._table
+        profile = self._column_key(screen)
+        if table._column_profile != profile:
+            self._remember_column_order(table)
+            table._column_profile = profile
+            self._apply_column_order(table, self._column_orders.get(profile, _DEFAULT_COLUMN_ORDER))
+        previous = getattr(table, "_score_service", None)
+        table._score_service = service
+        if hasattr(self, "_chart_timer"):
+            self._clear_chart_queue()
+            self._chart_timer.start(200)
+        # 右端の余白が、表示切り替え後に通常の列幅として残らないようにする。
+        header = table.horizontalHeader()
+        if any(table.isColumnHidden(c) == (c in visible) for c in range(_COL_COUNT)):
+            header.setStretchLastSection(False)
+            for col in range(_COL_COUNT):
+                if not table.isColumnHidden(col):
+                    table._saved_widths[col] = table.columnWidth(col)
+                table.setColumnHidden(col, col not in visible)
+            header.setStretchLastSection(True)
+        self._update_star_delta_column(table)
+        self._table.setItemDelegateForColumn(_COL_BS_RATE, self._maps_rate_delegate)
+        if previous is not None and previous != service:
+            if self._all_entries and not all(cb.isChecked() for cb in (self._cb_sts_cleared, self._cb_sts_nf, self._cb_sts_unplayed)):
+                self._apply_filter()
+            elif table.rowCount() and table.item(0, _COL_SONG) is not None:
+                self._refill_table(table, details_only=True)
+        # FC・Miss で並べたままサービスを切り替えたら、非表示の列ではなく表示中のサービスの列で並べる。
+        header = self._table.horizontalHeader()
+        col = header.sortIndicatorSection()
+        if previous not in (None, service) and service in _FC_COLUMNS and self._table.isColumnHidden(col):
+            miss = {name: _STATS_START + i for i, name in enumerate(_SCORE_SERVICES)}
+            for columns in (_FC_COLUMNS, miss):
+                if col in columns.values():
+                    header.setSortIndicator(columns[service], header.sortIndicatorOrder())
+                    self._update_sort_label()
+                    break
 
     def _on_svc_combo_changed(self) -> None:
         """サービスコンボ変更時に Filter/Export UI とテーブルヘッダを更新する。"""
@@ -7076,13 +8155,18 @@ class PlaylistWindow(QMainWindow):
             date_label = "Date"
 
         self._set_table_header_item(_COL_SOURCE_DATE, date_label)
+        self._update_star_delta_header(self._table)
 
-        ss_label = ss_realm.LABELS[self._snapshot_pp_mode]
-        self._rb_ss.setText(f"{SOURCE_SS} ({ss_label})")
+        self._rb_ss.setText(f"{SOURCE_SS} ({ss_realm.LABELS[self._snapshot_pp_mode]})")
+        ss_label = ss_realm.LABELS[ss_realm.PPV2 if self._is_maps_tab() else self._snapshot_pp_mode]
         ss_icon = RESOURCES_DIR / "scoresaber_logo.svg"
         bl_icon = RESOURCES_DIR / "beatleader_logo.webp"
         acc_icon = RESOURCES_DIR / "asssaber_logo.webp"
-        rl_icon = RESOURCES_DIR / "asssaber_logo.webp"
+        miss_icons = {"SS": ss_icon, "BL": bl_icon, "AccSaber": acc_icon}
+        for service, col in _FC_COLUMNS.items():
+            self._set_table_header_item(col, "FC", miss_icons[_SCORE_SERVICES[service]])
+        for col, (service, _, label, ja) in enumerate(_STATS_COLUMNS, _STATS_START):
+            self._set_table_header_item(col, _MISS_HEADER, miss_icons[service], tooltip=(label, ja))
         for col, text in [
             (_COL_SS_PLAYED, "Played"), (_COL_SS_RANK, "Rank"), (_COL_SS_STARS, "★"), (_COL_SS_ACC, "Acc %"), (_COL_SS_PP, "PP"),
         ]:
@@ -7095,6 +8179,11 @@ class PlaylistWindow(QMainWindow):
             (_COL_BL_MAPS_PLAYED, "Played"),
         ]:
             self._set_table_header_item(col, text, bl_icon)
+        bs_icon = RESOURCES_DIR / "beatsaver_logo.png"
+        for col, text, tip in [
+            (_COL_BS_RATE, "Rating", "Rating"), (_COL_BS_UPVOTES, "⇧", "Upvotes"), (_COL_BS_DOWNVOTES, "⇩", "Downvotes"),
+        ]:
+            self._set_table_header_item(col, text, bs_icon, tooltip=(f"BeatSaver {tip}", f"BeatSaver {tip}"))
         # 👀 列は ToolTip を "Watched" にする
         self._set_table_header_item(_COL_BL_WATCHED, "👀", bl_icon, tooltip=("Watched", "視聴回数"))
         self._set_table_header_item(_COL_BL_MAPS_WATCHED, "👀", bl_icon, tooltip=("Watched", "視聴回数"))
@@ -7107,13 +8196,15 @@ class PlaylistWindow(QMainWindow):
         for col, text in [
             (_COL_RL_PLAYED, "Played"), (_COL_RL_CAT, "Category"), (_COL_RL_COMPLEXITY, "Cmplx"), (_COL_RL_ACC, "Acc %"), (_COL_RL_AP, "AP"), (_COL_RL_RANK, "Rank"),
         ]:
-            self._set_table_header_item(col, text, rl_icon)
+            self._set_table_header_item(col, text, acc_icon)
 
     def _current_sort_mode(self) -> str:
         """テーブルヘッダの現在のソート状態から sort_mode を返す。"""
         col = self._table.horizontalHeader().sortIndicatorSection()
         order = self._table.horizontalHeader().sortIndicatorOrder()
         is_desc = (order == Qt.SortOrder.DescendingOrder)
+        if col == _STAR_DELTA_COL:
+            return "reweight_desc" if is_desc else "reweight_asc"
         if col == _COL_STATUS:
             return "status_desc" if is_desc else "status_asc"
         if col == _COL_SONG:
@@ -7186,12 +8277,13 @@ class PlaylistWindow(QMainWindow):
             return "bs_upvotes_high" if is_desc else "bs_upvotes_low"
         if col == _COL_BS_DOWNVOTES:
             return "bs_downvotes_high" if is_desc else "bs_downvotes_low"
-        if col == _COL_FC:
-            return "fc_desc" if is_desc else "fc_asc"
         if col == _COL_MAPPER:
             return "mapper_desc" if is_desc else "mapper_asc"
         if col == _COL_AUTHOR:
             return "author_desc" if is_desc else "author_asc"
+        for prefix, extra_col in _EXTRA_SORT_COLUMNS.items():
+            if col == extra_col:
+                return f"{prefix}_desc" if is_desc else f"{prefix}_asc"
         if col < 0 and self._rb_open.isChecked():
             # Open モードで並べ替えを選んでいないときは、プレイリストの曲順のまま出す
             return "playlist_order"
@@ -7292,7 +8384,7 @@ class PlaylistWindow(QMainWindow):
         col = self._table.horizontalHeader().sortIndicatorSection()
         order = self._table.horizontalHeader().sortIndicatorOrder()
         is_desc = (order == Qt.SortOrder.DescendingOrder)
-        col_name = _COL_LABELS[col] if 0 <= col < len(_COL_LABELS) else "?"
+        col_name = _STAR_DELTA_HEADER if col == _STAR_DELTA_COL else _COL_LABELS[col] if 0 <= col < len(_COL_LABELS) else "?"
         arrow = "↓" if is_desc else "↑"
         self._sort_label.setText(f"{col_name} {arrow}")
 
@@ -7480,17 +8572,25 @@ class PlaylistWindow(QMainWindow):
 
         prep_steps = 4
         self._update_load_progress_dialog(0, prep_steps, ui_text("Preparing load... 0%", "読み込みの準備中... 0%"))
+        # 絞り込みを既定値に戻すと一覧を描き直すため、捨てる前の一覧を先に空にする
+        self._all_entries = []
+        self._filtered = []
+        self._render_jobs.pop(self._table, None)
+        self._table.setRowCount(0)
         if reset_filters and not self._rb_bs.isChecked():
             self._reset_filters()
         self._update_load_progress_dialog(1, prep_steps, ui_text("Preparing load... 25%", "読み込みの準備中... 25%"))
-        self._all_entries = []
-        self._filtered = []
-        self._table.setRowCount(0)
         self._sync_active_table_state()
         if not self._pending_load_maps_tab:
+            self._pending_load_open = (pending_open_path, pending_open_service) if pending_open_path is not None else None
+            self._snapshot_columns_pending = False
+            self._snapshot_columns_failed = False
+            self._save_state_after_fill = False
+            self._snapshot_refilter_needed = False
             # 裏で更新中の前の一覧が、これから読み込む一覧を上書きしないようにする
             self._snapshot_restore_generation += 1
             self._snapshot_refresh_mode = None
+            self._update_columns_status()
             self._snapshot_pp_mode = pp_mode
             self._update_score_headers()
         self._update_load_progress_dialog(2, prep_steps, ui_text("Preparing load... 50%", "読み込みの準備中... 50%"))
@@ -7579,7 +8679,7 @@ class PlaylistWindow(QMainWindow):
                 return
             dlg.setRange(0, 0)
 
-        sigs = self._load_signals
+        sigs = _WorkerSignals(self._load_signals, self._load_generation)
 
         def _task() -> None:
             try:
@@ -7600,6 +8700,7 @@ class PlaylistWindow(QMainWindow):
             dlg = self._progress_dlg
             if dlg is not None:
                 dlg.canceled.connect(_on_cancel)
+        gc_pause.pause_while(t.is_alive)
         t.start()
 
     def _show_bl_mapper_progress_dialog(self, label: str) -> None:
@@ -7747,9 +8848,6 @@ class PlaylistWindow(QMainWindow):
             sigs.progress.emit(done, total, label)
         try:
             entries = load_bplist_maps(bplist_path, "accsaber_rl", steam_id, on_progress=_progress)
-            _progress(0, 1, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
-            _progress(1, 1, "Refreshing service columns...")
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
@@ -7759,11 +8857,9 @@ class PlaylistWindow(QMainWindow):
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
         try:
-            _progress(0, 2, "Loading ScoreSaber cache...")
+            _progress(0, 1, "Loading ScoreSaber cache...")
             entries = load_ss_maps(steam_id, mode=pp_mode)
-            _progress(1, 2, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
-            _progress(2, 2, "Refreshing service columns...")
+            _progress(1, 1, "Done")
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
@@ -7773,11 +8869,9 @@ class PlaylistWindow(QMainWindow):
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
         try:
-            _progress(0, 2, "Loading BeatLeader cache...")
+            _progress(0, 1, "Loading BeatLeader cache...")
             entries = load_bl_maps(steam_id)
-            _progress(1, 2, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
-            _progress(2, 2, "Refreshing service columns...")
+            _progress(1, 1, "Done")
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
@@ -7787,11 +8881,9 @@ class PlaylistWindow(QMainWindow):
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
         try:
-            _progress(0, 2, f"Loading {bplist_path.name}...")
+            _progress(0, 1, f"Loading {bplist_path.name}...")
             entries = load_bplist_maps(bplist_path, service, steam_id, ss_mode=pp_mode)
-            _progress(1, 2, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
-            _progress(2, 2, "Refreshing service columns...")
+            _progress(1, 1, "Done")
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
@@ -7801,10 +8893,7 @@ class PlaylistWindow(QMainWindow):
         def _progress(done: int, total: int, label: str) -> None:
             sigs.progress.emit(done, total, label)
         try:
-            entries = load_accsaber_reloaded_maps(steam_id, category, on_progress=_progress)
-            _progress(0, 1, "Refreshing service columns...")
-            _refresh_snapshot_entries_service_columns(entries, steam_id, pp_mode)
-            _progress(1, 1, "Refreshing service columns...")
+            entries = load_accsaber_reloaded_maps(steam_id, category, on_progress=_progress, check_new_batches=False)
             sigs.finished.emit(entries)
         except Exception as exc:
             sigs.error.emit(str(exc))
@@ -7862,6 +8951,11 @@ class PlaylistWindow(QMainWindow):
         except Exception as exc:
             if generation == self._load_generation:
                 sigs.error.emit(str(exc))
+
+    def _on_worker_signal(self, generation: int, name: str, args: tuple) -> None:
+        """読み込みスレッドからの通知を受け取る。中止した・前の読み込みの遅れた通知は無視する。"""
+        if generation == self._load_generation:
+            getattr(self._load_signals, name).emit(*args)
 
     def _on_load_batch(self, generation: int, entries: List[MapEntry]) -> None:
         """段階表示: 進行中の BeatSaver 検索のページ結果を順次テーブルへ反映する。"""
@@ -7924,9 +9018,8 @@ class PlaylistWindow(QMainWindow):
         )
         self._update_load_progress_dialog(0, 3, ui_text("Applying loaded data...", "読み込んだデータを反映中..."))
         self._btn_load.setEnabled(True)
-        # Snapshot 系ソースのサービス列補完（_refresh_snapshot_entries_service_columns）は
-        # 巨大キャッシュの同期パースで UI を長時間ブロックするため、各 _run_load_* の
-        # ワーカースレッド側で実行済み。ここでは反映のみ行う。
+        # Snapshot 系ソースでは先に一覧を表示し、サービス列は _start_snapshot_service_refresh が
+        # 別スレッドで埋める（下の _apply_filter の後）。
         self._all_entries = entries
         if self._pending_load_maps_tab:
             self._maps_loaded_steam_id = self._steam_id
@@ -7935,6 +9028,8 @@ class PlaylistWindow(QMainWindow):
             self._snapshot_loaded_steam_id = self._steam_id
             self._snapshot_loaded_source_key = self._pending_load_source_key
             self._snapshot_loaded_signature = self._pending_load_signature
+            self._snapshot_loaded_open = self._pending_load_open
+            self._snapshot_columns_pending = bool(entries)
             self._invalidate_bl_preview_link_indices()
         self._sync_active_table_state()
         # スコアキャッシュの読み直しを待っている間に Load を押されると、読み込み完了の処理が入れ子で動き、
@@ -8004,7 +9099,7 @@ class PlaylistWindow(QMainWindow):
         if self._rb_open.isChecked():
             self._table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
             self._set_current_tab_sort_mode(self._current_sort_mode())
-        elif self._rb_bs.isChecked():
+        elif self._rb_bs.isChecked() and not self._current_sort_mode().startswith("reweight_"):
             self._table.horizontalHeader().setSortIndicator(_COL_SOURCE_DATE, Qt.SortOrder.DescendingOrder)
             self._set_current_tab_sort_mode("date_desc")
             self._update_sort_label()
@@ -8015,7 +9110,11 @@ class PlaylistWindow(QMainWindow):
         if not self._rb_bs.isChecked():
             self._queue_beatsaver_cache_for_current_entries()
         self._update_load_progress_dialog(3, 3, ui_text("Finalizing view...", "表示を仕上げ中..."))
-        self._save_window_state()
+        if self._pending_load_maps_tab:
+            self._save_window_state()
+        else:
+            self._save_state_after_fill = True
+            self._start_snapshot_service_refresh(loaded=True)
         self._close_load_progress_dialog()
         if should_auto_mapper_load_new and self._btn_mapper_top.isEnabled():
             self._start_bl_mapper_stats_task("since", silent=True)
@@ -8057,7 +9156,8 @@ class PlaylistWindow(QMainWindow):
         self._preview_image.setPixmap(QPixmap())
         set_text(self._preview_image, "(no cover)", "（カバーなし）")
         self._preview_description_text = ""
-        self._preview_reweights.set_events({})
+        self._preview_entry = None
+        self._preview_reweights.set_history({})
         self._preview_title_full_text = ui_text("No map selected", "マップが選択されていません")
         self._preview_title_is_placeholder = True
         self._preview_translate_button.setEnabled(False)
@@ -8102,34 +9202,27 @@ class PlaylistWindow(QMainWindow):
             replay_index: Dict[Tuple[str, str, str], str] = {}
             leaderboard_index: Dict[Tuple[str, str, str], str] = {}
             # Build leaderboard index from ranked maps cache (covers unplayed songs too)
-            ranked_path = _CACHE_DIR / "beatleader_ranked_maps.json"
-            if ranked_path.exists():
-                try:
-                    raw = json.loads(ranked_path.read_text(encoding="utf-8"))
-                    for page in raw.get("pages", []):
-                        for m in (page.get("data", {}) or {}).get("data", []):
-                            diff = m.get("difficulty", {})
-                            song = m.get("song", {})
-                            map_id = str(m.get("id") or "")
-                            song_hash = (song.get("hash") or "").upper()
-                            if song_hash and map_id:
-                                diff_name = diff.get("difficultyName") or "ExpertPlus"
-                                mode_name = diff.get("modeName") or "Standard"
-                                leaderboard_index[(song_hash, mode_name, diff_name)] = map_id
-                except Exception:
-                    pass
+            try:
+                for m in score_files.load(_CACHE_DIR / "beatleader_ranked_maps.json", "bl_ranked"):
+                    diff = m["difficulty"]
+                    map_id = str(m.get("id") or "")
+                    song_hash = (m["song"].get("hash") or "").upper()
+                    if song_hash and map_id:
+                        diff_name = diff.get("difficultyName") or "ExpertPlus"
+                        mode_name = diff.get("modeName") or "Standard"
+                        leaderboard_index[(song_hash, mode_name, diff_name)] = map_id
+            except Exception:
+                pass
             steam_id = self._steam_id
             if steam_id:
-                bp = _CACHE_DIR / f"beatleader_player_scores_{steam_id}.json"
-                if bp.exists():
-                    try:
-                        bd = json.loads(bp.read_text(encoding="utf-8"))
-                        bl_scores = bd.get("scores", {})
-                        replay_index = _build_bl_replay_hash_index(bl_scores)
-                        # Player scores override ranked maps (more accurate leaderboard IDs)
-                        leaderboard_index.update(_build_bl_leaderboard_hash_index(bl_scores))
-                    except Exception:
-                        replay_index = {}
+                try:
+                    bl_scores = score_files.load_scores(
+                        _CACHE_DIR / f"beatleader_player_scores_{steam_id}.json", "bl_scores")
+                    replay_index = score_files.score_index(bl_scores, _build_bl_replay_hash_index)
+                    # Player scores override ranked maps (more accurate leaderboard IDs)
+                    leaderboard_index.update(score_files.score_index(bl_scores, _build_bl_leaderboard_hash_index))
+                except Exception:
+                    replay_index = {}
             self._bl_preview_replay_index = replay_index
             self._bl_preview_leaderboard_index = leaderboard_index
         return self._bl_preview_replay_index, self._bl_preview_leaderboard_index
@@ -8145,26 +9238,24 @@ class PlaylistWindow(QMainWindow):
             index: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
             steam_id = self._steam_id
             if steam_id:
-                sp = _CACHE_DIR / f"scoresaber_player_scores_{steam_id}.json"
-                if sp.exists():
-                    try:
-                        sd = json.loads(sp.read_text(encoding="utf-8"))
-                        for lb_id_str, item in (sd.get("scores", {}) or {}).items():
-                            lb = item.get("leaderboard", {}) or {}
-                            song_hash = (lb.get("songHash") or "").upper()
-                            if not song_hash:
-                                continue
-                            diff_info = lb.get("difficulty", {}) or {}
-                            diff_name = _diff_from_raw(
-                                diff_info.get("difficultyRaw") or "",
-                                int(diff_info.get("difficulty") or 0),
-                            )
-                            mode = _mode_from_gamemode(diff_info.get("gameMode") or "SoloStandard")
-                            score = item.get("score", {}) or {}
-                            score_id = str(score.get("id") or "") if score.get("hasReplay") else ""
-                            index[(song_hash, mode, diff_name)] = (str(lb_id_str), score_id)
-                    except Exception:
-                        index = {}
+                ss_scores = score_files.load_scores(_CACHE_DIR / f"scoresaber_player_scores_{steam_id}.json", "ss_scores")
+                try:
+                    for lb_id_str, item in ss_scores.items():
+                        lb = item.get("leaderboard", {}) or {}
+                        song_hash = (lb.get("songHash") or "").upper()
+                        if not song_hash:
+                            continue
+                        diff_info = lb.get("difficulty", {}) or {}
+                        diff_name = _diff_from_raw(
+                            diff_info.get("difficultyRaw") or "",
+                            int(diff_info.get("difficulty") or 0),
+                        )
+                        mode = _mode_from_gamemode(diff_info.get("gameMode") or "SoloStandard")
+                        score = item.get("score", {}) or {}
+                        score_id = str(score.get("id") or "") if score.get("hasReplay") else ""
+                        index[(song_hash, mode, diff_name)] = (str(lb_id_str), score_id)
+                except Exception:
+                    index = {}
             self._ss_preview_score_index = index
         return self._ss_preview_score_index
 
@@ -8230,12 +9321,13 @@ class PlaylistWindow(QMainWindow):
             if replay_url and not entry.beatleader_replay_url:
                 entry.beatleader_replay_url = replay_url
 
-        self._preview_reweights.set_events(chart_history(_CACHE_DIR, entry.song_hash, entry.mode))
+        self._preview_entry = entry
+        self._update_preview_reweights()
         self._preview_title_full_text = entry.song_name or "(untitled)"
         self._preview_title_is_placeholder = False
         has_bl_stats_source = bool(entry.leaderboard_id and entry.source in ("beatleader", "beatsaver"))
         if entry.beatsaver_key:
-            bsr_text = f"BSR: {entry.beatsaver_key or '-'}"
+            bsr_text = f"BSR: {or_missing(entry.beatsaver_key)}"
             self._preview_bsr_button.setText(bsr_text)
             self._preview_bsr_button.setProperty("copy_text", entry.beatsaver_key or "")
             self._preview_bsr_button.setVisible(True)
@@ -8520,10 +9612,14 @@ class PlaylistWindow(QMainWindow):
             self._thumbnail_active_url = ""
         self._pump_thumbnail_queue()
 
-    def _on_replay_viewer_changed(self, _checked: bool = False) -> None:
-        """リプレイビューアの選択（BeatLeader / ArcViewer）を保存する。"""
-        self._replay_viewer_mode = "arc" if self._rb_replay_arc.isChecked() else "bl"
-        self._save_window_state()
+    def _on_replay_viewer_changed(self, button, checked: bool) -> None:
+        if not checked:
+            return
+        for mode, radio in self._replay_buttons.items():
+            if radio is button and mode != self._replay_viewer_mode:
+                self._replay_viewer_mode = mode
+                self._save_window_state()
+                break
 
     def _run_blocking_io(self, fn):
         """通信などの時間のかかる処理を別スレッドで動かし、終わるまで画面を動かしながら待つ。
@@ -8540,6 +9636,7 @@ class PlaylistWindow(QMainWindow):
                 result["exc"] = exc
 
         worker = threading.Thread(target=_run, daemon=True)
+        gc_pause.pause_while(worker.is_alive)
         worker.start()
         # 待ちの深さ。待っている間に別の待ちが入れ子で始まっても、外側が終わるまで「処理中」のままにする
         self._io_depth = getattr(self, "_io_depth", 0) + 1
@@ -8562,7 +9659,8 @@ class PlaylistWindow(QMainWindow):
     def _transform_replay_url_for_viewer(self, url: str) -> str:
         """選択中のビューアに合わせて BeatLeader リプレイ URL を変換する。
 
-        BeatLeader: https://replay.beatleader.com/?scoreId=<id>
+        BeatLeader: https://replayer.beatleader.com/?scoreId=<id>
+        BeatLeader (旧): https://replay.beatleader.com/?scoreId=<id>
         ArcViewer:  https://allpoland.github.io/ArcViewer/?scoreID=<id>
         （scoreId は同一。ArcViewer 側はクエリキーが scoreID）
         """
@@ -8574,7 +9672,9 @@ class PlaylistWindow(QMainWindow):
         score_id = match.group(1)
         if self._replay_viewer_mode == "arc":
             return f"https://allpoland.github.io/ArcViewer/?scoreID={score_id}"
-        return f"https://replay.beatleader.com/?scoreId={score_id}"
+        if self._replay_viewer_mode == "bl_legacy":
+            return f"https://replay.beatleader.com/?scoreId={score_id}"
+        return f"https://replayer.beatleader.com/?scoreId={score_id}"
 
     def _open_selected_preview_url(self) -> None:
         if self._io_busy():
@@ -9018,7 +10118,9 @@ class PlaylistWindow(QMainWindow):
             QMessageBox.information(self, _DELETE_MAP_TITLE(), ui_text(f"{deleted} maps deleted.", f"{deleted} 件のマップを削除しました。"))
 
     def _setWindowTitle_source(self, src: str) -> None:
-        set_window_title(self, f"{PLAYLIST_WINDOW_TITLE[0]} - {src}", f"{PLAYLIST_WINDOW_TITLE[1]} - {src}")
+        title = f"{PLAYLIST_WINDOW_TITLE[0]} - {src}", f"{PLAYLIST_WINDOW_TITLE[1]} - {src}"
+        if self.windowTitle() != ui_text(*title):
+            set_window_title(self, *title)
 
     def _open_batch_export(self) -> None:
         pass  # 互換性のため残す（右パネルは常時表示）
@@ -9092,8 +10194,19 @@ class PlaylistWindow(QMainWindow):
             QMessageBox.information(self, ui_text("Batch Load", "Batch の読み込み"), ui_text("Unsupported source: ", "対応していない読み込み元: ") + str(cfg.source))
             return
 
+        period = cfg.reweight_period if cfg.sorts_by_reweight else ""
+        if cfg.sorts_by_reweight:
+            self._reload_reweights()
+            if not period or self._reweight_combo.findData(period) < 0:
+                QMessageBox.warning(self, ui_text("Batch Load", "Batch の読み込み"),
+                                    ui_text("Reweight data unavailable: ", "リウェイトの記録がありません: ") + period)
+                return
+        self.select_source_tab("maps" if cfg.source == "bs" else "snapshot")
         self._reset_filters()
         source_button.setChecked(True)
+        self._set_highest_diff_only_for_tab(cfg.highest_diff_only)
+        self._apply_highest_diff_only_for_current_tab()
+        self._reweight_combo.setCurrentIndex(self._reweight_combo.findData(period))
 
         widgets = [
             self._search_edit,
@@ -9158,7 +10271,8 @@ class PlaylistWindow(QMainWindow):
             self._rb_exp_single.setChecked(cfg.split_mode == "single")
             self._rb_exp_split.setChecked(cfg.split_mode in ("star", "category", "week"))
             self._rb_exp_split_alt.setChecked(cfg.split_mode == "month")
-            sort_col, sort_order = _sort_indicator_from_mode(cfg.sort_mode)
+            sort_col, sort_order = _sort_indicator_from_mode(cfg.sort_mode, _SOURCE_SCORE_SERVICES.get(cfg.source, ""))
+            self._set_current_tab_sort_mode(cfg.sort_mode)
             self._table.horizontalHeader().setSortIndicator(sort_col, sort_order)
         finally:
             for widget in widgets:
@@ -9245,14 +10359,15 @@ class PlaylistWindow(QMainWindow):
         filename_base = ""
         name = "_".join(p for p in [src_label, display_style] if p)
         sort_mode = self._current_sort_mode()
-        memo_sorted = sort_mode.startswith("memo_")
-        if memo_sorted or self._memo_search_edit.text().strip():
+        # メモ・DL・Del の並びは Batch に保存できない
+        screen_only_sort = sort_mode.startswith(("memo_", "dl_", "del_"))
+        if screen_only_sort or self._memo_search_edit.text().strip():
             ans = QMessageBox.question(
                 self, _ADD_TO_BATCH_TITLE(),
                 ui_text(
-                    "The memo filter and memo sort order are not included in Batch.\n"
+                    "The memo filter and the Memo, DL and Del sort orders are not included in Batch.\n"
                     "Add the other conditions without them?",
-                    "メモの絞り込みとメモの並び順は Batch に含まれません。\n"
+                    "メモの絞り込みと、Memo・DL・Del の並び順は Batch に含まれません。\n"
                     "それ以外の条件だけで追加しますか？",
                 ),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -9260,7 +10375,7 @@ class PlaylistWindow(QMainWindow):
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
-        if memo_sorted:
+        if screen_only_sort:
             sort_mode = "date_desc" if self._is_maps_tab() else "status_desc"
 
         cfg = _BatchConfig(
@@ -9279,6 +10394,7 @@ class PlaylistWindow(QMainWindow):
             highest_diff_only=self._cb_top_diff_only.isChecked(),
             split_mode=split_mode,
             sort_mode=sort_mode,
+            reweight_period=self._reweight_period() if sort_mode.startswith("reweight_") else "",
             song_filter=search_text,
             bs_query=self._bs_query_edit.text().strip() if src_tag == "bs" else "",
             bs_date_mode=self._current_bs_date_mode() if src_tag == "bs" else "days",
@@ -9706,9 +10822,10 @@ class PlaylistWindow(QMainWindow):
         table = self._table
         table.clearSelection()
         table.selectRow(target)
-        table.setCurrentCell(target, 0)
+        first = next((c for c in range(table.columnCount()) if not table.isColumnHidden(c)), 0)
+        table.setCurrentCell(target, first)
         table.scrollTo(
-            table.model().index(target, _COL_SONG),
+            table.model().index(target, first if table.isColumnHidden(_COL_SONG) else _COL_SONG),
             QAbstractItemView.ScrollHint.EnsureVisible,
         )
 
@@ -9721,6 +10838,8 @@ class PlaylistWindow(QMainWindow):
 
     def _refresh_installed_levels_cache(self, force: bool = False) -> None:
         """CustomLevels 一覧を走査してインストール済み譜面キャッシュを更新する。"""
+        if self._install_check_fixed and not force:
+            return
         custom_levels_dir = self._custom_levels_dir()
         cache_key = str(custom_levels_dir)
         if not force and cache_key == self._installed_beatsaber_dir:
@@ -9751,6 +10870,20 @@ class PlaylistWindow(QMainWindow):
         self._installed_level_keys = installed_keys
         self._installed_level_dirs = installed_dirs
         self._installed_level_all_dirs = all_dirs
+
+    @contextmanager
+    def _fixed_install_state(self, check: bool = True):
+        """多くの行を続けて処理する間、CustomLevels の設定を最初の 1 回だけ調べる（1 行ごとに設定ファイルを開かない）。
+
+        check=False は、続きを処理するときに使う（調べ直さない）。
+        """
+        if check:
+            self._refresh_installed_levels_cache()
+        before, self._install_check_fixed = self._install_check_fixed, True
+        try:
+            yield
+        finally:
+            self._install_check_fixed = before
 
     def _is_beatsaver_entry_installed(self, entry: MapEntry) -> bool:
         """BeatSaver entry がローカル Beat Saber に導入済みか判定する。"""
@@ -9959,7 +11092,7 @@ class PlaylistWindow(QMainWindow):
                 error = str(exc)
         self._memo_dir = memo_dir
         self._memo_index = index
-        self._reweight_charts = load_charts(_CACHE_DIR)
+        self._reload_reweights()
         self._memo_index_error = error
         # 変わっていない曲の本文だけ、読んだものを使い回す
         self._memo_states = {
@@ -10040,6 +11173,111 @@ class PlaylistWindow(QMainWindow):
             set_tooltip(self._memo_search_warning, "", "")
             set_tooltip(self._memo_search_edit, *_MEMO_SEARCH_TOOLTIP)
 
+    # ── ★の増減 ──
+
+    def _reload_reweights(self) -> None:
+        """リウェイトの記録と★を読み直す（変わっていないファイルは読まない）。変わったら★の増減の列も入れ直す。"""
+        charts, stars = load_charts(_CACHE_DIR), load_stars(_CACHE_DIR)
+        changed = charts != self._reweight_charts or stars != self._reweight_stars
+        self._reweight_charts, self._reweight_stars = charts, stars
+        self._update_reweight_periods()
+        if changed and self._reweight_period():
+            # 並べ替えの途中で呼ばれることがあるため、後で入れ直す
+            QTimer.singleShot(0, self, self._apply_star_delta_period)
+
+    def _update_reweight_periods(self) -> None:
+        """時期の選択肢を保存済みの記録に合わせる。選択中の時期は保つ。"""
+        combo = self._reweight_combo
+        current = combo.currentData() or ""
+        items = [(ui_text("None", "指定なし"), "")]
+        for period, is_global in load_periods(_CACHE_DIR):
+            if period == PPV3_PERIOD:
+                items.append(("v3", period))
+                continue
+            year, month = period.split("-")
+            label = ui_text(period, f"{year}年{int(month)}月")
+            if is_global:
+                label += ui_text(" (global)", "（全体）")
+            items.append((label, period))
+        if items == [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        for label, period in items:
+            combo.addItem(label, period)
+        index = combo.findData(current)
+        combo.setCurrentIndex(max(0, index))
+        combo.blockSignals(False)
+        if current and index < 0:
+            self._apply_star_delta_period()
+
+    def _reweight_period(self) -> str:
+        return self._reweight_combo.currentData() or ""
+
+    def _entry_star_delta(self, entry: MapEntry) -> Optional[float]:
+        period = self._reweight_period()
+        if not period:
+            return None
+        return star_delta(self._reweight_charts, self._reweight_stars, period,
+                          entry.song_hash, entry.mode, entry.difficulty)
+
+    def _update_star_delta_header(self, table: QTableWidget) -> None:
+        item = table.horizontalHeaderItem(_STAR_DELTA_COL)
+        label = self._reweight_combo.currentText()
+        set_tooltip(item, f"ScoreSaber ★ change: {label}", f"ScoreSaber の★の増減: {label}")
+        if item.icon().isNull():
+            item.setIcon(QIcon(str(RESOURCES_DIR / "scoresaber_logo.svg")))
+
+    def _update_star_delta_column(self, table: QTableWidget) -> None:
+        shown = bool(self._reweight_period())
+        if shown == table.isColumnHidden(_STAR_DELTA_COL):
+            # 右端の列は伸縮の対象で、列を足し引きすると Qt が以前の幅に戻すため、ほかの列の幅を保つ
+            widths = self._column_widths(table)
+            table.setColumnHidden(_STAR_DELTA_COL, not shown)
+            self._place_star_delta_column(table, shown)
+            for col, width in enumerate(widths):
+                if width and table.columnWidth(col) != width:
+                    table.setColumnWidth(col, width)
+        if shown:
+            self._update_star_delta_header(table)
+
+    def _apply_star_delta_period(self) -> None:
+        """選んだ時期を両方の一覧に反映する。行は作り直さず、★の増減の列だけを入れ替える。"""
+        if not hasattr(self, "_maps_table"):
+            return
+        period = self._reweight_period()
+        if not period:
+            self._star_delta_sorts.clear()
+        for table, screen in ((self._snapshot_table, "snapshot"), (self._maps_table, "maps")):
+            self._update_star_delta_column(table)
+            header = table.horizontalHeader()
+            if not period:
+                if header.sortIndicatorSection() == _STAR_DELTA_COL:
+                    mode = self._maps_sort_mode if screen == "maps" else self._snapshot_sort_mode
+                    column, order = _sort_indicator_from_mode(mode, self._column_service(screen))
+                    header.setSortIndicator(column, order)
+                    if column < 0:  # プレイリストの曲順に戻す
+                        if table is self._table:
+                            self._refresh_table(self._filtered)
+                        else:
+                            # 裏の表は、タブを切り替えたときに描き直す
+                            self._snapshot_refilter_needed = True
+                continue
+            rendering = table in self._render_jobs
+            if not rendering:
+                table.setSortingEnabled(False)  # 値を入れる間に行が移動しないようにする
+            for row in range(table.rowCount()):
+                song_item = table.item(row, _COL_SONG)
+                if song_item is not None:
+                    self._set_star_delta_item(table, row, song_item.data(Qt.ItemDataRole.UserRole))
+            if not rendering:
+                table.setSortingEnabled(True)
+                self._schedule_hydrate(table)
+        self._update_sort_label()
+
+    def _set_star_delta_item(self, table: QTableWidget, row: int, entry: MapEntry) -> None:
+        table.setItem(row, _STAR_DELTA_COL, _StarDeltaItem(self._entry_star_delta(entry), entry.song_name))
+
     def _capture_memo_sort_keys(self, table: QTableWidget) -> None:
         """表の全行について、今の索引での Memo 列の並べ替えの値を控える。"""
         keys: Dict[str, Tuple[int, int]] = {}
@@ -10050,8 +11288,25 @@ class PlaylistWindow(QMainWindow):
                 keys[song_hash] = map_memo.sort_key(files, self._memo_state_for(song_hash))
         self._memo_sort_keys[table] = keys
 
+    def _update_preview_reweights(self) -> None:
+        """譜面詳細のリウェイト履歴を、選択中の譜面と表示の設定に合わせる。"""
+        entry = getattr(self, "_preview_entry", None)
+        if entry is None or not self._show_reweights:
+            self._preview_reweights.set_history({})
+            return
+        self._preview_reweights.set_history(
+            reweight_history(_CACHE_DIR, entry.song_hash, entry.mode),
+            chart_history(_CACHE_DIR, entry.song_hash, entry.mode))
+
+    def _apply_reweight_setting(self) -> None:
+        """設定の ON/OFF を、開いている画面の詳細欄と鉛筆ボタンに反映する。"""
+        self._show_reweights = ss_reweight_history.load_show()
+        self._update_preview_reweights()
+        for button in self.findChildren(_MemoButton):
+            self._update_memo_button(button)
+
     def _set_memo_sort_values(self, table: QTableWidget, order: Qt.SortOrder) -> None:
-        """Memo 列の各セルへ、_sort_entries での順位を並べ替えの値として入れる（Export と同じ並びになる）。"""
+        """Memo 列の各セルへ、_sort_entries での順位を並べ替えの値として入れる。"""
         is_desc = order == Qt.SortOrder.DescendingOrder
         ordered = _sort_entries(
             self._memo_sort_entries.get(table, []),
@@ -10068,11 +11323,18 @@ class PlaylistWindow(QMainWindow):
                 continue  # 分割描画の途中でまだ無い行は、描画の最後に入れる
             memo_item._v = sign * ranks.get(id(song_item.data(Qt.ItemDataRole.UserRole)), float(len(ranks)))
 
-    def _sort_for_export(self, entries: List[MapEntry]) -> List[MapEntry]:
-        """画面の並び順で Export する曲順にする。"""
-        return _sort_entries(
-            entries, self._current_sort_mode(), memo_keys=self._memo_sort_keys.get(self._table)
-        )
+    def _displayed_entries(self) -> List[MapEntry]:
+        """表示中の表の行を、上から順に返す。Export はこの順のまま出す。"""
+        table = self._table
+        while table in self._render_jobs:  # 描いている途中なら、描き終えて並べ替えた後の行を使う
+            self._run_render_job(table, self._render_jobs[table])
+        entries: List[MapEntry] = []
+        for row in range(table.rowCount()):
+            item = table.item(row, _COL_SONG)
+            entry = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+            if isinstance(entry, MapEntry):
+                entries.append(entry)
+        return entries
 
     def _memo_button_at(self, table: QTableWidget, row: int) -> Optional[_MemoButton]:
         container = table.cellWidget(row, _COL_MEMO)
@@ -10128,17 +11390,28 @@ class PlaylistWindow(QMainWindow):
             else:
                 has_memo = memo_body = True
                 tooltip = (state.text, state.text)
-        events = lookup_chart(self._reweight_charts, song_hash, button.entry.mode) if song_hash else {}
+        # ★と矢印は「リウェイト履歴の表示」が OFF でも付ける（履歴の文面だけを隠す）
+        marks = (lookup_history(self._reweight_charts, self._reweight_stars, song_hash, button.entry.mode)
+                 if song_hash else {})
+        rows = marks if self._show_reweights else {}
         # 挿入済みの行は本文に表示される。新たな変更があれば最新の推移を表示する。
-        history = "\n".join(f"{name} ★{' → ★'.join(star_chain(changes))}"
-                            for name, changes in events.items()
-                            if not memo_body or reweight_lines({name: changes}) not in tooltip[0])
-        view = (has_memo, enabled, tooltip, memo_body, is_dark(), bool(events), history)
+        # この行の譜面の難易度の行だけを太字にする
+        selected = button.entry.difficulty.replace("Plus", "+")
+        lines = []
+        for name, parts in rows.items():
+            if memo_body and in_memo(tooltip[0], name, parts):
+                continue
+            line = html.escape(SHORT_NAMES[name] + "→".join(parts))
+            lines.append(f"<b>{line}</b>" if name == selected else line)
+        history = "\n".join(lines)
+        trend = (star_trend(marks[selected], lookup_chart(self._reweight_charts, song_hash, button.entry.mode)
+                            .get(selected)) if selected in marks else 0)
+        view = (has_memo, enabled, tooltip, memo_body, is_dark(), bool(marks), history, trend)
         if button.view == view:
             return
         button.view = view
         button.setEnabled(enabled)
-        button.setIcon(_memo_icon(has_memo, is_dark(), bool(events)))
+        button.setIcon(_memo_icon(has_memo, is_dark(), bool(marks), trend))
         english, japanese = tooltip
         # 見出しと状態メッセージはプレーン、メモ本文だけ MapMemo の装飾を解釈する
         if memo_body:
@@ -10146,12 +11419,13 @@ class PlaylistWindow(QMainWindow):
             body = lambda text: display_html(text, base if base > 0 else 9.0)
         else:
             body = _plain_tooltip
+        # history は太字のタグを含むエスケープ済みの HTML
+        history_block = lambda heading: (
+            f'<div style="white-space: pre-wrap;">{heading}\n{history}</div>' if history else "")
         set_tooltip(
             button,
-            _plain_tooltip("Memo(m)") + body(english)
-            + (_plain_tooltip("PPv2.9 reweights\n" + history) if history else ""),
-            _plain_tooltip("メモ(m)") + body(japanese)
-            + (_plain_tooltip("PPv2.9 のリウェイト\n" + history) if history else ""),
+            _plain_tooltip("Memo(m)") + body(english) + history_block("[Reweight history]"),
+            _plain_tooltip("メモ(m)") + body(japanese) + history_block("【リウェイト履歴】"),
         )
 
     def _edit_memo(self, entry: MapEntry, *, show_unavailable: bool = True) -> bool:
@@ -10176,7 +11450,7 @@ class PlaylistWindow(QMainWindow):
 
         if entry.memo_chart_known and entry.mode:
             dialog._memo.ratings = lambda pp_mode: ranked_lines(_CACHE_DIR, song_hash, entry.mode, pp_mode)
-        dialog._memo.reweights = lambda: reweight_lines(chart_history(_CACHE_DIR, entry.song_hash, entry.mode))
+        dialog._memo.reweights = lambda: reweight_lines(reweight_history(_CACHE_DIR, entry.song_hash, entry.mode))
         if not dialog.can_edit_safely():
             dialog.deleteLater()
             if show_unavailable:
@@ -10265,6 +11539,7 @@ class PlaylistWindow(QMainWindow):
         mapper_counts = _load_bl_mapper_played_counts_from_cache(self._steam_id)
         if not mapper_counts:
             mapper_counts = _build_bl_mapper_played_counts(self._maps_all_entries)
+        self._maps_table._mapper_counts = mapper_counts
         changed_mappers = {
             str(entry.mapper or "").strip()
             for entry in self._maps_all_entries
@@ -10276,7 +11551,7 @@ class PlaylistWindow(QMainWindow):
             sorting = table.isSortingEnabled()
             table.setSortingEnabled(False)
             try:
-                self._refresh_rows_in_table(table, song_hashes, changed_mappers, mapper_counts)
+                self._refresh_rows_in_table(table, song_hashes, changed_mappers, table._mapper_counts)
             finally:
                 table.setSortingEnabled(sorting)
 
@@ -10314,23 +11589,29 @@ class PlaylistWindow(QMainWindow):
                     set_tooltip(delete_item, "Not installed", "未インストール")
                 table.setItem(row, _COL_DELETE, delete_item)
                 table.setCellWidget(row, _COL_DELETE, self._make_delete_button(entry))
+            self._populate_beatsaver_cells(table, row, entry)
+            table.setItem(row, _COL_DURATION, _duration_item(entry.duration_seconds))
+            if table is self._maps_table:
+                self._populate_service_cells(table, row, entry, mapper_counts)
+                continue
+            self._populate_metrics(table, row, entry)
             table.setItem(row, _COL_SS_PLAYED, _played_at_item(entry.ss_played_at_ts))
             table.setItem(row, _COL_BL_PLAYED, _played_at_item(entry.bl_played_at_ts))
             table.setItem(row, _COL_ACC_PLAYED, _played_at_item(entry.acc_played_at_ts))
             table.setItem(row, _COL_RL_PLAYED, _played_at_item(entry.rl_played_at_ts))
             has_bl_stats_source = bool(entry.bl_leaderboard_id or entry.beatleader_page_url)
             bl_plays_item = _NumItem(
-                str(entry.beatleader_replays_watched) if has_bl_stats_source else "-",
+                str(entry.beatleader_replays_watched) if has_bl_stats_source else MISSING,
                 float(entry.beatleader_replays_watched if has_bl_stats_source else -1.0),
             )
-            bl_plays_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            bl_plays_item.setTextAlignment(_ALIGN_RIGHT)
             table.setItem(row, _COL_BL_WATCHED, bl_plays_item)
             mapper_played_value = _bl_mapper_played_count_value(entry, mapper_counts)
             mapper_played_item = _NumItem(
-                str(mapper_played_value) if mapper_played_value >= 0 else "-",
+                str(mapper_played_value) if mapper_played_value >= 0 else MISSING,
                 float(mapper_played_value),
             )
-            mapper_played_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            mapper_played_item.setTextAlignment(_ALIGN_RIGHT)
             table.setItem(row, _COL_BL_MAPPER_PLAYED, mapper_played_item)
             table.setItem(row, _COL_BL_MAPS_PLAYED, _played_status_item(_bl_effective_played_at_ts(entry), _bl_has_played_score(entry)))
 
@@ -10386,8 +11667,12 @@ class PlaylistWindow(QMainWindow):
     # フィルタ
     # ──────────────────────────────────────────────────────────────────────────
 
-    def _apply_filter(self) -> None:
-        """フィルタ条件に従ってテーブルを更新する。"""
+    def _filter_entries(self) -> Tuple[List[MapEntry], bool]:
+        """フィルタ条件に合う行と、メモの本文で絞り込んだか（メモの索引を読み直したか）を返す。"""
+        with self._fixed_install_state():
+            return self._filter_entries_impl()
+
+    def _filter_entries_impl(self) -> Tuple[List[MapEntry], bool]:
         text = self._search_edit.text().strip().lower()
         keywords = text.split() if text else []
         memo_keywords = map_memo.search_keywords(self._memo_search_edit.text())
@@ -10400,6 +11685,7 @@ class PlaylistWindow(QMainWindow):
         show_cleared = self._cb_sts_cleared.isChecked()
         show_nf = self._cb_sts_nf.isChecked()
         show_unplayed = self._cb_sts_unplayed.isChecked()
+        score_service = self._column_service("maps" if self._is_maps_tab() else "snapshot")
         show_bs_not_downloaded = self._cb_bs_not_downloaded.isChecked()
         show_bs_downloaded = self._cb_bs_downloaded.isChecked()
         min_bs_rating = self._bs_filter_min_rating.value()
@@ -10459,12 +11745,9 @@ class PlaylistWindow(QMainWindow):
             if e.pending:
                 if not show_queued:
                     continue
-            else:
-                if e.cleared and not show_cleared:
-                    continue
-                if e.nf_clear and not show_nf:
-                    continue
-                if not e.played and not show_unplayed:
+            elif not (show_cleared and show_nf and show_unplayed):
+                cleared, nf, _ = _score_status(e, score_service)
+                if not (show_cleared if cleared else show_nf if nf else show_unplayed):
                     continue
             # カテゴリフィルタ (AccSaber RL)
             if cat_filter is not None and e.acc_category not in cat_filter:
@@ -10484,11 +11767,17 @@ class PlaylistWindow(QMainWindow):
 
         if highest_diff_only:
             result = _filter_highest_difficulty_only(result)
+        return result, bool(memo_keywords)
 
+    def _apply_filter(self) -> None:
+        """フィルタ条件に従ってテーブルを更新する。"""
+        result, memo_searched = self._filter_entries()
+        if not self._is_maps_tab():
+            self._snapshot_refilter_needed = False
         self._filtered = result
         self._sync_active_table_state()
         self._update_count_label()
-        self._refresh_table(result, refresh_memo_index=not memo_keywords)
+        self._refresh_table(result, refresh_memo_index=not memo_searched)
 
     # ──────────────────────────────────────────────────────────────────────────
     # テーブル更新
@@ -10499,6 +11788,13 @@ class PlaylistWindow(QMainWindow):
         self._bs_days.setSuffix(ui_text(" days", " 日"))
         self._source_tabs.setTabText(self._source_tab_snapshot_idx, ui_text(*term("snapshot")))
         self._source_tabs.setTabText(self._source_tab_maps_idx, ui_text(*term("maps")))
+        for table in (self._snapshot_table, self._maps_table):
+            for col, (_, _, label, ja) in enumerate(_STATS_COLUMNS, _STATS_START):
+                set_tooltip(table.horizontalHeaderItem(col), label, ja)
+        self._update_reweight_periods()
+        if self._reweight_period():
+            for table in (self._snapshot_table, self._maps_table):
+                self._update_star_delta_header(table)
         if getattr(self, "_preview_title_is_placeholder", False):
             self._preview_title_full_text = ui_text("No map selected", "マップが選択されていません")
             self._update_preview_title_label()
@@ -10529,23 +11825,11 @@ class PlaylistWindow(QMainWindow):
         row: int,
         e: MapEntry,
         bl_mapper_played_counts: Dict[str, int],
-        cleared_bg: QColor,
-        nf_bg: QColor,
-        unplayed_bg: QColor,
-        is_acc_mode: bool,
         is_bs_mode: bool,
     ) -> None:
         """1 行分の MapEntry を各列アイテムへ展開してテーブルへ配置する。"""
-        status_val = 30 if e.cleared else 20 if e.nf_clear else 10
-        status_item = _NumItem(e.status_str, float(status_val))
-        status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        if e.cleared:
-            status_item.setBackground(cleared_bg)
-        elif e.nf_clear:
-            status_item.setBackground(nf_bg)
-        else:
-            status_item.setBackground(unplayed_bg)
-        table.setItem(row, _COL_STATUS, status_item)
+        if table is self._snapshot_table and self._snapshot_columns_pending:
+            self._populate_status(table, row, e, self._column_service("snapshot"))
 
         song_item = QTableWidgetItem(e.song_name)
         marker_color = _beatsaver_song_marker_color(e)
@@ -10553,6 +11837,8 @@ class PlaylistWindow(QMainWindow):
             song_item.setData(Qt.ItemDataRole.UserRole + 101, marker_color)
         song_item.setData(Qt.ItemDataRole.UserRole, e)
         table.setItem(row, _COL_SONG, song_item)
+        if self._reweight_period():
+            self._set_star_delta_item(table, row, e)
         # 並べ替えの値は、Memo 列で並べるときに _set_memo_sort_values() が入れる
         table.setItem(row, _COL_MEMO, _NumItem(""))
 
@@ -10564,7 +11850,6 @@ class PlaylistWindow(QMainWindow):
         else:
             set_tooltip(delete_item, "Not installed", "未インストール")
         table.setItem(row, _COL_DELETE, delete_item)
-        has_bl_stats_source = bool(e.bl_leaderboard_id or e.beatleader_page_url)
         table.setItem(
             row,
             _COL_SOURCE_DATE,
@@ -10574,198 +11859,285 @@ class PlaylistWindow(QMainWindow):
         table.setItem(row, _COL_DIFF, _diff_item(e.difficulty))
         table.setItem(row, _COL_MODE, _mode_item(e.mode))
 
+        self._populate_beatsaver_cells(table, row, e)
+        table.setItem(row, _COL_AUTHOR, QTableWidgetItem(or_missing(e.song_author)))
+        table.setItem(row, _COL_MAPPER, QTableWidgetItem(or_missing(e.mapper)))
+
+        # 読み込んだ直後で値がまだ無い間は空欄にする（「-」にすると未プレイと区別できない）
+        if table is not self._snapshot_table or not self._snapshot_columns_pending:
+            self._populate_service_cells(table, row, e, bl_mapper_played_counts)
+
+    @staticmethod
+    def _populate_beatsaver_cells(table: QTableWidget, row: int, e: MapEntry) -> None:
+        """1 行のうち、BeatSaver の列を配置する。metadata が未取得の譜面は「-」にする。"""
+        rating = _beatsaver_rating_percent(e)
+        known = 0 < rating <= 100
+        rate_item = _NumItem(fmt(rating, 1) if known else MISSING, rating if known else -1.0)
+        if known:
+            rate_item.setData(Qt.ItemDataRole.UserRole, rating)
+        rate_item.setTextAlignment(_ALIGN_LEFT)
+        table.setItem(row, _COL_BS_RATE, rate_item)
+        for col, count in ((_COL_BS_UPVOTES, e.beatsaver_upvotes), (_COL_BS_DOWNVOTES, e.beatsaver_downvotes)):
+            value = _beatsaver_sort_value(e, count)
+            item = _NumItem(str(value) if value >= 0 else MISSING, float(value))
+            item.setTextAlignment(_ALIGN_RIGHT)
+            table.setItem(row, col, item)
+
+    @staticmethod
+    def _populate_status(table, row, e, service):
+        cleared, nf, mods = _score_status(e, service)
+        level = 2 if cleared else 1 if nf else 0
+        item = _NumItem(e.status_text(cleared, nf, mods), 10.0 * (level + 1))
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        item.setBackground(table._status_colors[level])
+        table.setItem(row, _COL_STATUS, item)
+
+    @staticmethod
+    def _populate_metrics(table, row, entry):
+        for field, col in _METRIC_COLUMNS.items():
+            value = _metric_value(entry, field)
+            text = f"{value:.1f}".removesuffix(".0") if value is not None else MISSING
+            item = _NumItem(text, value if value is not None else -1)
+            item.setTextAlignment(_ALIGN_RIGHT)
+            table.setItem(row, col, item)
+
+    def _populate_score_details(self, table, row, e):
+        screen = "maps" if table is self._maps_table else "snapshot"
+        service = self._column_service(screen)
+        self._populate_status(table, row, e, service)
+        for source, col in _FC_COLUMNS.items():
+            fc = _fc_text(e, source)
+            sort_val = int(bool(fc))
+            if not service and source == "scoresaber":
+                # サービス指定のない一覧では、SS の FC が同じ行の中を BL の FC の順にする。
+                sort_val = 2 * sort_val + bool(_fc_text(e, "beatleader"))
+            fc_item = _NumItem(fc, sort_val)
+            fc_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            table.setItem(row, col, fc_item)
+        mod_item = QTableWidgetItem(_mods_text(e, service))
+        mod_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        table.setItem(row, _COL_MOD, mod_item)
+        # 表示していないサービスの列で並べたままのこともあるため、ほかのサービス列と同じく全部に値を入れる
+        for col in range(_STATS_START, _STATS_END):
+            value = _stats_value(e, col)
+            item = _NumItem(f"{value:,}" if value is not None else MISSING, value if value is not None else -1)
+            item.setTextAlignment(_ALIGN_RIGHT)
+            table.setItem(row, col, item)
+
+    def _populate_service_cells(
+        self, table: QTableWidget, row: int, e: MapEntry, bl_mapper_played_counts: Dict[str, int],
+    ) -> None:
+        """1 行のうち、ScoreSaber / BeatLeader / AccSaber の列を配置する。"""
+        self._populate_metrics(table, row, e)
+        self._populate_score_details(table, row, e)
+        has_bl_stats_source = bool(e.bl_leaderboard_id or e.beatleader_page_url)
         table.setItem(row, _COL_SS_PLAYED, _played_at_item(e.ss_played_at_ts))
-        ss_rank_item = _NumItem(str(e.ss_player_rank) if e.ss_player_rank > 0 else "-", e.ss_player_rank if e.ss_player_rank > 0 else 999_999_999)
-        ss_rank_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ss_rank_item = _NumItem(str(e.ss_player_rank) if e.ss_player_rank > 0 else MISSING, e.ss_player_rank if e.ss_player_rank > 0 else 999_999_999)
+        ss_rank_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_SS_RANK, ss_rank_item)
-        ss_missing = "—" if self._snapshot_pp_mode == ss_realm.PPV3 else "-"
-        ss_star_item = _NumItem(f"{fmt(e.ss_stars, 2)}" if e.ss_stars > 0 else ss_missing, e.ss_stars)
-        ss_star_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ss_star_item = _NumItem(f"{fmt(e.ss_stars, 2)}" if e.ss_stars > 0 else MISSING, e.ss_stars)
+        ss_star_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_SS_STARS, ss_star_item)
-        ss_acc_item = _NumItem(f"{fmt(e.ss_player_acc, 2)}%" if e.ss_player_acc > 0 else "-", e.ss_player_acc)
-        ss_acc_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ss_acc_item = _NumItem(f"{fmt(e.ss_player_acc, 2)}%" if e.ss_player_acc > 0 else MISSING, e.ss_player_acc)
+        ss_acc_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_SS_ACC, ss_acc_item)
-        ss_pp_item = _NumItem(f"{fmt(e.ss_player_pp, 1)}" if e.ss_player_pp > 0 else ss_missing, e.ss_player_pp)
-        ss_pp_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ss_pp_item = _NumItem(f"{fmt(e.ss_player_pp, 1)}" if e.ss_player_pp > 0 or (e.ss_stats or {}).get("pp") == 0 else MISSING, e.ss_player_pp)
+        ss_pp_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_SS_PP, ss_pp_item)
 
         table.setItem(row, _COL_BL_PLAYED, _played_at_item(e.bl_played_at_ts))
-        bl_rank_item = _NumItem(str(e.bl_player_rank) if e.bl_player_rank > 0 else "-", e.bl_player_rank if e.bl_player_rank > 0 else 999_999_999)
-        bl_rank_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bl_rank_item = _NumItem(str(e.bl_player_rank) if e.bl_player_rank > 0 else MISSING, e.bl_player_rank if e.bl_player_rank > 0 else 999_999_999)
+        bl_rank_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_BL_RANK, bl_rank_item)
-        bl_star_item = _NumItem(f"{fmt(e.bl_stars, 2)}" if e.bl_stars > 0 else "-", e.bl_stars)
-        bl_star_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bl_star_item = _NumItem(f"{fmt(e.bl_stars, 2)}" if e.bl_stars > 0 else MISSING, e.bl_stars)
+        bl_star_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_BL_STARS, bl_star_item)
-        bl_acc_item = _NumItem(f"{fmt(e.bl_player_acc, 2)}%" if e.bl_player_acc > 0 else "-", e.bl_player_acc)
-        bl_acc_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bl_acc_item = _NumItem(f"{fmt(e.bl_player_acc, 2)}%" if e.bl_player_acc > 0 else MISSING, e.bl_player_acc)
+        bl_acc_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_BL_ACC, bl_acc_item)
-        bl_pp_item = _NumItem(f"{fmt(e.bl_player_pp, 1)}" if e.bl_player_pp > 0 else "-", e.bl_player_pp)
-        bl_pp_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bl_pp_item = _NumItem(f"{fmt(e.bl_player_pp, 1)}" if e.bl_player_pp > 0 or (e.bl_stats or {}).get("pp") == 0 else MISSING, e.bl_player_pp)
+        bl_pp_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_BL_PP, bl_pp_item)
 
         table.setItem(row, _COL_ACC_PLAYED, _played_at_item(e.acc_played_at_ts))
         table.setItem(row, _COL_ACC_CAT, QTableWidgetItem(self._format_acc_category_text(e.acc_category_value)))
-        acc_complexity_item = _NumItem(f"{fmt(e.acc_complexity_value, 1)}" if e.acc_complexity_value > 0 else "-", e.acc_complexity_value)
-        acc_complexity_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        acc_complexity_item = _NumItem(f"{fmt(e.acc_complexity_value, 1)}" if e.acc_complexity_value > 0 else MISSING, e.acc_complexity_value)
+        acc_complexity_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_ACC_COMPLEXITY, acc_complexity_item)
-        acc_acc_item = _NumItem(f"{fmt(e.acc_player_acc, 2)}%" if e.acc_player_acc > 0 else "-", e.acc_player_acc)
-        acc_acc_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        acc_acc_item = _NumItem(f"{fmt(e.acc_player_acc, 2)}%" if e.acc_player_acc > 0 else MISSING, e.acc_player_acc)
+        acc_acc_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_ACC_ACC, acc_acc_item)
-        acc_ap_item = _NumItem(f"{fmt(e.acc_ap_value, 2)}" if e.acc_ap_value > 0 else "-", e.acc_ap_value)
-        acc_ap_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        acc_ap_item = _NumItem(f"{fmt(e.acc_ap_value, 2)}" if e.acc_ap_value > 0 else MISSING, e.acc_ap_value)
+        acc_ap_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_ACC_AP, acc_ap_item)
-        acc_rank_item = _NumItem(str(e.acc_player_rank_value) if e.acc_player_rank_value > 0 else "-", e.acc_player_rank_value if e.acc_player_rank_value > 0 else 999_999_999)
-        acc_rank_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        acc_rank_item = _NumItem(str(e.acc_player_rank_value) if e.acc_player_rank_value > 0 else MISSING, e.acc_player_rank_value if e.acc_player_rank_value > 0 else 999_999_999)
+        acc_rank_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_ACC_RANK, acc_rank_item)
 
         table.setItem(row, _COL_RL_PLAYED, _played_at_item(e.rl_played_at_ts))
         table.setItem(row, _COL_RL_CAT, QTableWidgetItem(self._format_acc_category_text(e.rl_category_value)))
-        rl_complexity_item = _NumItem(f"{fmt(e.rl_complexity_value, 1)}" if e.rl_complexity_value > 0 else "-", e.rl_complexity_value)
-        rl_complexity_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        rl_complexity_item = _NumItem(f"{fmt(e.rl_complexity_value, 1)}" if e.rl_complexity_value > 0 else MISSING, e.rl_complexity_value)
+        rl_complexity_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_RL_COMPLEXITY, rl_complexity_item)
-        rl_acc_item = _NumItem(f"{fmt(e.rl_player_acc, 2)}%" if e.rl_player_acc > 0 else "-", e.rl_player_acc)
-        rl_acc_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        rl_acc_item = _NumItem(f"{fmt(e.rl_player_acc, 2)}%" if e.rl_player_acc > 0 else MISSING, e.rl_player_acc)
+        rl_acc_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_RL_ACC, rl_acc_item)
-        rl_ap_item = _NumItem(f"{fmt(e.rl_ap_value, 2)}" if e.rl_ap_value > 0 else "-", e.rl_ap_value)
-        rl_ap_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        rl_ap_item = _NumItem(f"{fmt(e.rl_ap_value, 2)}" if e.rl_ap_value > 0 else MISSING, e.rl_ap_value)
+        rl_ap_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_RL_AP, rl_ap_item)
-        rl_rank_item = _NumItem(str(e.rl_player_rank_value) if e.rl_player_rank_value > 0 else "-", e.rl_player_rank_value if e.rl_player_rank_value > 0 else 999_999_999)
-        rl_rank_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        rl_rank_item = _NumItem(str(e.rl_player_rank_value) if e.rl_player_rank_value > 0 else MISSING, e.rl_player_rank_value if e.rl_player_rank_value > 0 else 999_999_999)
+        rl_rank_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_RL_RANK, rl_rank_item)
 
-        if is_bs_mode:
-            bs_rate_item = _NumItem(
-                f"{fmt(e.player_pp, 1)}" if e.player_pp > 0 else "-",
-                e.player_pp,
-            )
-            bs_rate_item.setData(Qt.ItemDataRole.UserRole, e.player_pp)
-        else:
-            bs_rate_item = _NumItem("-", 0.0)
-        bs_rate_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        table.setItem(row, _COL_BS_RATE, bs_rate_item)
-
-        bs_upvotes_item = _NumItem(
-            str(e.beatsaver_upvotes) if is_bs_mode else "-",
-            float(e.beatsaver_upvotes if is_bs_mode else 0.0),
-        )
-        bs_upvotes_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        table.setItem(row, _COL_BS_UPVOTES, bs_upvotes_item)
-
-        bs_downvotes_item = _NumItem(
-            str(e.beatsaver_downvotes) if is_bs_mode else "-",
-            float(e.beatsaver_downvotes if is_bs_mode else 0.0),
-        )
-        bs_downvotes_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        table.setItem(row, _COL_BS_DOWNVOTES, bs_downvotes_item)
-        table.setItem(row, _COL_AUTHOR, QTableWidgetItem(e.song_author))
-        table.setItem(row, _COL_MAPPER, QTableWidgetItem(e.mapper))
-
         bl_plays_item = _NumItem(
-            str(e.beatleader_replays_watched) if has_bl_stats_source else "-",
+            str(e.beatleader_replays_watched) if has_bl_stats_source else MISSING,
             float(e.beatleader_replays_watched if has_bl_stats_source else -1.0),
         )
-        bl_plays_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bl_plays_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_BL_WATCHED, bl_plays_item)
         mapper_played_value = _bl_mapper_played_count_value(e, bl_mapper_played_counts)
         mapper_played_item = _NumItem(
-            str(mapper_played_value) if mapper_played_value >= 0 else "-",
+            str(mapper_played_value) if mapper_played_value >= 0 else MISSING,
             float(mapper_played_value),
         )
-        mapper_played_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        mapper_played_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_BL_MAPPER_PLAYED, mapper_played_item)
         bl_maps_watched_item = _NumItem(
-            str(e.beatleader_replays_watched) if has_bl_stats_source else "-",
+            str(e.beatleader_replays_watched) if has_bl_stats_source else MISSING,
             float(e.beatleader_replays_watched if has_bl_stats_source else -1.0),
         )
-        bl_maps_watched_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bl_maps_watched_item.setTextAlignment(_ALIGN_RIGHT)
         table.setItem(row, _COL_BL_MAPS_PLAYED, _played_status_item(_bl_effective_played_at_ts(e), _bl_has_played_score(e)))
         table.setItem(row, _COL_BL_MAPS_WATCHED, bl_maps_watched_item)
-
-        fc_item = _NumItem("FC" if e.full_combo else "", 1.0 if e.full_combo else 0.0)
-        fc_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        table.setItem(row, _COL_FC, fc_item)
-        mod_item = QTableWidgetItem(e.player_mods)
-        mod_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        table.setItem(row, _COL_MOD, mod_item)
 
     def _format_acc_category_text(self, raw_cat: str) -> str:
         """AccSaber 系カテゴリ値を表示用ラベルへ整形する。"""
         cat_display = {"true": "True", "standard": "Standard", "tech": "Tech"}
         if not raw_cat:
-            return ""
+            return MISSING
         cats = raw_cat.split("/")
         return "/".join(cat_display.get(c, c.capitalize()) for c in cats)
 
-    def _finish_table_render(self, table: QTableWidget, render_token: int) -> None:
+    @property
+    def _table_render_active(self) -> bool:
+        """表示中の表を分割描画している途中か。"""
+        return self._table in self._render_jobs
+
+    def _finish_table_render(self, table: QTableWidget) -> None:
         """分割描画完了後にソート再開と選択復元を行う。"""
-        if render_token != self._table_render_token:
-            return
-        self._table_render_active = False
+        self._render_jobs.pop(table, None)
+        if table is self._table:
+            self._chart_timer.start(200)
         header = table.horizontalHeader()
+        if table is self._snapshot_table and self._pending_sorts is not None and not self._snapshot_columns_pending:
+            sorts, self._pending_sorts = self._pending_sorts, None
+            for col, order in sorts[:-1]:  # 最後の並べ替えは、下で並べ替えを戻すときに行う
+                if col == _COL_MEMO:
+                    self._set_memo_sort_values(table, order)
+                if col >= 0:
+                    table.model().sort(col, order)
         if header.sortIndicatorSection() == _COL_MEMO:
             self._set_memo_sort_values(table, header.sortIndicatorOrder())
         table.setSortingEnabled(True)
         self._hydrate_visible_row_widgets(table)
-        pending_target = self._pending_restore_entry
-        self._pending_restore_entry = None
-        if table is self._table and pending_target is not None:
-            self._restore_selected_entry(pending_target)
+        if table is self._table:
+            pending_target = self._pending_restore_entry
+            self._pending_restore_entry = None
+            if pending_target is not None:
+                self._restore_selected_entry(pending_target)
+        if table is self._snapshot_table:
+            # 保存（ファイルの書き込み）は、描き終えた画面を見せてから行う
+            QTimer.singleShot(0, self, self._save_state_if_needed)
 
-    def _populate_table_rows_chunk(
-        self,
-        table: QTableWidget,
-        entries: List[MapEntry],
-        start_row: int,
-        render_token: int,
-        bl_mapper_played_counts: Dict[str, int],
-        cleared_bg: QColor,
-        nf_bg: QColor,
-        unplayed_bg: QColor,
-        is_acc_mode: bool,
-        is_bs_mode: bool,
-    ) -> None:
+    def _run_render_job(self, table: QTableWidget, job: _RenderJob) -> None:
         """大量行描画を UI フリーズしないようチャンク単位で進める。"""
-        if render_token != self._table_render_token:
-            return
-        chunk_size = 120
-        end_row = min(len(entries), start_row + chunk_size)
+        if self._render_jobs.get(table) is not job:
+            return  # 別の内容で描き直しが始まっている
+        if not job.started:
+            gc_pause.pause_while(lambda: isValid(table) and self._render_jobs.get(table) is job)
+        remaining = _RENDER_CHUNK_ROWS
         table.setUpdatesEnabled(False)
-        for row in range(start_row, end_row):
-            self._populate_table_row(
-                table,
-                row,
-                entries[row],
-                bl_mapper_played_counts,
-                cleared_bg,
-                nf_bg,
-                unplayed_bg,
-                is_acc_mode,
-                is_bs_mode,
-            )
-        table.setUpdatesEnabled(True)
+        try:
+            with self._fixed_install_state(check=not job.started):
+                job.started = True
+                while remaining > 0 and job.refill:
+                    row = job.refill.pop()
+                    item = table.item(row, _COL_SONG)
+                    entry = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+                    if not isinstance(entry, MapEntry):
+                        continue
+                    remaining -= 1
+                    if id(entry) in job.full_ids:
+                        job.populate(row, entry)
+                        memo_button = self._memo_button_at(table, row)
+                        if memo_button is not None:
+                            self._update_memo_button(memo_button)
+                    elif job.details_only:
+                        self._populate_score_details(table, row, entry)
+                    else:
+                        self._populate_service_cells(table, row, entry, table._mapper_counts)
+                end_row = min(len(job.entries), job.next_row + remaining)
+                for row in range(job.next_row, end_row):
+                    job.populate(row, job.entries[row])
+                job.next_row = end_row
+        except Exception:
+            # 描きかけのまま残すと、並べ替えと GC が止まったままになる
+            self._render_jobs.pop(table, None)
+            table.setSortingEnabled(True)
+            raise
+        finally:
+            table.setUpdatesEnabled(True)
         self._hydrate_visible_row_widgets(table)
-        if end_row < len(entries):
-            QTimer.singleShot(
-                0,
-                lambda current_table=table, current_entries=entries, next_row=end_row, current_token=render_token,
-                current_bl_mapper_played_counts=bl_mapper_played_counts,
-                current_cleared_bg=cleared_bg, current_nf_bg=nf_bg, current_unplayed_bg=unplayed_bg,
-                current_is_acc_mode=is_acc_mode, current_is_bs_mode=is_bs_mode:
-                    self._populate_table_rows_chunk(
-                        current_table,
-                        current_entries,
-                        next_row,
-                        current_token,
-                        current_bl_mapper_played_counts,
-                        current_cleared_bg,
-                        current_nf_bg,
-                        current_unplayed_bg,
-                        current_is_acc_mode,
-                        current_is_bs_mode,
-                    )
-            )
+        if job.refill or job.next_row < len(job.entries):
+            QTimer.singleShot(0, table, lambda: self._run_render_job(table, job))
             return
-        self._finish_table_render(table, render_token)
+        self._finish_table_render(table)
+
+    def _refill_table(
+        self, table: QTableWidget, changed_ids: Optional[set[int]] = None, full_ids: Optional[set[int]] = None,
+        *, details_only: bool = False,
+    ) -> None:
+        """描いてある行のうち、changed_ids の entry（None なら全行）のサービス列を描き直す。
+
+        full_ids の entry は行全体を描き直す。まだ描いていない行は、これから描くときに新しい値になる。
+        """
+        job = self._render_jobs.get(table)
+        drawn = table.rowCount() if job is None or not job.entries else job.next_row
+        rows = []
+        for row in range(drawn):
+            if changed_ids is not None:
+                item = table.item(row, _COL_SONG)
+                if item is None or id(item.data(Qt.ItemDataRole.UserRole)) not in changed_ids:
+                    continue
+            rows.append(row)
+        if not rows:
+            return
+        # 見えている行から描く（後ろから取り出すので逆順に並べる）
+        top = max(0, table.rowAt(0))
+        rows.sort(key=lambda row: (row < top, row), reverse=True)
+        if job is None:
+            # 行番号が変わらないよう、描き終えるまで並べ替えを止める（終わると今の並べ替えの列で並べ直す）
+            table.setSortingEnabled(False)
+            job = _RenderJob([], 0, self._row_populator(table, table._mapper_counts, is_bs_mode=False))
+            self._render_jobs[table] = job
+            job.details_only = details_only
+            job.refill, job.full_ids = rows, full_ids or set()
+            self._run_render_job(table, job)
+            return
+        job.details_only &= details_only
+        job.refill = sorted(set(job.refill) | set(rows), key=lambda row: (row < top, row), reverse=True)
+        job.full_ids |= full_ids or set()
+
+    def _row_populator(
+        self, table: QTableWidget, bl_mapper_played_counts: Dict[str, int], is_bs_mode: bool,
+    ) -> Callable[[int, MapEntry], None]:
+        """table の 1 行を描く関数を、今のテーマの色で作る。"""
+        cleared_bg = QColor(0x26, 0x49, 0x30, 180) if is_dark() else QColor(0xC8, 0xE6, 0xC9)
+        nf_bg = QColor(0x5C, 0x4A, 0x1A, 180) if is_dark() else QColor(0xFF, 0xF3, 0xCD)
+        unplayed_bg = QColor(0x4A, 0x2A, 0x2A, 180) if is_dark() else QColor(0xFF, 0xCC, 0xCC)
+        table._status_colors = (unplayed_bg, nf_bg, cleared_bg)
+        return lambda row, entry: self._populate_table_row(
+            table, row, entry, bl_mapper_played_counts, is_bs_mode)
 
     def _refresh_table(self, entries: List[MapEntry], refresh_memo_index: bool = True) -> None:
         """現在の entries から一覧テーブル全体を再構築する。"""
@@ -10775,10 +12147,13 @@ class PlaylistWindow(QMainWindow):
         self._memo_sort_entries[table] = entries
         if table.horizontalHeader().sortIndicatorSection() == _COL_MEMO:
             self._capture_memo_sort_keys(table)
-        self._table_render_token += 1
-        render_token = self._table_render_token
-        self._table_render_active = True
+        self._render_jobs.pop(table, None)  # 描きかけの前の内容は捨てる
         table.setSortingEnabled(False)
+        if table is self._snapshot_table:
+            header = table.horizontalHeader()
+            self._pending_sorts = (
+                [(header.sortIndicatorSection(), header.sortIndicatorOrder())] if self._snapshot_columns_pending else None
+            )
         table.setUpdatesEnabled(False)
         table.setRowCount(0)
         table.setRowCount(len(entries))
@@ -10786,41 +12161,23 @@ class PlaylistWindow(QMainWindow):
         self._thumbnail_pending.clear()
         self._thumbnail_active_url = ""
 
-        _cleared_bg = QColor(0x26, 0x49, 0x30, 180) if is_dark() else QColor(0xC8, 0xE6, 0xC9)
-        _nf_bg = QColor(0x5C, 0x4A, 0x1A, 180) if is_dark() else QColor(0xFF, 0xF3, 0xCD)
-        _unplayed_bg = QColor(0x4A, 0x2A, 0x2A, 180) if is_dark() else QColor(0xFF, 0xCC, 0xCC)
-        _is_acc_mode = self._rb_acc_rl.isChecked() or (
-            self._rb_open.isChecked() and self._svc_combo.currentData() in ("accsaber_rl", "accsaber")
-        )
-        _is_bs_mode = self._rb_bs.isChecked()
-        _bl_mapper_played_counts: Dict[str, int] = {}
-        if self._is_maps_tab():
-            _bl_mapper_played_counts = _load_bl_mapper_played_counts_from_cache(self._steam_id)
-            if not _bl_mapper_played_counts:
-                _bl_mapper_played_counts = _build_bl_mapper_played_counts(self._all_entries)
+        _bl_mapper_played_counts = _load_bl_mapper_played_counts_from_cache(self._steam_id)
+        if not _bl_mapper_played_counts:
+            _bl_mapper_played_counts = _build_bl_mapper_played_counts(self._all_entries)
+        table._mapper_counts = _bl_mapper_played_counts
         self._update_table_visual_mode()
         table.setUpdatesEnabled(True)
         table.clearSelection()
         if not entries:
-            self._table_render_active = False
             table.setSortingEnabled(True)
             self._clear_preview()
             self._update_selection_status()
             return
+        job = _RenderJob(entries, 0, self._row_populator(table, _bl_mapper_played_counts, self._rb_bs.isChecked()))
+        self._render_jobs[table] = job
         self._clear_preview()
         self._update_selection_status()
-        self._populate_table_rows_chunk(
-            table,
-            entries,
-            0,
-            render_token,
-            _bl_mapper_played_counts,
-            _cleared_bg,
-            _nf_bg,
-            _unplayed_bg,
-            _is_acc_mode,
-            _is_bs_mode,
-        )
+        self._run_render_job(table, job)
 
     # ──────────────────────────────────────────────────────────────────────────
     # 一括出力
@@ -10838,7 +12195,7 @@ class PlaylistWindow(QMainWindow):
             tag = f"{stem}_{tag}"
 
         if split_mode == "category":
-            self._export_by_category(list(self._filtered), tag)
+            self._export_by_category(tag)
         elif split_mode == "star":
             self._export_per_star_all(tag)
         elif split_mode == "week":
@@ -10849,11 +12206,10 @@ class PlaylistWindow(QMainWindow):
             self._export_all_by_pp(tag)
 
     def _export_all_by_pp(self, tag: str = "all") -> None:
-        """全マップを ★ → Player PP 降順で 1 つの bplist に出力する。"""
-        target = list(self._filtered)
-        sorted_entries = self._sort_for_export(target)
+        """表示中の全行を、画面の並びのまま 1 つの bplist に出力する。"""
+        entries = self._displayed_entries()
 
-        if not sorted_entries:
+        if not entries:
             QMessageBox.information(self, ui_text("Export", "出力"), ui_text("No maps found.", "マップがありません。"))
             return
 
@@ -10861,7 +12217,7 @@ class PlaylistWindow(QMainWindow):
         _sort_dir = _sort_dir_from_mode(self._current_sort_mode())
         src = "ss" if self._rb_ss.isChecked() else "bl" if self._rb_bl.isChecked() else "rl"
         image = _make_playlist_cover("default", "", _sort_dir, src)
-        saved = _save_bplist(self, title, sorted_entries, self._export_dir, image)
+        saved = _save_bplist(self, title, entries, self._export_dir, image)
         if saved:
             folder = str(Path(saved).parent)
             self._save_export_dir(folder)
@@ -10885,7 +12241,7 @@ class PlaylistWindow(QMainWindow):
         filename_suffix: str,
         title_template: str,
     ) -> None:
-        """★別に分割して bplist ファイルをフォルダに一括保存する。
+        """★別に分割して bplist ファイルをフォルダに一括保存する。各ファイル内は entries の順にする。
 
         filename_suffix: ファイル名の末尾タグ
         title_template: {star} を含むプレイリストタイトルテンプレート
@@ -10905,7 +12261,7 @@ class PlaylistWindow(QMainWindow):
         _sort_dir = _sort_dir_from_mode(self._current_sort_mode())
 
         for star_int in sorted(groups.keys()):
-            group_entries = self._sort_for_export(groups[star_int])
+            group_entries = groups[star_int]
             title = title_template.format(star=star_int)
             filename = f"{star_int:02d}star_{filename_suffix}.bplist"
             out_path = Path(folder) / filename
@@ -10928,16 +12284,17 @@ class PlaylistWindow(QMainWindow):
         )
 
     def _export_per_star_all(self, tag: str = "all") -> None:
-        """全マップを ★ ごとに別ファイル (PP 降順) で出力する。"""
+        """表示中の全行を ★ ごとに別ファイルで出力する。"""
         self._export_per_star(
-            list(self._filtered),
+            self._displayed_entries(),
             filename_suffix=tag,
             title_template="{star}★ " + tag,
         )
 
     def _export_per_period_all(self, tag: str = "all", *, period: str) -> None:
         """現在の一覧を週別または月別に分割して複数 bplist へ書き出す。"""
-        if not self._filtered:
+        entries = self._displayed_entries()
+        if not entries:
             QMessageBox.information(self, ui_text("Export", "出力"), ui_text("No maps found.", "マップがありません。"))
             return
 
@@ -10952,11 +12309,11 @@ class PlaylistWindow(QMainWindow):
         _sort_dir = _sort_dir_from_mode(self._current_sort_mode())
         src = "ss" if self._rb_ss.isChecked() else "bl" if self._rb_bl.isChecked() else "bs" if self._rb_bs.isChecked() else "rl"
         image = _make_playlist_cover("default", "", _sort_dir, src)
-        groups = _group_entries_by_week(list(self._filtered)) if period == "week" else _group_entries_by_month(list(self._filtered))
+        groups = _group_entries_by_week(entries) if period == "week" else _group_entries_by_month(entries)
 
         for start in _sort_period_group_keys(list(groups.keys())):
             try:
-                grouped_entries = self._sort_for_export(groups[start])
+                grouped_entries = groups[start]
                 if start is None:
                     filename = f"unknown-date_{tag}.bplist"
                     title = f"Unknown Date ({tag})"
@@ -10986,8 +12343,9 @@ class PlaylistWindow(QMainWindow):
             errors,
         )
 
-    def _export_by_category(self, entries: List[MapEntry], tag: str = "all") -> None:
-        """acc_category ごとに別ファイルで出力する (AccSaber / AccSaber Reloaded 用)。"""
+    def _export_by_category(self, tag: str = "all") -> None:
+        """表示中の全行を acc_category ごとに別ファイルで出力する (AccSaber / AccSaber Reloaded 用)。"""
+        entries = self._displayed_entries()
         if not entries:
             QMessageBox.information(self, ui_text("Export", "出力"), ui_text("No maps found.", "マップがありません。"))
             return
@@ -11009,7 +12367,7 @@ class PlaylistWindow(QMainWindow):
 
         for cat in sorted(groups.keys()):
             try:
-                cat_entries = self._sort_for_export(groups[cat])
+                cat_entries = groups[cat]
                 fname = folder_path / f"{cat}_{tag}.bplist"
                 image = _make_playlist_cover(cat, "", _sort_dir)
                 bplist = _make_bplist(f"{cat.capitalize()} ({tag})", cat_entries, image)

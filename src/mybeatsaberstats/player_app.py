@@ -51,7 +51,7 @@ from .tooltips import (
     set_tooltip, set_window_title, term, ui_text,
 )
 from .tooltips import COMPARE_TITLE, GRAPH_TITLE, PLAYLIST_WINDOW_TITLE, TERMS, set_spp_header_tooltips
-from .numfmt import fmt
+from .numfmt import MISSING, fmt, or_missing
 from .snapshot import Snapshot, SNAPSHOT_DIR, BASE_DIR, RESOURCES_DIR, StarClearStat, resource_path
 from .theme import table_stylesheet, toggle as _toggle_theme, is_dark, is_crystal, label_cell_color, label_cell_text_color, init_theme as _init_theme, button_label as _theme_button_label, current_theme_mode as _current_theme_mode, set_theme_mode as _set_theme_mode, next_theme_mode as _next_theme_mode
 from .theme import THEME_ORDER, default_theme_mode, displayed_theme_mode, radio_toggle_stylesheet
@@ -67,7 +67,7 @@ from .accsaber_reloaded import get_title_icon_cache_path as _rl_title_icon_path
 from .accsaber_reloaded import download_title_icon as _rl_download_title_icon
 from .snapshot_view import SnapshotCompareDialog, AccPlayCountBarDelegate, ACC_PLAY_COLORS, ACC_PLAY_COL_CATS
 from .snapshot_graph import SnapshotGraphDialog
-from . import display_settings, snapshot_choices, ss_realm
+from . import display_settings, snapshot_choices, ss_realm, ss_reweight_history
 from .snapshot_progress_dialog import SnapshotProgressDialog
 from .snapshot_progress_text import (
     progress_text as _progress_text, translate_progress as _translate_progress,
@@ -367,10 +367,10 @@ class TakeSnapshotDialog(QDialog):
                 (f"　　{other_label}:", _fmt_fetched(other_dir / "scoresaber_ranked_maps.json")),
             ]),
             (self._cb_bl_ranked_maps, _fmt_fetched_with_name(_cache_dir / "beatleader_ranked_maps.json"), []),
-            (self._cb_scoresaber,     _fmt_fetched_with_name(ss_dir / f"scoresaber_player_scores_{_ss_id}.json") if _ss_id else "N/A", [
-                ("", _fmt_fetched(other_dir / f"scoresaber_player_scores_{_ss_id}.json") if _ss_id else "N/A"),
+            (self._cb_scoresaber,     _fmt_fetched_with_name(ss_dir / f"scoresaber_player_scores_{_ss_id}.json") if _ss_id else MISSING, [
+                ("", _fmt_fetched(other_dir / f"scoresaber_player_scores_{_ss_id}.json") if _ss_id else MISSING),
             ]),
-            (self._cb_beatleader,     _fmt_fetched_with_name(_cache_dir / f"beatleader_player_scores_{_bl_id}.json") if _bl_id else "N/A", []),
+            (self._cb_beatleader,     _fmt_fetched_with_name(_cache_dir / f"beatleader_player_scores_{_bl_id}.json") if _bl_id else MISSING, []),
             (self._cb_accsaber_rl,    _fmt_fetched_with_name(_cache_dir / "accsaber_reloaded_map_counts.json"), [
                 ("　　True Maps:",     _fmt_rl_map_counts_fetched_with_name("true")),
                 ("　　Standard Maps:", _fmt_rl_map_counts_fetched_with_name("standard")),
@@ -759,6 +759,12 @@ class SettingsDialog(QDialog):
         "export_all": ("Export All after snapshot", "スナップショットの後に「すべて出力」を実行"),
         "mapper_load_new": ("Mapper Load New after Maps load", "マップの読み込み後に Mapper List の「新着を読み込み」を実行"),
         "playlist_placeholder": ("Select playlist export folder...", "プレイリストの出力フォルダを選択..."),
+        "playlist_display": ("Playlist / Maps", "プレイリスト／マップ"),
+        "show_reweights": ("Show reweight history", "リウェイト履歴を表示"),
+        "show_reweights_tip": (
+            "Shows the ScoreSaber ★ history (PPv2.9 → PPv3) in the map details and the memo (pencil) tooltip.",
+            "ScoreSaber の★の履歴（PPv2.9 → PPv3）を、譜面の詳細欄とメモ（鉛筆）のツールチップに表示します。",
+        ),
         "translation": ("Translation (MTranServer)", "翻訳（MTranServer）"),
         "from": ("From:", "翻訳元:"),
         "auto": ("Auto", "自動"),
@@ -833,6 +839,14 @@ class SettingsDialog(QDialog):
         self._language_label = QLabel(self)
         theme_layout.addRow(self._language_label, self._tooltip_language_combo)
         layout.addWidget(self._theme_group)
+
+        self._playlist_display_group = QGroupBox(self)
+        playlist_display_layout = QVBoxLayout(self._playlist_display_group)
+        playlist_display_layout.setContentsMargins(9, 12, 9, 9)
+        self._cb_show_reweights = QCheckBox(self)
+        self._cb_show_reweights.setChecked(ss_reweight_history.load_show())
+        playlist_display_layout.addWidget(self._cb_show_reweights)
+        layout.addWidget(self._playlist_display_group)
 
         self._playlist_export_group = QGroupBox(self)
         playlist_export_layout = QVBoxLayout(self._playlist_export_group)
@@ -980,6 +994,9 @@ class SettingsDialog(QDialog):
                 self._theme_mode_combo.setItemData(index, tr("mode_default_tip"), Qt.ItemDataRole.ToolTipRole)
         self._sync_theme_mode_tooltip()
         self._language_label.setText(tr("language"))
+        self._playlist_display_group.setTitle(tr("playlist_display"))
+        self._cb_show_reweights.setText(tr("show_reweights"))
+        self._cb_show_reweights.setToolTip(tr("show_reweights_tip"))
         self._playlist_export_group.setTitle(tr("playlist_export"))
         self._cb_playlist_export_all.setText(tr("export_all"))
         self._cb_mapper_load_new_after_maps.setText(tr("mapper_load_new"))
@@ -1116,6 +1133,8 @@ class SettingsDialog(QDialog):
         except (OSError, ValueError, RecursionError) as exc:
             QMessageBox.warning(self, self._tr("title"), self._tr("save_error", error=str(exc)))
             return
+        # 開いている Playlist の詳細欄・鉛筆ボタンにもすぐ反映する
+        ss_reweight_history.save_show(self._cb_show_reweights.isChecked())
 
         apply_tooltip_language(updates["tooltip_language"])
         _set_theme_mode(theme_mode, app if isinstance(app, QApplication) else None, persist=False)
@@ -1741,7 +1760,7 @@ class EventsPanel(QWidget):
     @staticmethod
     def _fmt_iso_date(iso: Optional[str]) -> str:
         if not iso:
-            return "?"
+            return MISSING
         try:
             return (
                 datetime.fromisoformat(str(iso).rstrip("Z"))
@@ -1800,7 +1819,7 @@ class EventsPanel(QWidget):
         else:
             title = bl_event.get("name") or "Event"
             end_ts = bl_event.get("endDate")
-            end_str = "?"
+            end_str = MISSING
             ongoing = False
             if end_ts is not None:
                 try:
@@ -2118,6 +2137,12 @@ class PlayerWindow(QMainWindow):
         self.snapshot_latest_button.clicked.connect(lambda: self.snapshot_combo.setCurrentIndex(0))
         set_tooltip(self.snapshot_latest_button, "Select the latest snapshot", "最新のスナップショットを選択します")
         snapshot_row.addWidget(self.snapshot_latest_button)
+        self.snapshot_delete_button = QPushButton()
+        set_text(self.snapshot_delete_button, "Delete", "削除")
+        set_tooltip(self.snapshot_delete_button, "Delete the selected snapshot", "選択中のスナップショットを削除します")
+        self.snapshot_delete_button.setFixedHeight(_header_control_h)
+        self.snapshot_delete_button.clicked.connect(self._delete_snapshot)
+        snapshot_row.addWidget(self.snapshot_delete_button)
 
         snapshot_row.addSpacing(comparison_gap)
 
@@ -2181,6 +2206,7 @@ class PlayerWindow(QMainWindow):
             self.btn_default_layout,
             self.update_button,
             self.snapshot_latest_button,
+            self.snapshot_delete_button,
         ]
         self._header_combos = [self.player_combo, self.snapshot_combo]
         self._apply_header_control_style()
@@ -3612,8 +3638,12 @@ class PlayerWindow(QMainWindow):
         buttons = (self.snapshot_button, self.snapshot_latest_button)
         # 左右の余白（スタイルの padding 8px×2）と枠（1px×2）の分を足す
         button_width = max(86, *(button.fontMetrics().horizontalAdvance(button.text()) + 18 for button in buttons))
-        for button in buttons:
-            button.setFixedWidth(button_width)
+        latest, delete = self.snapshot_latest_button, self.snapshot_delete_button
+        half = max(button.fontMetrics().horizontalAdvance(button.text()) + 18 for button in (latest, delete))
+        half = max(half, (button_width - 1) // 2)
+        latest.setFixedWidth(half)
+        delete.setFixedWidth(half)
+        self.snapshot_button.setFixedWidth(2 * half + 2)
 
     def _sync_pp_mode_buttons(self) -> None:
         mode = ss_realm.load_mode()
@@ -3681,11 +3711,57 @@ class PlayerWindow(QMainWindow):
         # ボタン・ヘッダー・表・開いているプレイリスト画面を、切り替え後のテーマに合わせる
         self._sync_ui_after_theme_change()
 
+    @staticmethod
+    def _snapshot_identity(path: Path) -> tuple[int, ...]:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def _delete_snapshot(self) -> None:
+        row = self.snapshot_combo.currentData(snapshot_choices.ROW_ROLE)
+        snaps = self._snapshots_by_player.get(self._current_player_id(), [])
+        if row is None or not 0 <= row.index < len(snaps):
+            return
+        snap = snaps[row.index]
+        path, identity = self._snapshot_sources[id(snap)]
+        title = ui_text("Delete snapshot", "スナップショットの削除")
+        details = [self.player_combo.currentText(), self.snapshot_combo.currentText()]
+        if snap.scoresaber_v3_fetch_status == "failed" and row.mode:
+            details.append(ui_text("SS PPv3 fetch failed", "SS PPv3 取得失敗"))
+        if snap.accsaber_fetch_status == "failed":
+            details.append(ui_text("AccSaber fetch failed", "AccSaber 取得失敗"))
+        if all(ss_realm.has_snapshot_data(snap, mode) for mode in ss_realm.MODES):
+            details.append(ui_text("Includes both PPv2.9 and PPv3.", "PPv2.9 と PPv3 の両方を含みます。"))
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(ui_text("Delete this snapshot?", "このスナップショットを削除しますか？")
+                    + "\n\n" + "\n".join(details))
+        delete = box.addButton(ui_text("Delete", "削除"), QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(ui_text("Cancel", "キャンセル"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        box.deleteLater()
+        if box.clickedButton() != delete:
+            return
+        try:
+            # 日時からファイル名を推測せず、読み込み時と同じファイルだけを削除する。
+            if path.is_symlink() or self._snapshot_identity(path) != identity:
+                raise OSError(ui_text("The file has changed.", "ファイルが変更されています。"))
+            path.unlink()
+        except OSError as exc:
+            QMessageBox.warning(self, title, ui_text(
+                "Could not delete the snapshot.", "スナップショットを削除できませんでした。") + f"\n{exc}")
+            return
+        self.reload_snapshots()
+
     def reload_snapshots(self) -> None:
         """snapshots フォルダを読み直して、プレイヤー一覧を更新する。"""
         
         print("■collector.reload_snapshots:スナップショットを再読み込みしています...")
         previous_id = self._current_player_id()
+        self._snapshot_sources = {}
         self._snapshots_by_player.clear()
         self.player_combo.clear()
 
@@ -3695,10 +3771,12 @@ class PlayerWindow(QMainWindow):
         paths = sorted(SNAPSHOT_DIR.glob("*.json"))
         for path in paths:
             try:
+                identity = self._snapshot_identity(path)
                 snap = Snapshot.load(path)
             except Exception:
                 continue
 
+            self._snapshot_sources[id(snap)] = (path, identity)
             self._snapshots_by_player[snap.steam_id].append(snap)
 
         # 各プレイヤーについて、最新スナップショットの情報をコンボに表示する
@@ -3878,6 +3956,7 @@ class PlayerWindow(QMainWindow):
         self._acc_rl_xp_label.setText("")
         self._acc_rl_title_texts = ("AccSaber", "AccSaber")
         self._acc_rl_title.setText("AccSaber")
+        self._last_badge_args = (None, None)
         self._acc_rl_badge.clear()
         self._acc_rl_badge.setVisible(False)
         self._acc_rl_badge_text.clear()
@@ -3887,7 +3966,10 @@ class PlayerWindow(QMainWindow):
         self.bl_star_table.setRowCount(0)
 
         steam_id = self._current_player_id()
+        self.snapshot_delete_button.setEnabled(self.snapshot_combo.currentIndex() >= 0)
         if not steam_id:
+            set_tooltip(self._ss_cache_label, "", "")
+            set_tooltip(self._acc_rl_title, "", "")
             set_text(self._ss_cache_label, "／ SS scores: -", "／ SS スコア: -")
             set_text(self._bl_cache_label, "／ BL scores: -", "／ BL スコア: -")
             self._avatar_widget.set_ids(None, None, preferred=self._load_avatar_showing())
@@ -3995,20 +4077,19 @@ class PlayerWindow(QMainWindow):
         ss_pp = ss_realm.snapshot_value(snap, "pp", pp_mode)
         ss_avg_acc = ss_realm.snapshot_value(snap, "average_ranked_acc", pp_mode)
         ss_ranked_play_count = ss_realm.snapshot_value(snap, "ranked_play_count", pp_mode)
-        ss_missing = "—" if is_ppv3 else None
         stats = list(ss_realm.snapshot_value(snap, "star_stats", pp_mode))
         bl_stats = list(snap.beatleader_star_stats or [])
         total_ranked_maps = sum(s.map_count for s in stats)
 
         # ScoreSaber / BeatLeader で対になる指標が一目で分かるよう、
         # 同じ行番号に同じ Metric 名を並べる 1 表構成にする。
-        ss_pp_text = f"{fmt(ss_pp, 2, comma=True)}" if ss_pp is not None else ss_missing
+        ss_pp_text = f"{fmt(ss_pp, 2, comma=True)}" if ss_pp is not None else None
         bl_pp_text = f"{fmt(snap.beatleader_pp, 2, comma=True)}" if snap.beatleader_pp is not None else None
 
         ss_acc_text = (
             f"{fmt(ss_avg_acc, 2)}%"
             if ss_avg_acc is not None
-            else ss_missing
+            else None
         )
         bl_acc_text = (
             f"{fmt(snap.beatleader_average_ranked_acc, 2)}%"
@@ -4019,7 +4100,7 @@ class PlayerWindow(QMainWindow):
         # ScoreSaber Ranked Play Count は「実プレイ数 / Ranked譜面総数」の形式で表示
         ranked_play_ss_text: Optional[str]
         if ss_ranked_play_count is None:
-            ranked_play_ss_text = ss_missing
+            ranked_play_ss_text = None
         elif total_ranked_maps > 0:
             ranked_play_ss_text = f"{ss_ranked_play_count:,}/{total_ranked_maps:,}"
         else:
@@ -4078,7 +4159,7 @@ class PlayerWindow(QMainWindow):
             ss_realm.snapshot_value(snap, "rank_global", pp_mode),
             snap.scoresaber_country,
             ss_realm.snapshot_value(snap, "rank_country", pp_mode),
-        ) or ss_missing
+        )
         bl_rank_text = _format_rank(
             snap.beatleader_rank_global,
             snap.beatleader_country,
@@ -4104,7 +4185,7 @@ class PlayerWindow(QMainWindow):
                 return it
 
             def _val(v: Optional[object]) -> QTableWidgetItem:
-                return QTableWidgetItem(str(v) if v is not None else "")
+                return QTableWidgetItem(or_missing(v))
 
             # 組（項目名, 値）を作り、表示設定で表示する組だけを _layout_info_table で左上から詰めて置く。
             # 全部表示のときは 行0: ID | Rank | Total Play Count、行1: PP | Avg ACC | Ranked Play Count
@@ -4118,7 +4199,7 @@ class PlayerWindow(QMainWindow):
                 "info.rank": (_lbl("Rank"), rankValItem),
                 "info.total_play_count": (
                     _lbl("Total Play Count"),
-                    QTableWidgetItem(f"{total_val:,}" if total_val is not None else "")),
+                    QTableWidgetItem(f"{total_val:,}" if total_val is not None else MISSING)),
                 "info.pp": (_lbl("PP"), _val(pp_val)),
                 "info.avg_acc": (_lbl("Avg ACC"), _val(acc_val)),
                 "info.ranked_play_count": (_lbl("Ranked Play Count"), _val(ranked_val)),
@@ -4312,7 +4393,7 @@ class PlayerWindow(QMainWindow):
             self.acc_rl_table.setItem(row, 0, metric_item)
             for col_i, src_row_i in enumerate([0, 1, 2], start=1):
                 _val = acc_rl_rows[src_row_i][row + 1]
-                _txt = "—" if _val in (None, "") else str(_val)
+                _txt = or_missing(_val)
                 _item = QTableWidgetItem(_txt)
                 if col_i in (1, 2):
                     _item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -4326,14 +4407,14 @@ class PlayerWindow(QMainWindow):
                 self.acc_rl_table.setItem(row, col_i, _item)
             # col 4: Avg Acc（バーあり）
             _avg_rl = _rl_avg_acc_vals.get(row)
-            _avg_rl_txt = f"{fmt(_avg_rl, 2)}%" if _avg_rl is not None else "—"
+            _avg_rl_txt = f"{fmt(_avg_rl, 2)}%" if _avg_rl is not None else MISSING
             _avg_rl_item = QTableWidgetItem(_avg_rl_txt)
             if _avg_rl is not None:
                 _avg_rl_item.setData(Qt.ItemDataRole.UserRole, _avg_rl)
             self.acc_rl_table.setItem(row, 4, _avg_rl_item)
             # col 5: Skill Level（Play Count と同じカテゴリ色バー、MAX 100）
             _skill_rl = _rl_skill_vals.get(row)
-            _skill_rl_txt = f"{fmt(_skill_rl, 2)}" if _skill_rl is not None else "—"
+            _skill_rl_txt = f"{fmt(_skill_rl, 2)}" if _skill_rl is not None else MISSING
             _skill_rl_item = QTableWidgetItem(_skill_rl_txt)
             _skill_rl_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             if _skill_rl is not None:
@@ -4370,7 +4451,7 @@ class PlayerWindow(QMainWindow):
             if item2 is not None:
                 item2.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-            percent_text = f"{fmt(s.clear_rate * 100, 1)}" if s.map_count > 0 else ""
+            percent_text = f"{fmt(s.clear_rate * 100, 1)}" if s.map_count > 0 else MISSING
             self.star_table.setItem(row, 3, QTableWidgetItem(percent_text))
 
             fc_item = QTableWidgetItem(f"{getattr(s, 'fc_count', None) or 0:,}")
@@ -4385,13 +4466,13 @@ class PlayerWindow(QMainWindow):
                 is_clear_full = s.map_count > 0 and s.clear_count >= s.map_count
                 fc_rate_medal = is_fc_full and not is_clear_full
             else:
-                fc_rate_text = "0.0" if s.map_count > 0 else ""
+                fc_rate_text = "0.0" if s.map_count > 0 else MISSING
                 fc_rate_medal = False
             fc_rate_item = QTableWidgetItem(fc_rate_text)
             fc_rate_item.setData(Qt.ItemDataRole.UserRole + 1, fc_rate_medal)
             self.star_table.setItem(row, 5, fc_rate_item)
 
-            avg_acc_text = f"{fmt(s.average_acc, 2)}" if getattr(s, "average_acc", None) is not None else ("0.00" if s.map_count > 0 else "")
+            avg_acc_text = f"{fmt(s.average_acc, 2)}" if getattr(s, "average_acc", None) is not None else ("0.00" if s.map_count > 0 else MISSING)
             self.star_table.setItem(row, 6, QTableWidgetItem(avg_acc_text))
 
             self.star_table.setItem(row, 7, QTableWidgetItem(f"{s.nf_count:,}"))
@@ -4440,7 +4521,7 @@ class PlayerWindow(QMainWindow):
                 total_clear_rate = total_clears / total_maps
                 percent_text = f"{fmt(total_clear_rate * 100, 1)}"
             else:
-                percent_text = ""
+                percent_text = MISSING
             self.star_table.setItem(total_row, 3, QTableWidgetItem(percent_text))
             fc_total_item = QTableWidgetItem(f"{total_fc:,}")
             fc_total_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -4457,7 +4538,7 @@ class PlayerWindow(QMainWindow):
             if ss_avg_acc is not None:
                 total_avg_text = f"{fmt(ss_avg_acc, 2)}"
             else:
-                total_avg_text = ss_missing or ""
+                total_avg_text = MISSING
             self.star_table.setItem(total_row, 6, QTableWidgetItem(total_avg_text))
 
             nf_total_item = QTableWidgetItem(f"{total_nf:,}")
@@ -4487,7 +4568,7 @@ class PlayerWindow(QMainWindow):
             total_item.setForeground(label_cell_text_color())
             self.star_table.setItem(0, 0, total_item)
             for col in range(1, self.star_table.columnCount()):
-                missing_item = QTableWidgetItem("—")
+                missing_item = QTableWidgetItem(MISSING)
                 missing_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.star_table.setItem(0, col, missing_item)
 
@@ -4520,7 +4601,7 @@ class PlayerWindow(QMainWindow):
             if item2 is not None:
                 item2.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-            percent_text = f"{fmt(s.clear_rate * 100, 1)}" if s.map_count > 0 else ""
+            percent_text = f"{fmt(s.clear_rate * 100, 1)}" if s.map_count > 0 else MISSING
             self.bl_star_table.setItem(row, 3, QTableWidgetItem(percent_text))
 
             bl_fc_item = QTableWidgetItem(f"{getattr(s, 'fc_count', None) or 0:,}")
@@ -4535,14 +4616,14 @@ class PlayerWindow(QMainWindow):
                 bl_is_clear_full = s.map_count > 0 and s.clear_count >= s.map_count
                 bl_fc_rate_medal = bl_is_fc_full and not bl_is_clear_full
             else:
-                bl_fc_rate_text = "0.0" if s.map_count > 0 else ""
+                bl_fc_rate_text = "0.0" if s.map_count > 0 else MISSING
                 bl_fc_rate_medal = False
             bl_fc_rate_item = QTableWidgetItem(bl_fc_rate_text)
             bl_fc_rate_item.setData(Qt.ItemDataRole.UserRole + 1, bl_fc_rate_medal)
             self.bl_star_table.setItem(row, 5, bl_fc_rate_item)
 
             avg_acc_val = getattr(s, "average_acc", None)
-            avg_acc_text = f"{fmt(avg_acc_val, 2)}" if avg_acc_val is not None else ("0.00" if s.map_count > 0 else "")
+            avg_acc_text = f"{fmt(avg_acc_val, 2)}" if avg_acc_val is not None else ("0.00" if s.map_count > 0 else MISSING)
             acc_item = QTableWidgetItem(avg_acc_text)
             if avg_acc_val is not None:
                 acc_item.setData(Qt.ItemDataRole.UserRole, float(avg_acc_val))
@@ -4610,7 +4691,7 @@ class PlayerWindow(QMainWindow):
             if snap.beatleader_average_ranked_acc is not None:
                 bl_total_avg_text = f"{fmt(snap.beatleader_average_ranked_acc, 2)}"
             else:
-                bl_total_avg_text = ""
+                bl_total_avg_text = MISSING
             bl_total_acc_item = QTableWidgetItem(bl_total_avg_text)
             if snap.beatleader_average_ranked_acc is not None:
                 bl_total_acc_item.setData(Qt.ItemDataRole.UserRole, float(snap.beatleader_average_ranked_acc))
@@ -4666,8 +4747,6 @@ class PlayerWindow(QMainWindow):
             header_item.setText("Avg ACC(%)🔄")
             set_tooltip(header_item, "Click to show left/right accuracy (L/R)", "クリックすると、左右の精度 (L/R) の表示に切り替えます")
 
-        _lr_color = QColor("#3388FF") if is_dark() else QColor("#111199")
-
         for row, s in enumerate(stats):
             item = self.bl_star_table.item(row, 6)
             if item is None:
@@ -4677,17 +4756,16 @@ class PlayerWindow(QMainWindow):
                 al = getattr(s, "avg_acc_left", None)
                 ar = getattr(s, "avg_acc_right", None)
                 if al is not None or ar is not None:
-                    al_str = f"{fmt(al, 1)}" if al is not None else "—"
-                    ar_str = f"{fmt(ar, 1)}" if ar is not None else "—"
+                    al_str = f"{fmt(al, 1)}" if al is not None else MISSING
+                    ar_str = f"{fmt(ar, 1)}" if ar is not None else MISSING
                     item.setText(f"{al_str} / {ar_str}")
-                    item.setForeground(QBrush())
                 else:
-                    item.setText("L / R")
-                    item.setForeground(_lr_color)
+                    item.setText(MISSING)
+                item.setForeground(QBrush())
             else:
                 # 通常表示に戻す: foreground ロールをクリアしてデリゲートに色付けを委ねる
                 item.setForeground(QBrush())
-                avg_text = f"{fmt(avg_acc_val, 2)}" if avg_acc_val is not None else ("0.00" if s.map_count > 0 else "")
+                avg_text = f"{fmt(avg_acc_val, 2)}" if avg_acc_val is not None else ("0.00" if s.map_count > 0 else MISSING)
                 item.setText(avg_text)
 
         # Total 行
@@ -4704,15 +4782,14 @@ class PlayerWindow(QMainWindow):
                     for s in stats
                     if getattr(s, "avg_acc_right", None) is not None and s.clear_count > 0
                 ]
-                al_str = f"{fmt(sum(v * c for v, c in left_pairs) / sum(c for _, c in left_pairs), 1)}" if left_pairs else "—"
-                ar_str = f"{fmt(sum(v * c for v, c in right_pairs) / sum(c for _, c in right_pairs), 1)}" if right_pairs else "—"
+                al_str = f"{fmt(sum(v * c for v, c in left_pairs) / sum(c for _, c in left_pairs), 1)}" if left_pairs else MISSING
+                ar_str = f"{fmt(sum(v * c for v, c in right_pairs) / sum(c for _, c in right_pairs), 1)}" if right_pairs else MISSING
                 total_item.setText(f"{al_str} / {ar_str}")
                 total_item.setForeground(QBrush())
             else:
                 total_item.setForeground(QBrush())
                 avg_val = total_item.data(Qt.ItemDataRole.UserRole)
-                if isinstance(avg_val, float):
-                    total_item.setText(f"{fmt(avg_val, 2)}")
+                total_item.setText(f"{fmt(avg_val, 2)}" if isinstance(avg_val, float) else MISSING)
 
     def open_compare(self) -> None:
         """スナップショット比較ダイアログを開く。"""

@@ -278,6 +278,7 @@ def test_panel_wraps_and_hides():
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
     from mybeatsaberstats.playlist.reweight_panel import ReweightPanel
+    from mybeatsaberstats.ss_reweight_history import lookup_history
     app = QApplication.instance() or QApplication([])
     host = QWidget()
     host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
@@ -288,10 +289,12 @@ def test_panel_wraps_and_hides():
     host.show()
     assert panel.isHidden()
     long = [[f"2026-0{i}-01", 10 + i, 10.5 + i] for i in range(1, 8)]
-    panel.set_events({"Hard": long, "Expert+": [["2026-12-13", 13.55, 14.94]]})
-    assert panel._title.text() == "PPv2.9 reweights (last 2026-12-13)"
-    assert [x.text() for x in panel._labels[::2]] == ["Hard", "Expert+"]
-    assert panel._labels[3].text().replace("\u00a0", " ") == "⭐13.55 → ⭐14.94"
+    events = {"Hard": long, "Expert+": [["2026-12-13", 13.55, 14.94]]}
+    history = lookup_history({"H": {"Standard": events}}, ({}, {("H", "Standard"): {"Expert+": 13.01}}), "h", "Standard")
+    panel.set_history(history, events)
+    assert panel._title.text() == "Reweight history"
+    assert [x.text() for x in panel._labels[::2]] == ["H ", "E+"]
+    assert panel._labels[3].text().replace("\u00a0", " ") == "⭐13.55(v2.9) → ⭐14.94 → ⭐13.01(v3)"
     assert panel._labels[0].toolTip().splitlines()[0] == "2026-01-01  ⭐11.00 → ⭐11.50"
 
     def _fits():
@@ -303,8 +306,111 @@ def test_panel_wraps_and_hides():
         return panel.height()
 
     wide = _fits()
+    # 表示中のまま別の譜面の履歴に切り替えても、全行が入る高さになる
+    panel.set_history({"Easy": ["⭐1.00(v2.9)", "⭐2.00(v3)"]})
+    for _ in range(3):
+        app.processEvents()
+    assert panel.height() >= panel._labels[0].sizeHint().height() + panel._title.sizeHint().height()
+    assert panel._labels[0].isVisible()
+    panel.set_history(history, events)
+    assert _fits() == wide
     host.resize(160, 400)
     assert _fits() > wide
-    panel.set_events({})
+    panel.set_history({})
     assert panel.isHidden()
+    host.close()
+
+
+def test_lookup_history_adds_current_ppv3_star():
+    from mybeatsaberstats.ss_reweight_history import lookup_history
+    charts = {"AB": {"Standard": {"Easy": [["2026-01-01", 4.59, 5.21]], "Hard": [["2026-01-01", 5.09, 6.62]]}}}
+    stars = ({("AB", "Standard"): {"Easy": 5.21, "Normal": 4.32, "Expert": 7.35, "Hard": 6.62}},
+             {("AB", "Standard"): {"Easy": 3.46, "Normal": 4.43, "Expert+": 9.21}})
+    assert lookup_history(charts, stars, "ab", "Standard") == {
+        "Easy": ["⭐4.59(v2.9)", "⭐5.21", "⭐3.46(v3)"],
+        "Normal": ["⭐4.32(v2.9)", "⭐4.43(v3)"],  # PPv2.9 のリウェイトが無い難易度
+        "Hard": ["⭐5.09(v2.9)", "⭐6.62"],  # PPv3 の★が無ければ (v3) を出さない
+    }  # Expert は PPv3 の★、Expert+ は PPv2.9 の★が無いので出さない
+    assert lookup_history(charts, ({}, {}), "ab", "Standard")["Easy"] == ["⭐4.59(v2.9)", "⭐5.21"]
+    assert lookup_history(charts, stars, "ab", "OneSaber") == {}
+
+
+def test_load_stars_reads_ranked_stars_of_both_realms(tmp_path):
+    from mybeatsaberstats.ss_reweight_history import load_stars, reweight_history
+    assert load_stars(tmp_path) == ({}, {})
+    for folder, stars in ((tmp_path, 4.32), (tmp_path / "scoresaber_r2", 4.43)):
+        folder.mkdir(exist_ok=True)
+        board = {"songHash": "ab", "stars": stars, "ranked": True,
+                 "difficulty": {"difficulty": 3, "gameMode": "SoloStandard"}}
+        unranked = {**board, "ranked": False, "difficulty": {"difficulty": 5, "gameMode": "SoloStandard"}}
+        (folder / "scoresaber_ranked_maps.json").write_text(
+            json.dumps({"leaderboards": {"1": board, "2": unranked}}), encoding="utf-8")
+    assert load_stars(tmp_path) == ({("AB", "Standard"): {"Normal": 4.32}}, {("AB", "Standard"): {"Normal": 4.43}})
+    assert reweight_history(tmp_path, "AB", "Standard") == {"Normal": ["⭐4.32(v2.9)", "⭐4.43(v3)"]}
+
+
+def test_show_setting_defaults_on_and_is_saved():
+    from mybeatsaberstats import ss_reweight_history as history
+    assert history.load_show() is True
+    history.save_show(False)
+    assert history.load_show() is False
+    history.save_show(True)
+    assert history.load_show() is True
+
+
+def test_panel_collapses_and_remembers_state():
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+    from mybeatsaberstats.playlist.reweight_panel import ReweightPanel
+    from mybeatsaberstats.ss_reweight_history import load_expanded
+    app = QApplication.instance() or QApplication([])
+
+    def _make():
+        host = QWidget()
+        host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        layout = QVBoxLayout(host)
+        panel = ReweightPanel()
+        layout.addWidget(panel)
+        layout.addStretch(1)
+        host.resize(300, 400)
+        host.show()
+        return host, panel
+
+    def _settle():
+        for _ in range(3):
+            app.processEvents()
+
+    history = {"Hard": ["⭐1.00(v2.9)", "⭐2.00", "⭐3.00(v3)"], "Expert+": ["⭐4.00(v2.9)", "⭐5.00(v3)"]}
+    host, panel = _make()
+    panel.set_history(history)
+    _settle()
+    opened = panel.height()
+    assert load_expanded() and panel._title.isChecked() and all(x.isVisible() for x in panel._labels)
+
+    panel._title.click()
+    _settle()
+    closed = panel._title.sizeHint().height()
+    assert not load_expanded() and panel.height() == closed < opened
+    assert panel._title.arrowType() == Qt.ArrowType.RightArrow and not any(x.isVisible() for x in panel._labels)
+    # 別の譜面の履歴に切り替えても、幅を変えても畳んだまま
+    panel.set_history({"Easy": ["⭐1.00(v2.9)", "⭐2.00(v3)"]})
+    host.resize(160, 400)
+    _settle()
+    assert panel.height() == closed and not any(x.isVisible() for x in panel._labels)
+    # 履歴が無い譜面では欄ごと隠し、戻っても畳んだまま
+    panel.set_history({})
+    assert panel.isHidden()
+    panel.set_history(history)
+    _settle()
+    assert panel.height() == closed
+    host.close()
+
+    # 作り直しても（再起動後）畳んだまま。開くと全行が入る高さになる
+    host, panel = _make()
+    panel.set_history(history)
+    _settle()
+    assert not panel._title.isChecked() and panel.height() == closed
+    panel._title.click()
+    _settle()
+    assert load_expanded() and panel.height() == opened and all(x.isVisible() for x in panel._labels)
     host.close()
